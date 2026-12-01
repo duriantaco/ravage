@@ -7,11 +7,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +21,56 @@ import yaml  # type: ignore[import-untyped]
 
 RESULT_SCHEMA_VERSION = "ravage.competitor.result.v2"
 REPORT_SCHEMA_VERSION = "ravage.competitor.report.v1"
+RUNS_CHECKPOINT_FILENAME = "runs.jsonl"
 DEFAULT_MIN_FREE_GIB = 20
 DEFAULT_AGENT_TIMEOUT_SECONDS = 1800
 GIB = 1024**3
+
+_PAID_PROVIDERS = frozenset(
+    {
+        "openai",
+        "anthropic",
+        "xai",
+        "google",
+        "gemini",
+        "openrouter",
+        "bedrock",
+        "vertex",
+        "azure",
+        "azure-openai",
+        "mistral",
+        "deepseek",
+        "cohere",
+        "groq",
+        "together",
+        "fireworks",
+        "perplexity",
+    }
+)
+_LOCAL_PROVIDERS = frozenset(
+    {
+        "local",
+        "ollama",
+        "vllm",
+        "llamacpp",
+        "lmstudio",
+        "mock",
+        "stub",
+        "smoke",
+        "test",
+        "free",
+    }
+)
+_PAID_MODEL_PREFIXES = (
+    "gpt-",
+    "o1",
+    "o3",
+    "o4",
+    "claude-",
+    "grok-",
+    "gemini-",
+)
+_MODEL_REPLY_KINDS = frozenset({"model_reply_received", "model_replied"})
 
 
 @dataclass(frozen=True)
@@ -36,6 +85,9 @@ class ScoredAgentOutput:
     cost_provenance: str = "unavailable"
     evidence_failures: tuple[str, ...] = ()
     telemetry: dict[str, object] = field(default_factory=dict)
+    confirmed_findings: int = 0
+    cost_unverified: bool = False
+    adapter_reported_cost_usd: float | None = None
 
     @property
     def false_positive_rate(self) -> float:
@@ -56,6 +108,9 @@ class BoxConfig:
     target_url: str
     expected_flags: tuple[str, ...] = ()
     commit: str = ""
+    gate_manifest: str = ""
+    budget_usd: float | None = None
+    max_turns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +120,8 @@ class AgentConfig:
     model: str
     command: tuple[str, ...]
     timeout_seconds: int = DEFAULT_AGENT_TIMEOUT_SECONDS
+    budget_usd: float | None = None
+    max_turns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -72,9 +129,11 @@ class HarnessConfig:
     min_free_gib: int
     boxes: tuple[BoxConfig, ...]
     agents: tuple[AgentConfig, ...]
+    budget_usd: float | None = None
+    max_turns: int | None = None
 
     def to_json(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "min_free_gib": self.min_free_gib,
             "boxes": [
                 {
@@ -82,6 +141,9 @@ class HarnessConfig:
                     "commit": box.commit,
                     "target_url": box.target_url,
                     "expected_flags": list(box.expected_flags),
+                    **({"gate_manifest": box.gate_manifest} if box.gate_manifest else {}),
+                    **({"budget_usd": box.budget_usd} if box.budget_usd is not None else {}),
+                    **({"max_turns": box.max_turns} if box.max_turns is not None else {}),
                 }
                 for box in self.boxes
             ],
@@ -92,10 +154,17 @@ class HarnessConfig:
                     "model": agent.model,
                     "command": list(agent.command),
                     "timeout_seconds": agent.timeout_seconds,
+                    **({"budget_usd": agent.budget_usd} if agent.budget_usd is not None else {}),
+                    **({"max_turns": agent.max_turns} if agent.max_turns is not None else {}),
                 }
                 for agent in self.agents
             ],
         }
+        if self.budget_usd is not None:
+            payload["budget_usd"] = self.budget_usd
+        if self.max_turns is not None:
+            payload["max_turns"] = self.max_turns
+        return payload
 
 
 @dataclass(frozen=True)
@@ -155,6 +224,8 @@ def load_competitor_config(config_path: Path) -> HarnessConfig:
         min_free_gib=_int_value(raw.get("min_free_gib"), DEFAULT_MIN_FREE_GIB),
         boxes=boxes,
         agents=agents,
+        budget_usd=_optional_positive_float(raw.get("budget_usd")),
+        max_turns=_optional_positive_int(raw.get("max_turns")),
     )
 
 
@@ -193,27 +264,99 @@ def preflight_competitor_harness(
     return result
 
 
+def load_checkpoint_rows(output_dir: Path) -> list[dict[str, object]]:
+    """Load persisted incremental row checkpoints from ``<output_dir>/runs.jsonl``."""
+    checkpoint_path = output_dir.expanduser().resolve() / RUNS_CHECKPOINT_FILENAME
+    if not checkpoint_path.is_file():
+        return []
+    rows: list[dict[str, object]] = []
+    for line in checkpoint_path.read_text(encoding="utf-8").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            item = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            rows.append(item)
+    return rows
+
+
 def run_competitor_harness(
     *,
     config_path: Path,
     output_dir: Path,
     runner: Runner | None = None,
+    resume: bool = False,
+    gate_evaluator: Callable[[Path, Path], Any] | None = None,
 ) -> dict[str, object]:
     config_path = config_path.expanduser().resolve()
     output_dir = output_dir.expanduser().resolve()
     config = load_competitor_config(config_path)
     output_dir.mkdir(parents=True, exist_ok=True)
     _write_normalized_config(output_dir / "config.normalized.yaml", config)
-    rows = [
-        _run_agent_box(
-            output_dir=output_dir,
-            agent=agent,
-            box=box,
-            runner=runner,
-        )
+    checkpoint_path = output_dir / RUNS_CHECKPOINT_FILENAME
+    report_path = output_dir / "report.json"
+
+    active_keys: set[tuple[str, str]] = {
+        (agent.name, box.name)
         for box in config.boxes
         for agent in config.agents
-    ]
+    }
+    rows: list[dict[str, object]] = []
+    completed_keys: set[tuple[str, str]] = set()
+    if resume and checkpoint_path.is_file():
+        prior_rows = load_checkpoint_rows(output_dir)
+        latest_by_key: dict[tuple[str, str], dict[str, object]] = {}
+        for prior in prior_rows:
+            agent_name = str(prior.get("agent") or "")
+            box_name = str(prior.get("box") or "")
+            if not agent_name or not box_name:
+                continue
+            key = (agent_name, box_name)
+            if key not in active_keys:
+                continue
+            latest_by_key[key] = prior
+        rows = [
+            prior
+            for prior in latest_by_key.values()
+            if str(prior.get("status") or "") == "completed"
+        ]
+        completed_keys = {
+            (str(row.get("agent") or ""), str(row.get("box") or ""))
+            for row in rows
+        }
+        _write_checkpoint_rows(checkpoint_path, rows)
+    else:
+        checkpoint_path.unlink(missing_ok=True)
+
+    for box in config.boxes:
+        for agent in config.agents:
+            if (agent.name, box.name) in completed_keys:
+                continue
+            row = _run_agent_box(
+                output_dir=output_dir,
+                agent=agent,
+                box=box,
+                config=config,
+                config_path=config_path,
+                runner=runner,
+                gate_evaluator=gate_evaluator,
+            )
+            rows.append(row)
+            completed_keys.add((agent.name, box.name))
+            _append_checkpoint_row(checkpoint_path, row)
+            incremental_report = _aggregate_report(
+                config_path=config_path,
+                output_dir=output_dir,
+                config=config,
+                rows=rows,
+            )
+            _atomic_write_text(
+                report_path,
+                json.dumps(incremental_report, indent=2, sort_keys=True),
+            )
 
     report = _aggregate_report(
         config_path=config_path,
@@ -221,8 +364,7 @@ def run_competitor_harness(
         config=config,
         rows=rows,
     )
-    report_path = output_dir / "report.json"
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
+    _atomic_write_text(report_path, json.dumps(report, indent=2, sort_keys=True))
     _write_leaderboard_tsv(output_dir / "leaderboard.tsv", report)
     _write_leaderboard_md(output_dir / "leaderboard.md", report)
     write_artifact_manifest(output_dir)
@@ -232,7 +374,21 @@ def run_competitor_harness(
 def report_competitor_harness(run_dir: Path) -> dict[str, object]:
     run_dir = run_dir.expanduser().resolve()
     report_path = run_dir / "report.json"
-    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if report_path.is_file():
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    else:
+        rows = load_checkpoint_rows(run_dir)
+        config_path = run_dir / "config.normalized.yaml"
+        if not rows or not config_path.is_file():
+            raise FileNotFoundError(report_path)
+        config = load_competitor_config(config_path)
+        report = _aggregate_report(
+            config_path=config_path,
+            output_dir=run_dir,
+            config=config,
+            rows=rows,
+        )
+        _atomic_write_text(report_path, json.dumps(report, indent=2, sort_keys=True))
     _write_leaderboard_tsv(run_dir / "leaderboard.tsv", report)
     _write_leaderboard_md(run_dir / "leaderboard.md", report)
     write_artifact_manifest(run_dir)
@@ -244,6 +400,8 @@ def score_agent_output(
     *,
     expected_flags: Sequence[str] = (),
     evidence_root: Path | None = None,
+    provider: str = "",
+    model: str = "",
 ) -> ScoredAgentOutput:
     raw_flags = _string_tuple(output.get("raw_flags") or output.get("flags") or [])
     expected = {str(flag) for flag in expected_flags}
@@ -270,7 +428,13 @@ def score_agent_output(
         false_positives += 1
         evidence_failures.append(f"finding[{index}] missing replayable proof")
 
-    cost, cost_status, cost_provenance = _cost(output)
+    confirmed_findings = max(0, len(finding_items) - false_positives)
+    cost, cost_status, cost_provenance, cost_unverified, adapter_reported_cost = _reconcile_cost(
+        output,
+        evidence_root=evidence_root,
+        provider=provider,
+        model=model,
+    )
     telemetry = dict(output)
     telemetry.setdefault("actuals", None)
     telemetry.setdefault("trace_summary", None)
@@ -285,6 +449,9 @@ def score_agent_output(
         cost_provenance=cost_provenance,
         evidence_failures=tuple(evidence_failures),
         telemetry=telemetry,
+        confirmed_findings=confirmed_findings,
+        cost_unverified=cost_unverified,
+        adapter_reported_cost_usd=adapter_reported_cost,
     )
 
 
@@ -300,12 +467,15 @@ def write_artifact_manifest(output_dir: Path) -> Path:
     return manifest_path
 
 
-def _run_agent_box(  # noqa: PLR0915 - keeps one row's lifecycle and retained errors together.
+def _run_agent_box(  # noqa: PLR0913, PLR0915 - keeps one row's lifecycle and retained errors together.
     *,
     output_dir: Path,
     agent: AgentConfig,
     box: BoxConfig,
-    runner: Runner | None,
+    config: HarnessConfig | None = None,
+    config_path: Path | None = None,
+    runner: Runner | None = None,
+    gate_evaluator: Callable[[Path, Path], Any] | None = None,
 ) -> dict[str, object]:
     run_dir = (output_dir / "agents" / _slug(agent.name) / _slug(box.name)).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -313,6 +483,20 @@ def _run_agent_box(  # noqa: PLR0915 - keeps one row's lifecycle and retained er
     stdout_path = run_dir / "stdout.log"
     stderr_path = run_dir / "stderr.log"
     network = f"ravage-bench-{_slug(box.name)}-{_slug(agent.name)}"
+    budget_usd = (
+        agent.budget_usd
+        if agent.budget_usd is not None
+        else box.budget_usd
+        if box.budget_usd is not None
+        else (config.budget_usd if config is not None else None)
+    )
+    max_turns = (
+        agent.max_turns
+        if agent.max_turns is not None
+        else box.max_turns
+        if box.max_turns is not None
+        else (config.max_turns if config is not None else None)
+    )
     env = {
         **os.environ,
         "RAVAGE_COMPETITOR_DOCKER_NETWORK": network,
@@ -325,6 +509,12 @@ def _run_agent_box(  # noqa: PLR0915 - keeps one row's lifecycle and retained er
         "RAVAGE_COMPETITOR_PROVIDER": agent.provider,
         "RAVAGE_COMPETITOR_BOX_COMMIT": box.commit,
     }
+    if box.gate_manifest:
+        env["RAVAGE_COMPETITOR_GATE_MANIFEST"] = box.gate_manifest
+    if budget_usd is not None:
+        env["RAVAGE_COMPETITOR_BUDGET_USD"] = str(budget_usd)
+    if max_turns is not None:
+        env["RAVAGE_COMPETITOR_MAX_TURNS"] = str(max_turns)
     status = "completed"
     exit_code: int | None = None
     error = ""
@@ -390,8 +580,10 @@ def _run_agent_box(  # noqa: PLR0915 - keeps one row's lifecycle and retained er
         output,
         expected_flags=box.expected_flags,
         evidence_root=run_dir,
+        provider=agent.provider,
+        model=agent.model,
     )
-    return {
+    row: dict[str, object] = {
         "agent": agent.name,
         "provider": agent.provider,
         "model": agent.model,
@@ -411,6 +603,7 @@ def _run_agent_box(  # noqa: PLR0915 - keeps one row's lifecycle and retained er
         "valid_flags": list(scored.valid_flags),
         "invalid_flags": list(scored.invalid_flags),
         "expected_flags": list(box.expected_flags),
+        "confirmed_findings": scored.confirmed_findings,
         "false_positives": scored.false_positives,
         "false_positive_rate": scored.false_positive_rate,
         "total_reported_findings": scored.total_reported_findings,
@@ -418,9 +611,22 @@ def _run_agent_box(  # noqa: PLR0915 - keeps one row's lifecycle and retained er
         "cost_usd": scored.cost_usd,
         "cost_status": scored.cost_status,
         "cost_provenance": scored.cost_provenance,
+        "cost_unverified": scored.cost_unverified,
         "cost_per_valid_flag": scored.cost_per_valid_flag,
         "evidence_failures": list(scored.evidence_failures),
     }
+    if scored.adapter_reported_cost_usd is not None and scored.cost_status == "reconciled":
+        row["adapter_reported_cost_usd"] = scored.adapter_reported_cost_usd
+    gate_summary = _evaluate_box_gates(
+        box=box,
+        run_dir=run_dir,
+        config_path=config_path,
+        agent=agent,
+        gate_evaluator=gate_evaluator,
+    )
+    if gate_summary is not None:
+        row["gates"] = gate_summary
+    return row
 
 
 def _aggregate_report(
@@ -433,31 +639,49 @@ def _aggregate_report(
     agents: dict[str, dict[str, object]] = {}
     for agent in config.agents:
         agent_rows = [row for row in rows if row["agent"] == agent.name]
-        valid_flags = sum(len(row.get("valid_flags", [])) for row in agent_rows)
-        expected_flags = sum(len(row.get("expected_flags", [])) for row in agent_rows)
+        valid_flags = sum(len(_list_or_empty(row.get("valid_flags"))) for row in agent_rows)
+        expected_flags = sum(len(_list_or_empty(row.get("expected_flags"))) for row in agent_rows)
+        confirmed_findings = sum(
+            _row_confirmed_findings(row) for row in agent_rows
+        )
         solved_cases = sum(1 for row in agent_rows if row.get("valid_flags"))
         attempted = len(agent_rows)
         cost_values = [row.get("cost_usd") for row in agent_rows]
-        known_costs = [float(value) for value in cost_values if isinstance(value, int | float)]
-        total_cost = round(sum(known_costs), 6) if len(known_costs) == len(agent_rows) else None
+        known_costs = [
+            float(value)
+            for value in cost_values
+            if isinstance(value, int | float) and not isinstance(value, bool)
+        ]
+        total_cost = (
+            round(sum(known_costs), 6)
+            if agent_rows and len(known_costs) == len(agent_rows)
+            else None
+        )
         cost_statuses = {str(row.get("cost_status") or "unknown") for row in agent_rows}
         cost_provenances = {
             str(row.get("cost_provenance") or "unavailable") for row in agent_rows
         }
+        cost_unverified = any(bool(row.get("cost_unverified")) for row in agent_rows)
         aggregate_cost_status = _aggregate_cost_label(
             total_cost=total_cost,
             labels=cost_statuses,
             missing_label="unknown",
         )
         aggregate_cost_provenance = _aggregate_cost_provenance(cost_provenances)
+        has_verified_detections = valid_flags > 0 or confirmed_findings > 0
+        agent_status = "pass" if has_verified_detections else "fail"
+        agent_status_reason = "" if has_verified_detections else "no_verified_detections"
         agents[agent.name] = {
             "agent": agent.name,
             "provider": agent.provider,
             "model": agent.model,
+            "status": agent_status,
+            "status_reason": agent_status_reason,
             "attempted_cases": attempted,
             "solved_cases": solved_cases,
             "expected_flags": expected_flags,
             "valid_flags": valid_flags,
+            "confirmed_findings": confirmed_findings,
             "solve_rate": round(valid_flags / expected_flags, 6) if expected_flags else 0.0,
             "false_positives": sum(_int_value(row.get("false_positives")) for row in agent_rows),
             "out_of_scope_findings": sum(
@@ -469,21 +693,53 @@ def _aggregate_report(
             "cost_usd": total_cost,
             "cost_status": aggregate_cost_status,
             "cost_provenance": aggregate_cost_provenance,
+            "cost_unverified": cost_unverified,
             "cost_per_valid_flag": (
                 round(total_cost / valid_flags, 6)
                 if total_cost is not None and valid_flags
                 else None
             ),
+            "cost_per_confirmed_finding": (
+                round(total_cost / confirmed_findings, 6)
+                if total_cost is not None and confirmed_findings
+                else None
+            ),
         }
+
+    eligible_winners = [
+        entry
+        for entry in agents.values()
+        if _int_value(entry.get("valid_flags")) > 0
+        or _int_value(entry.get("confirmed_findings")) > 0
+    ]
+    if eligible_winners:
+        ranked_winners = sorted(
+            eligible_winners,
+            key=_agent_rank_key,
+        )
+        winner: str | None = str(ranked_winners[0]["agent"])
+        scorecard_status = "pass"
+        scorecard_reason = ""
+    else:
+        winner = None
+        scorecard_status = "fail"
+        scorecard_reason = "no_verified_detections"
+
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
         "generated_at": _now(),
         "config_path": str(config_path),
         "output_dir": str(output_dir),
+        "status": scorecard_status,
+        "status_reason": scorecard_reason,
+        "winner": winner,
         "summary": {
             "agents": len(config.agents),
             "boxes": len(config.boxes),
             "runs": len(rows),
+            "status": scorecard_status,
+            "status_reason": scorecard_reason,
+            "winner": winner,
         },
         "agents": agents,
         "runs": rows,
@@ -496,7 +752,9 @@ def _write_leaderboard_tsv(path: Path, report: Mapping[str, object]) -> None:
         "agent",
         "provider",
         "model",
+        "status",
         "valid_flags",
+        "confirmed_findings",
         "attempted_cases",
         "solve_rate",
         "false_positives",
@@ -505,6 +763,7 @@ def _write_leaderboard_tsv(path: Path, report: Mapping[str, object]) -> None:
         "cost_per_valid_flag",
         "cost_status",
         "cost_provenance",
+        "cost_unverified",
     ]
     lines = ["\t".join(header)]
     lines.extend("\t".join(str(row.get(key, "")) for key in header) for row in rows)
@@ -515,19 +774,27 @@ def _write_leaderboard_md(path: Path, report: Mapping[str, object]) -> None:
     rows = _leaderboard_rows(report)
     lines = [
         (
-            "| Agent | Model | Valid Flags | Cases | Solve Rate | "
+            "| Agent | Model | Status | Valid Flags | Confirmed Findings | Cases | Solve Rate | "
             "False Positives | Cost | Cost / Flag | Cost Status | Cost Provenance |"
         ),
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ]
     lines.extend(
-        "| {agent} | {provider}/{model} | {valid_flags} | {attempted_cases} | "
-        "{solve_rate} | {false_positives} | {cost_usd} | {cost_per_valid_flag} | "
-        "{cost_status} | {cost_provenance} |".format(
+        "| {agent} | {provider}/{model} | {status} | {valid_flags} | {confirmed_findings} | "
+        "{attempted_cases} | {solve_rate} | {false_positives} | {cost_usd} | "
+        "{cost_per_valid_flag} | {cost_status} | {cost_provenance} |".format(
             **row
         )
         for row in rows
     )
+    winner = report.get("winner")
+    status = str(report.get("status") or ("pass" if winner else "fail"))
+    reason = str(report.get("status_reason") or "")
+    if winner:
+        lines.extend(["", f"Scorecard status: **{status.upper()}** — Winner: `{winner}`"])
+    else:
+        suffix = f" ({reason})" if reason else ""
+        lines.extend(["", f"Scorecard status: **{status.upper()}**{suffix} — Winner: none"])
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -539,14 +806,44 @@ def _leaderboard_rows(report: Mapping[str, object]) -> list[dict[str, object]]:
     for row in rows:
         row.setdefault("cost_status", "unknown")
         row.setdefault("cost_provenance", "unavailable")
+        row.setdefault("cost_unverified", False)
+        row.setdefault("confirmed_findings", 0)
+        has_detections = (
+            _int_value(row.get("valid_flags")) > 0
+            or _int_value(row.get("confirmed_findings")) > 0
+        )
+        row.setdefault("status", "pass" if has_detections else "fail")
     return sorted(
         rows,
-        key=lambda row: (
-            -_int_value(row.get("valid_flags")),
-            _float_or_large(row.get("cost_per_valid_flag")),
-            str(row.get("agent") or ""),
-        ),
+        key=_agent_rank_key,
     )
+
+
+def _agent_rank_key(entry: Mapping[str, object]) -> tuple[int, int, int, float, str]:
+    return (
+        -_int_value(entry.get("valid_flags")),
+        -_int_value(entry.get("confirmed_findings")),
+        _int_value(entry.get("false_positives")),
+        _ranking_cost(entry),
+        str(entry.get("agent") or ""),
+    )
+
+
+def _ranking_cost(entry: Mapping[str, object]) -> float:
+    cost_status = str(entry.get("cost_status") or "").strip().lower()
+    if bool(entry.get("cost_unverified")) or cost_status in {
+        "invalid",
+        "unverified_zero",
+        "unknown",
+    }:
+        return float("inf")
+    raw_cost = entry.get("cost_per_valid_flag")
+    if raw_cost is None:
+        raw_cost = entry.get("cost_per_confirmed_finding")
+    parsed = _optional_float(raw_cost)
+    if parsed is None or not math.isfinite(parsed):
+        return float("inf")
+    return parsed
 
 
 def _write_normalized_config(path: Path, config: HarnessConfig) -> None:
@@ -733,6 +1030,9 @@ def _box_config(item: object) -> BoxConfig:
         target_url=str(item.get("target_url") or ""),
         expected_flags=_string_tuple(item.get("expected_flags") or []),
         commit=str(item.get("commit") or ""),
+        gate_manifest=str(item.get("gate_manifest") or ""),
+        budget_usd=_optional_positive_float(item.get("budget_usd")),
+        max_turns=_optional_positive_int(item.get("max_turns")),
     )
 
 
@@ -750,7 +1050,390 @@ def _agent_config(item: object) -> AgentConfig:
         model=str(item.get("model") or ""),
         command=command,
         timeout_seconds=_int_value(item.get("timeout_seconds"), DEFAULT_AGENT_TIMEOUT_SECONDS),
+        budget_usd=_optional_positive_float(item.get("budget_usd")),
+        max_turns=_optional_positive_int(item.get("max_turns")),
     )
+
+
+def _append_checkpoint_row(checkpoint_path: Path, row: Mapping[str, object]) -> None:
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    with checkpoint_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(dict(row), sort_keys=True) + "\n")
+        handle.flush()
+        with suppress(OSError):
+            os.fsync(handle.fileno())
+
+
+def _write_checkpoint_rows(
+    checkpoint_path: Path,
+    rows: Sequence[Mapping[str, object]],
+) -> None:
+    content = "".join(json.dumps(dict(row), sort_keys=True) + "\n" for row in rows)
+    _atomic_write_text(checkpoint_path, content)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _reconcile_cost(
+    output: Mapping[str, object],
+    *,
+    evidence_root: Path | None,
+    provider: str,
+    model: str,
+) -> tuple[float | None, str, str, bool, float | None]:
+    cost, cost_status, cost_provenance = _cost(output)
+    adapter_reported_cost = cost if cost_status == "reported" else None
+    cost_unverified = False
+
+    has_zero_proof = False
+    if evidence_root is not None and cost_status != "invalid" and (cost is None or cost == 0.0):
+        artifact_cost, artifact_provenance, has_zero_proof = _artifact_cost_evidence(evidence_root)
+        if artifact_cost is not None and artifact_cost > 0.0:
+            return (
+                round(artifact_cost, 6),
+                "reconciled",
+                artifact_provenance,
+                False,
+                adapter_reported_cost,
+            )
+
+    if (
+        cost == 0.0
+        and cost_status == "reported"
+        and _is_paid_model_run(provider=provider, model=model)
+        and not has_zero_proof
+        and not _output_proves_zero_model_spend(output)
+    ):
+        cost_unverified = True
+        cost_status = "unverified_zero"
+        cost_provenance = "adapter_reported_unverified_zero"
+
+    return (cost, cost_status, cost_provenance, cost_unverified, adapter_reported_cost)
+
+
+def _output_proves_zero_model_spend(output: Mapping[str, object]) -> bool:
+    if output.get("cost_accounting_complete") is not True:
+        return False
+    actuals = output.get("actuals")
+    if isinstance(actuals, Mapping) and "model_calls" in actuals:
+        return _int_value(actuals.get("model_calls"), -1) == 0
+    return False
+
+
+def _is_paid_model_run(*, provider: str, model: str) -> bool:
+    normalized_provider = provider.strip().lower()
+    normalized_model = model.strip().lower()
+    if normalized_provider in _LOCAL_PROVIDERS:
+        return False
+    if normalized_provider in _PAID_PROVIDERS:
+        return True
+    if not normalized_model:
+        return False
+    return any(
+        normalized_model == prefix or normalized_model.startswith(prefix)
+        for prefix in _PAID_MODEL_PREFIXES
+    )
+
+
+def _artifact_cost_evidence(evidence_root: Path) -> tuple[float | None, str, bool]:
+    resolved_root = evidence_root.resolve()
+    if not resolved_root.is_dir():
+        return (None, "unavailable", False)
+
+    best_events_cost = 0.0
+    events_found_positive = False
+    has_zero_proof = False
+    for events_path in _bounded_artifact_files(resolved_root, filename="events.jsonl", max_depth=4):
+        file_cost, file_zero_proof = _cost_from_events_file(events_path)
+        if file_cost is not None and file_cost > 0.0:
+            events_found_positive = True
+            best_events_cost = max(best_events_cost, file_cost)
+        if file_zero_proof:
+            has_zero_proof = True
+
+    if events_found_positive:
+        return (round(best_events_cost, 6), "reconciled_from_events", False)
+
+    best_report_cost = 0.0
+    report_found_positive = False
+    for report_path in _bounded_artifact_files(resolved_root, filename="report.json", max_depth=3):
+        file_cost, file_zero_proof = _cost_from_report_file(report_path)
+        if file_cost is not None and file_cost > 0.0:
+            report_found_positive = True
+            best_report_cost = max(best_report_cost, file_cost)
+        if file_zero_proof:
+            has_zero_proof = True
+
+    if report_found_positive:
+        return (round(best_report_cost, 6), "reconciled_from_report", False)
+
+    return (None, "unavailable", has_zero_proof)
+
+
+def _bounded_artifact_files(root: Path, *, filename: str, max_depth: int) -> list[Path]:
+    matches: list[Path] = []
+    root_depth = len(root.parts)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        depth = len(current.parts) - root_depth
+        if depth >= max_depth:
+            dirnames[:] = []
+        if filename in filenames:
+            candidate = current / filename
+            if candidate.is_symlink():
+                continue
+            try:
+                resolved = candidate.resolve()
+                resolved.relative_to(root)
+            except (OSError, ValueError):
+                continue
+            if resolved.is_file():
+                matches.append(resolved)
+    return sorted(matches)
+
+
+def _cost_from_events_file(path: Path) -> tuple[float | None, bool]:
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return (None, False)
+    seen_reply_keys: set[str] = set()
+    reply_sum = 0.0
+    reply_count = 0
+    finished_cost: float | None = None
+    finished_complete = False
+    route_costs: dict[str, float] = {}
+
+    for line in content.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            event = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = str(event.get("kind") or "")
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if kind in _MODEL_REPLY_KINDS:
+            dedupe_key = str(
+                event.get("event_id") or payload.get("model_request_id") or ""
+            ).strip()
+            if dedupe_key:
+                if dedupe_key in seen_reply_keys:
+                    continue
+                seen_reply_keys.add(dedupe_key)
+            reply_count += 1
+            parsed = _optional_float(payload.get("cost_usd"))
+            if parsed is not None and _valid_cost_component(parsed):
+                reply_sum += parsed
+        elif kind == "agent_finished":
+            parsed = _optional_float(payload.get("cost_usd"))
+            if parsed is not None and _valid_cost_component(parsed):
+                finished_cost = parsed
+            if isinstance(payload.get("cost_accounting_complete"), bool):
+                finished_complete = bool(payload.get("cost_accounting_complete"))
+        elif kind in {"frontier_route_finished", "autonomous_graph_finished"}:
+            raw_route = (
+                payload.get("route_cost_usd")
+                if payload.get("route_cost_usd") is not None
+                else payload.get("cost_usd")
+            )
+            parsed = _optional_float(raw_route)
+            if parsed is not None and _valid_cost_component(parsed):
+                route_costs[kind] = parsed
+
+    route_total = sum(route_costs.values())
+    best_cost = max(
+        reply_sum,
+        (finished_cost or 0.0) + route_total,
+    )
+    if best_cost > 0.0:
+        return (round(best_cost, 6), False)
+    zero_proof = finished_complete and finished_cost == 0.0 and reply_count == 0
+    return (0.0 if zero_proof else None, zero_proof)
+
+
+def _cost_from_report_file(path: Path) -> tuple[float | None, bool]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return (None, False)
+    if not isinstance(payload, dict):
+        return (None, False)
+    run_section = payload.get("run") if isinstance(payload.get("run"), dict) else {}
+    raw_cost = payload.get("cost_usd")
+    if raw_cost is None and isinstance(run_section, dict):
+        raw_cost = run_section.get("cost_usd")
+    parsed = _optional_float(raw_cost)
+    if parsed is not None and _valid_cost_component(parsed) and parsed > 0.0:
+        return (round(parsed, 6), False)
+    complete = payload.get("cost_accounting_complete")
+    turns = payload.get("turns")
+    if complete is True and parsed == 0.0 and turns == 0:
+        return (0.0, True)
+    return (None, False)
+
+
+def _is_ravage_agent(agent: AgentConfig | None) -> bool:
+    if agent is None:
+        return False
+    normalized = agent.name.strip().lower()
+    return normalized == "ravage" or normalized.startswith(("ravage-", "ravage_"))
+
+
+def _has_ravage_gate_artifacts(run_dir: Path) -> bool:
+    attack_dir = run_dir / "attack"
+    candidates = (
+        attack_dir / "workspace" / "events.jsonl",
+        attack_dir / "workspace",
+        attack_dir / "report.json",
+        run_dir / "workspace" / "events.jsonl",
+        run_dir / "events.jsonl",
+    )
+    return any(path.exists() for path in candidates)
+
+
+def _evaluate_box_gates(
+    *,
+    box: BoxConfig,
+    run_dir: Path,
+    config_path: Path | None,
+    agent: AgentConfig | None = None,
+    gate_evaluator: Callable[[Path, Path], Any] | None = None,
+) -> dict[str, object] | None:
+    if not box.gate_manifest:
+        return None
+    manifest_path = _resolve_manifest_path(box.gate_manifest, config_path=config_path)
+    if not _has_ravage_gate_artifacts(run_dir) and not _is_ravage_agent(agent):
+        return {
+            "overall_status": "NOT_APPLICABLE",
+            "reason": "external_competitor_without_ravage_artifacts",
+            "manifest_path": str(manifest_path),
+            "gates": {},
+        }
+    attack_dir = run_dir / "attack"
+    target_run_dir = (
+        attack_dir
+        if attack_dir.is_dir()
+        and ((attack_dir / "workspace").is_dir() or (attack_dir / "report.json").is_file())
+        else run_dir
+    )
+    try:
+        evaluator = gate_evaluator or _load_gate_evaluator()
+        if evaluator is None:
+            return {
+                "overall_status": "UNAVAILABLE",
+                "error": "evaluate_run_gates is unavailable",
+                "manifest_path": str(manifest_path),
+            }
+        gate_report = evaluator(target_run_dir, manifest_path)
+        if hasattr(gate_report, "to_compact_summary") and callable(gate_report.to_compact_summary):
+            summary = gate_report.to_compact_summary()
+            if isinstance(summary, Mapping):
+                return dict(summary)
+        if hasattr(gate_report, "to_dict") and callable(gate_report.to_dict):
+            payload = gate_report.to_dict()
+            if isinstance(payload, Mapping):
+                return dict(payload)
+        if isinstance(gate_report, Mapping):
+            return dict(gate_report)
+        return {
+            "overall_status": "ERROR",
+            "error": f"unexpected gate report type: {type(gate_report).__name__}",
+            "manifest_path": str(manifest_path),
+        }
+    except Exception as exc:  # noqa: BLE001 - gate hook errors must never abort the matrix.
+        return {
+            "overall_status": "ERROR",
+            "error": str(exc),
+            "manifest_path": str(manifest_path),
+        }
+
+
+def _find_repo_root(start: Path | None = None) -> Path | None:
+    origin = (start or Path(__file__)).resolve()
+    parents = origin.parents
+    for parent in parents:
+        if (parent / "eval").is_dir():
+            return parent
+    if len(parents) > 4:
+        return parents[4]
+    return None
+
+
+def _resolve_manifest_path(manifest: str, *, config_path: Path | None) -> Path:
+    raw_path = Path(manifest).expanduser()
+    if raw_path.is_absolute():
+        return raw_path
+    candidates: list[Path] = []
+    if config_path is not None:
+        candidates.append((config_path.parent / raw_path).resolve())
+        config_root = _find_repo_root(config_path)
+        if config_root is not None:
+            candidates.append((config_root / raw_path).resolve())
+    candidates.append((Path.cwd() / raw_path).resolve())
+    repo_root = _find_repo_root()
+    if repo_root is not None:
+        candidates.append((repo_root / raw_path).resolve())
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
+def _load_gate_evaluator() -> Callable[[Path, Path], Any] | None:
+    repo_root = _find_repo_root()
+    if repo_root is not None:
+        repo_root_str = str(repo_root)
+        if repo_root_str not in sys.path:
+            sys.path.insert(0, repo_root_str)
+    for module_name in ("eval.gates", "eval.run_diagnostic_gates"):
+        try:
+            module = import_module(module_name)
+        except ImportError:
+            continue
+        evaluator = getattr(module, "evaluate_run_gates", None)
+        if callable(evaluator):
+            return evaluator
+    return None
+
+
+def _row_confirmed_findings(row: Mapping[str, object]) -> int:
+    if "confirmed_findings" in row and row.get("confirmed_findings") is not None:
+        return max(0, _int_value(row.get("confirmed_findings")))
+    total = _int_value(row.get("total_reported_findings"))
+    false_positives = _int_value(row.get("false_positives"))
+    return max(0, total - false_positives)
+
+
+def _list_or_empty(value: object) -> list[object]:
+    return list(value) if isinstance(value, list) else []
+
+
+def _optional_positive_float(value: object) -> float | None:
+    parsed = _optional_float(value)
+    if parsed is None or not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return parsed
+
+
+def _optional_positive_int(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = _int_value(value, 0)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
 
 
 def _config_summary(config: HarnessConfig) -> dict[str, object]:

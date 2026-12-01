@@ -188,7 +188,7 @@ class GraphFixtureClient:
         )
 
 
-def _write_brief(path: Path) -> None:
+def _write_brief(path: Path, *, no_destructive_actions: bool = True) -> None:
     path.write_text(
         f"""
 engagement_id: "{ENGAGEMENT_ID}"
@@ -198,7 +198,7 @@ scope:
   out_of_scope: []
 roe:
   max_rps: 5
-  no_destructive_actions: true
+  no_destructive_actions: {str(no_destructive_actions).lower()}
   data_handling: "placeholders_only"
 objectives:
   - "capture_flag"
@@ -447,7 +447,7 @@ def test_production_graph_uses_copied_state_exact_budget_and_cleanup(  # noqa: P
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     base = _base(tmp_path)
     frozen_before = Path(base.state_ref).read_bytes()
     runtime = VerifiedFakeToolRuntime()
@@ -571,7 +571,7 @@ def test_authenticated_graph_never_constructs_or_attaches_process_executor(
     traffic_policy = TrafficPolicyController.open(
         tmp_path / "authenticated-traffic-policy.json",
         target_url=TARGET_URL,
-        config=TrafficPolicyConfig(),
+        config=TrafficPolicyConfig(no_destructive_actions=True),
     )
     settings = SimpleNamespace(
         **{
@@ -604,6 +604,18 @@ def test_authenticated_graph_never_constructs_or_attaches_process_executor(
             "reason": "managed_authentication_http_only",
         },
     }
+    started_events = [
+        json.loads(line)
+        for line in (tmp_path / "authenticated-graph-route" / "events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if json.loads(line)["kind"] == "autonomous_graph_started"
+    ]
+    assert started_events
+    assert started_events[0]["payload"]["execution_capabilities"] == [
+        "capture_flag",
+        "http_request",
+    ]
 
 
 def test_authenticated_graph_model_failure_never_persists_secret_detail(
@@ -632,7 +644,7 @@ def test_authenticated_graph_model_failure_never_persists_secret_detail(
     traffic_policy = TrafficPolicyController.open(
         tmp_path / "authenticated-failure-traffic-policy.json",
         target_url=TARGET_URL,
-        config=TrafficPolicyConfig(),
+        config=TrafficPolicyConfig(no_destructive_actions=True),
     )
     settings = SimpleNamespace(
         **{
@@ -684,7 +696,7 @@ def test_graph_workspace_failure_is_emitted_after_process_and_audit_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     client = GraphFixtureClient()
     process_runtimes: list[FakeProcessRuntime] = []
     _install_fakes(
@@ -799,6 +811,11 @@ def test_success_receipt_failure_emits_epoch_scoped_error_receipt(
             base=base,
             settings=AIWebAgentSettings(
                 workspace_dir=tmp_path / "base-workspace",
+                traffic_policy_reference=TrafficPolicyController.open(
+                    tmp_path / "traffic-policy.json",
+                    target_url=TARGET_URL,
+                    config=TrafficPolicyConfig(no_destructive_actions=True),
+                ).to_reference(),
                 tool_runtime=runtime,
                 model_client=client,
             ),
@@ -819,7 +836,7 @@ def test_terminal_graph_resume_spends_zero_additional_model_requests(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     base = _base(tmp_path)
     runtime = VerifiedFakeToolRuntime()
     client = GraphFixtureClient()
@@ -869,7 +886,7 @@ def test_graph_resume_rejects_changed_declared_tool_runtime_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     base = _base(tmp_path)
     client = GraphFixtureClient()
     process_runtimes: list[FakeProcessRuntime] = []
@@ -958,6 +975,11 @@ def test_production_graph_routes_coordinator_and_specialist_to_distinct_models(
         base=_base(tmp_path),
         settings=AIWebAgentSettings(
             workspace_dir=tmp_path / "base-workspace",
+            traffic_policy_reference=TrafficPolicyController.open(
+                tmp_path / "traffic-policy.json",
+                target_url=TARGET_URL,
+                config=TrafficPolicyConfig(no_destructive_actions=True),
+            ).to_reference(),
             tool_runtime=VerifiedFakeToolRuntime(),
             model_client=primary,
         ),
@@ -1601,7 +1623,9 @@ def test_enforced_policy_route_never_constructs_or_attaches_process_runtime(
     policy = TrafficPolicyController.open(
         tmp_path / "traffic-policy.json",
         target_url=TARGET_URL,
-        config=TrafficPolicyConfig.low_noise(max_physical_requests=20),
+        config=replace(
+            TrafficPolicyConfig.low_noise(max_physical_requests=20), no_destructive_actions=True
+        ),
     )
 
     result = run_autonomous_graph_route(

@@ -92,7 +92,7 @@ def make_shared_tool_runtime(
     *,
     session_role: SharedRuntimeRole = "shared",
 ) -> SharedToolRuntime:
-    if settings.traffic_policy_mode == "low-noise":
+    if settings.traffic_policy_mode == "low-noise" or settings.passive_only(brief):
         current: object = settings.tool_runtime
         if isinstance(current, SharedToolRuntime):
             if isinstance(current.inner, NoProcessToolRuntime):
@@ -106,7 +106,7 @@ def make_shared_tool_runtime(
             )
         return SharedToolRuntime(
             NoProcessToolRuntime(
-                reason="low-noise traffic policy exposes metered native actions only"
+                reason="the engagement traffic policy permits only metered HTTP actions"
             ),
             factory_owned=True,
             session_role=session_role,

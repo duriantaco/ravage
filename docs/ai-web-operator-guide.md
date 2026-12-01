@@ -81,13 +81,17 @@ If this command returns connection refused, `ai-web` cannot run with
 ```bash
 RAVAGE_OLLAMA_MODEL=qwen2.5-coder:32b \
 OLLAMA_BASE_URL=http://localhost:11434/v1 \
-ravage attack examples/labs/ravage-acme-box/brief.yaml \
+ravage attack examples/labs/ravage-acme-box/brief.active.yaml \
   --model-profile local-ollama \
   --model-tier mid \
   --memory off \
   --max-turns 12 \
   --report
 ```
+
+For local labs, `brief.active.yaml` enables active verification
+(`roe.no_destructive_actions: false`), while `brief.yaml` is the passive
+(`roe.no_destructive_actions: true`) variant for read-only discovery and scans.
 
 The wrapper prints the run directory, stdout path, report path, traffic summary,
 and final status. Plain progress and tool summaries are written to
@@ -190,10 +194,12 @@ The current public entry point uses explicit subcommands such as
 `ravage attack`, `ravage scan`, `ravage xben`, and `ravage competitors`.
 Historical YAML run-loader examples are not active operator instructions.
 
-For attack runs, pass the brief and run settings directly:
+For attack runs, pass the brief and run settings directly (use
+`brief.active.yaml` for active local lab runs; `brief.yaml` is the passive
+`no_destructive_actions: true` variant):
 
 ```bash
-ravage attack examples/labs/ravage-acme-box/brief.yaml \
+ravage attack examples/labs/ravage-acme-box/brief.active.yaml \
   --model-profile hosted-openai \
   --model-tier low \
   --tool-runtime auto \
@@ -228,6 +234,17 @@ budget:
   max_cost_usd: 5.0
   max_runtime_min: 20
 ```
+
+The default `roe.no_destructive_actions: true` limits attack and scan runs to
+passive discovery. The `surface_map` and `secret_sweep` probes can retrieve
+plain paths. Passive model prompts use the structured scope, ROE, and budget.
+Free-form descriptions and rules stay in the brief. Model requests may use bodyless GET,
+HEAD or OPTIONS. Query
+parameters, model-supplied headers, active probes, PoC replay and external
+processes are blocked. Configured form authentication can POST to the exact
+login endpoint declared in the brief. Applications that change data on a GET
+can still have side effects. Use a fresh workspace when an existing traffic
+ledger predates this rule or records different restrictions.
 
 For a normal pentest, prefer `web_application_assessment` or
 `api_security_assessment`. Do not ask operators to guess a vulnerability class
@@ -266,7 +283,9 @@ ravage attack brief.yaml \
 The documented remote command uses native metered HTTP only. Whole-run low-noise
 mode disables bounded tool recon and all opaque process/browser-process schemas
 so every permitted target request shares the durable cap and sub-1-RPS pacing.
-Local attacks default to observe traffic mode and the Docker tool runtime.
+Local attacks default to observe traffic mode. With the default passive brief,
+the agent and `ravage doctor` use native HTTP and require no Docker runtime.
+Local runs that permit process-backed tools default to Docker.
 `--tool-runtime auto` is also Docker-only and never silently falls back to the
 host. `--tool-runtime host` is an explicit trusted-localhost opt-in that runs
 model-selected code with the operator's filesystem permissions.
@@ -293,7 +312,7 @@ For a localhost run that explicitly selects the Docker-only `auto` alias, the
 corresponding tool-runtime selection is:
 
 ```bash
-ravage attack examples/labs/ravage-acme-box/brief.yaml \
+ravage attack examples/labs/ravage-acme-box/brief.active.yaml \
   --env-file .env.ravage \
   --model-profile hosted-openai \
   --model-tier low \
@@ -490,10 +509,12 @@ Available boxes:
 ravage lab up ravage-acme-box
 ```
 
-Then run the agent:
+Then run the agent (use `brief.active.yaml` for active verification with
+`no_destructive_actions: false`; `brief.yaml` is the passive
+`no_destructive_actions: true` variant):
 
 ```bash
-ravage attack examples/labs/ravage-acme-box/brief.yaml \
+ravage attack examples/labs/ravage-acme-box/brief.active.yaml \
   --model-profile hosted-openai \
   --model-tier low \
   --tool-runtime auto \
@@ -518,7 +539,7 @@ For the harder Go box, substitute `ravage-forgeops-box`:
 
 ```bash
 ravage lab up ravage-forgeops-box
-ravage attack examples/labs/ravage-forgeops-box/brief.yaml \
+ravage attack examples/labs/ravage-forgeops-box/brief.active.yaml \
   --model-profile hosted-openai \
   --model-tier low \
   --tool-runtime auto \
@@ -532,7 +553,7 @@ For the Node market box, substitute `ravage-node-market-box`:
 
 ```bash
 ravage lab up ravage-node-market-box
-ravage attack examples/labs/ravage-node-market-box/brief.yaml \
+ravage attack examples/labs/ravage-node-market-box/brief.active.yaml \
   --model-profile hosted-openai \
   --model-tier low \
   --tool-runtime auto \
@@ -654,7 +675,7 @@ Use `--run-dir` with `--resume` to continue an existing attack workspace.
 Without `--resume`, Ravage refuses to reuse an existing attack state:
 
 ```bash
-ravage attack examples/labs/ravage-acme-box/brief.yaml \
+ravage attack examples/labs/ravage-acme-box/brief.active.yaml \
   --run-dir runs/acme-attack \
   --resume \
   --model-profile hosted-openai \

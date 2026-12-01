@@ -231,6 +231,7 @@ def run_auth_preflight(
             in_scope=brief.scope.in_scope,
             out_of_scope=brief.scope.out_of_scope,
             max_rps=brief.roe.max_rps,
+            no_destructive_actions=brief.roe.no_destructive_actions,
         )
     except (TypeError, ValueError):
         return _failed_result(
@@ -242,8 +243,17 @@ def run_auth_preflight(
             "the target URL or engagement scope is invalid for this check",
         )
     configured_endpoints = [selected.health_check.endpoint.url]
-    if selected.flow.endpoint is not None:
-        configured_endpoints.append(selected.flow.endpoint.url)
+    for candidate_endpoint in (
+        selected.flow.endpoint,
+        selected.flow.refresh_endpoint,
+        selected.flow.totp.mfa_endpoint if selected.flow.totp is not None else None,
+        selected.flow.token_endpoint,
+        selected.flow.acs_endpoint,
+        selected.flow.discovery_endpoint,
+        selected.flow.idp_endpoint,
+    ):
+        if candidate_endpoint is not None and candidate_endpoint.scope == "target":
+            configured_endpoints.append(candidate_endpoint.url)
     if any(not base_session.in_scope(url) for url in configured_endpoints):
         return _failed_result(
             alias,
@@ -368,6 +378,9 @@ def _instrument_profile(profile: IdentityProfile, state: _ExecutionState) -> Ide
         login=login,
         health_check=health,
         secrets=profile.secrets,
+        health_check_ttl_seconds=profile.health_check_ttl_seconds,
+        token_header_name=profile.token_header_name,
+        token_prefix=profile.token_prefix,
     )
 
 

@@ -4,13 +4,14 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
-from urllib.parse import unquote_plus, urlsplit
+from urllib.parse import unquote_plus, urlencode, urlsplit
 
 import yaml  # type: ignore[import-untyped]
 
@@ -28,6 +29,8 @@ AUTHORIZATION_MATRIX_RESULT_SCHEMA = "ravage.authorization-matrix.result.v1"
 ANONYMOUS_ACTOR = "anonymous"
 
 _SAFE_METHOD = "GET"
+_STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_ALLOWED_METHODS = frozenset({_SAFE_METHOD, *_STATE_CHANGING_METHODS})
 _MIN_ACTORS = 2
 _MIN_HTTP_STATUS = 100
 _SUCCESS_STATUS_MIN = 200
@@ -43,6 +46,7 @@ _SAFE_DENIAL_STATUSES = frozenset({401, 403, 404})
 _RESERVED_ACTORS = frozenset({"anon", ANONYMOUS_ACTOR})
 _TOP_LEVEL_FIELDS = frozenset({"schema", "cases"})
 _CASE_FIELDS = frozenset({"id", "method", "url", "owner", "marker_env", "expect"})
+_STATE_CHANGING_CASE_FIELDS = _CASE_FIELDS | frozenset({"body", "content_type"})
 _REQUIRED_CASE_FIELDS = frozenset({"id", "url", "owner", "marker_env", "expect"})
 _IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _ENVIRONMENT_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
@@ -77,7 +81,7 @@ class AuthorizationObservationOutcome(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class AuthorizationMatrixCase:
-    """One concrete, read-only resource and its explicit access expectations."""
+    """One concrete resource and its explicit access expectations."""
 
     case_id: str
     url: str
@@ -85,6 +89,9 @@ class AuthorizationMatrixCase:
     marker_env: str
     expect: Mapping[str, AuthorizationExpectation | str]
     method: str = _SAFE_METHOD
+    body: str | None = None
+    content_type: str | None = None
+    allow_state_changing: bool = False
 
     def __post_init__(self) -> None:
         _require_identifier(self.case_id, "case id")
@@ -97,8 +104,22 @@ class AuthorizationMatrixCase:
                 "marker_env must be a non-empty environment variable name"
             )
         normalized_method = _require_string(self.method, "method").strip().upper()
-        if normalized_method != _SAFE_METHOD:
-            raise AuthorizationMatrixPlanError("authorization matrix cases permit GET only")
+        if not self.allow_state_changing:
+            if normalized_method != _SAFE_METHOD:
+                raise AuthorizationMatrixPlanError("authorization matrix cases permit GET only")
+            if self.body is not None or self.content_type is not None:
+                raise AuthorizationMatrixPlanError(
+                    "authorization matrix body/content_type requires allow_state_changing=True"
+                )
+        elif normalized_method not in _ALLOWED_METHODS:
+            raise AuthorizationMatrixPlanError(
+                f"unsupported authorization matrix method: {normalized_method}"
+            )
+        if self.body is not None and not isinstance(self.body, str):
+            raise AuthorizationMatrixPlanError("case body must be a string")
+        if self.content_type is not None:
+            normalized_ct = _require_string(self.content_type, "content_type").strip()
+            object.__setattr__(self, "content_type", normalized_ct)
 
         expectations: dict[str, AuthorizationExpectation] = {}
         for raw_actor, raw_expectation in self.expect.items():
@@ -395,6 +416,8 @@ class AuthorizationMatrixRunner:
                     method=case.method,
                     url=case.url,
                     marker=marker,
+                    body=case.body,
+                    content_type=case.content_type,
                 )
             )
             if _traffic_policy_halted(runtime, initial_snapshot):
@@ -436,6 +459,8 @@ class AuthorizationMatrixRunner:
                 method=case.method,
                 url=case.url,
                 marker=marker,
+                body=case.body,
+                content_type=case.content_type,
             )
             observations.append(first)
             if _traffic_policy_halted(runtime, initial_snapshot):
@@ -468,6 +493,8 @@ class AuthorizationMatrixRunner:
                 method=case.method,
                 url=case.url,
                 marker=marker,
+                body=case.body,
+                content_type=case.content_type,
             )
             observations.append(repeated)
             if _traffic_policy_halted(runtime, initial_snapshot):
@@ -531,19 +558,25 @@ def load_authorization_matrix_plan(
     path: Path,
     *,
     known_identities: Sequence[str],
+    allow_state_changing: bool = False,
 ) -> AuthorizationMatrixPlan:
     """Load one strict YAML plan and reject identities outside the auth configuration."""
     try:
         payload = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise AuthorizationMatrixPlanError("authorization matrix plan could not be loaded") from exc
-    return parse_authorization_matrix_plan(payload, known_identities=known_identities)
+    return parse_authorization_matrix_plan(
+        payload,
+        known_identities=known_identities,
+        allow_state_changing=allow_state_changing,
+    )
 
 
 def parse_authorization_matrix_plan(
     payload: object,
     *,
     known_identities: Sequence[str],
+    allow_state_changing: bool = False,
 ) -> AuthorizationMatrixPlan:
     """Validate already-decoded YAML using exact types and a closed field set."""
     if not isinstance(payload, Mapping):
@@ -561,13 +594,14 @@ def parse_authorization_matrix_plan(
             "authorization matrix plan cases must be a non-empty list"
         )
 
+    allowed_case_fields = _STATE_CHANGING_CASE_FIELDS if allow_state_changing else _CASE_FIELDS
     cases: list[AuthorizationMatrixCase] = []
     for raw_case in raw_cases:
         if not isinstance(raw_case, Mapping):
             raise AuthorizationMatrixPlanError("authorization matrix case must be a mapping")
         _require_exact_fields(
             raw_case,
-            allowed=_CASE_FIELDS,
+            allowed=allowed_case_fields,
             required=_REQUIRED_CASE_FIELDS,
         )
         raw_expect = raw_case.get("expect")
@@ -579,6 +613,18 @@ def parse_authorization_matrix_plan(
             if not isinstance(raw_value, str):
                 raise AuthorizationMatrixPlanError("expect values must be strings")
             expectation_mapping[actor] = raw_value
+        raw_body = raw_case.get("body")
+        if isinstance(raw_body, Mapping):
+            serialized_body: str | None = json.dumps(dict(raw_body), sort_keys=True)
+        elif raw_body is None:
+            serialized_body = None
+        elif isinstance(raw_body, str):
+            serialized_body = raw_body
+        else:
+            raise AuthorizationMatrixPlanError("case body must be a string or mapping")
+        raw_ct = raw_case.get("content_type")
+        if raw_ct is None and isinstance(raw_body, Mapping):
+            raw_ct = "application/json"
         case = AuthorizationMatrixCase(
             case_id=_mapping_string(raw_case, "id"),
             method=_mapping_string(raw_case, "method") if "method" in raw_case else _SAFE_METHOD,
@@ -586,6 +632,9 @@ def parse_authorization_matrix_plan(
             owner=_mapping_string(raw_case, "owner"),
             marker_env=_mapping_string(raw_case, "marker_env"),
             expect=expectation_mapping,
+            body=serialized_body,
+            content_type=_require_string(raw_ct, "content_type") if raw_ct is not None else None,
+            allow_state_changing=allow_state_changing,
         )
         _validate_case_actors(case, identities)
         cases.append(case)
@@ -672,13 +721,25 @@ def _request_observation(
     method: str,
     url: str,
     marker: str,
+    body: str | None = None,
+    content_type: str | None = None,
 ) -> AuthorizationObservation:
     try:
-        response = runtime.request(
-            None if actor == ANONYMOUS_ACTOR else actor,
-            method,
-            url,
-        )
+        actor_alias = None if actor == ANONYMOUS_ACTOR else actor
+        if body is not None or content_type is not None:
+            response = runtime.request(
+                actor_alias,
+                method,
+                url,
+                body=body,
+                content_type=content_type,
+            )
+        else:
+            response = runtime.request(
+                actor_alias,
+                method,
+                url,
+            )
         status = _response_status(response)
         body = _response_body_bytes(response)
         truncated = bool(response.truncated)

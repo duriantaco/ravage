@@ -11,7 +11,10 @@ from ravage.agent_core.ai_agent import (
     AIWebAgentSettings,
     _captured_proof_count,
     _final_is_premature,
+    _is_duplicate_http_action_in_epoch,
+    _repeat_context,
     _resolve_same_turn_harness_action,
+    _update_state_from_action,
     run_ai_web_agent,
 )
 
@@ -377,7 +380,10 @@ def test_third_identical_action_is_replaced_before_execution(
     }
     model = ScriptedModelClient([repeated, repeated, repeated])
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(
+        BRIEF_YAML.replace("no_destructive_actions: true", "no_destructive_actions: false"),
+        encoding="utf-8",
+    )
 
     run_ai_web_agent(
         brief_path=brief_path,
@@ -448,6 +454,233 @@ def test_completed_task_queue_synthesizes_terminal_without_another_model_turn(
     assert finished["payload"]["termination_reason"] == "agent_final"
     saved = json.loads((tmp_path / "workspace" / "working_state.json").read_text())
     assert saved["state"]["phase"] == "done"
+
+
+def test_same_epoch_duplicate_http_request_and_validate_poc_skip_without_dispatch_while_new_auth_header_and_transient_retry_allowed(
+    tmp_path: Path,
+) -> None:
+    from uuid import uuid4
+
+    from ravage.agent_core.action_executor import execute_action
+    from ravage.run_data.audit import AuditStore
+    from ravage.run_data.workspace import AgentWorkspace
+
+    target_url = "http://127.0.0.1:8765"
+    state = AgentState(turn=20)
+    state.surface = {
+        "target_url": target_url,
+        "origin": target_url,
+        "flag_objective": True,
+        "proof_recognition_enabled": True,
+        "auth_epoch": 0,
+        "completed_probe_epochs": [
+            f"{probe}|{target_url}|epoch=0"
+            for probe in (
+                "surface_map",
+                "default_credentials",
+                "stateful_session",
+                "sqli_auth_transition",
+                "sqli_differential",
+                "sqli_exploit",
+                "direct_exposure",
+                "secret_sweep",
+            )
+        ],
+    }
+    state.tasks = [
+        _task("surface-map", priority=70, status="in_progress"),
+        _task("stateful-session", priority=99, status="blocked"),
+    ]
+
+    settings = AIWebAgentSettings(proof_recognition_enabled=True)
+
+    # 1. Execute GET /dashboard and POST /login once in auth_epoch=0.
+    get_dashboard = {
+        "action": "http_request",
+        "task_id": "surface-map",
+        "method": "GET",
+        "path": "/dashboard",
+    }
+    post_login = {
+        "action": "http_request",
+        "task_id": "stateful-session",
+        "method": "POST",
+        "path": "/login",
+        "form": {"username": "alice", "password": "wrong"},
+    }
+    poc_action = {
+        "action": "validate_poc",
+        "task_id": "surface-map",
+        "finding": {"vuln_class": "information_disclosure"},
+        "steps": [{"method": "GET", "url": f"{target_url}/dashboard"}],
+    }
+    for action in (get_dashboard, post_login, poc_action):
+        assert _is_duplicate_http_action_in_epoch(state, action) is False
+        state.ledger.remember(action, context=_repeat_context(state, action=action))
+        _update_state_from_action(
+            state,
+            action=action,
+            outcome={"ok": True, "outcome": "observed", "repeat_count": 1, "observation": "200 OK"},
+            pre_auth_epoch=0,
+        )
+        assert _is_duplicate_http_action_in_epoch(state, action) is True
+
+    dispatched_http: list[dict[str, object]] = []
+
+    def _forbid_http_dispatch(
+        *,
+        node_id: str,
+        arguments: dict[str, object],
+        action_id: str,
+        source_informed: bool = False,
+    ) -> object:
+        del node_id, action_id, source_informed
+        dispatched_http.append(dict(arguments))
+        raise AssertionError("Duplicate HTTP action must not dispatch any target request")
+
+    class _ForbidRuntime:
+        def run_command(self, *args: object, **kwargs: object) -> object:
+            raise AssertionError("No shell command may be dispatched")
+
+        def run_python(self, *args: object, **kwargs: object) -> object:
+            raise AssertionError("No Python helper may be dispatched")
+
+    workspace = AgentWorkspace.open(tmp_path / "ws")
+    audit = AuditStore(tmp_path / "audit.db")
+    engagement_id = uuid4()
+
+    # Re-proposing identical GET /dashboard, POST /login, and validate_poc must skip without dispatch!
+    for idx, (proposal, expected_kind, expected_summary) in enumerate(
+        (
+            (get_dashboard, "http_request", "GET /dashboard"),
+            (post_login, "http_request", "POST /login"),
+            (poc_action, "validate_poc", "GET /dashboard"),
+        ),
+        start=21,
+    ):
+        resolved, reason = _resolve_same_turn_harness_action(
+            state=state,
+            proposed_action=proposal,
+            selected_action=proposal,
+            turn=idx,
+            max_turns=30,
+            settings=settings,
+        )
+        assert reason == "skipped_duplicate"
+        assert resolved["action"] == "skipped_duplicate"
+        assert resolved["skipped_action_kind"] == expected_kind
+        assert "probe" not in resolved
+        assert expected_summary in str(resolved["reason"])
+        assert expected_summary in str(resolved["notes"])
+
+        result = execute_action(
+            resolved,
+            target_url=target_url,
+            runtime=_ForbidRuntime(),  # type: ignore[arg-type]
+            state=state,
+            workspace=workspace,
+            audit=audit,
+            engagement_id=engagement_id,
+            repeat_count=0,
+            max_observation_chars=2000,
+            max_transcript_chars=2000,
+            action_id=f"act-http-dup-{idx}",
+            http_executor=_forbid_http_dispatch,
+        )
+        assert result.ok is False
+        assert result.outcome == "skipped_duplicate"
+
+    assert dispatched_http == []
+
+    # 2. Same-epoch GET /admin with a NEW Authorization or Cookie header has a distinct
+    #    unsanitized fingerprint and is NEVER blocked!
+    get_admin_anon = {
+        "action": "http_request",
+        "task_id": "stateful-session",
+        "method": "GET",
+        "path": "/admin",
+    }
+    state.ledger.remember(get_admin_anon, context=_repeat_context(state, action=get_admin_anon))
+    _update_state_from_action(
+        state,
+        action=get_admin_anon,
+        outcome={"ok": False, "outcome": "observed", "repeat_count": 1, "observation": "403 Forbidden"},
+        pre_auth_epoch=0,
+    )
+    assert _is_duplicate_http_action_in_epoch(state, get_admin_anon) is True
+
+    get_admin_bearer = {
+        **get_admin_anon,
+        "headers": {"Authorization": "Bearer upgraded-admin-token"},
+    }
+    get_admin_cookie = {
+        **get_admin_anon,
+        "headers": {"Cookie": "session=admin-role-cookie"},
+    }
+    for upgraded in (get_admin_bearer, get_admin_cookie):
+        assert _is_duplicate_http_action_in_epoch(state, upgraded) is False
+        resolved, reason = _resolve_same_turn_harness_action(
+            state=state,
+            proposed_action=upgraded,
+            selected_action=upgraded,
+            turn=25,
+            max_turns=30,
+            settings=settings,
+        )
+        assert reason is None
+        assert resolved == upgraded
+
+    # 3. Transient transport error, timeout, timed_out, or timed_out=True flag does NOT block a retry!
+    for outcome_payload, path in (
+        ({"ok": False, "outcome": "http_transport_error", "repeat_count": 1, "observation": "err"}, "/reports"),
+        ({"ok": False, "outcome": "timeout", "repeat_count": 1, "observation": "timeout"}, "/export"),
+        ({"ok": False, "outcome": "timed_out", "repeat_count": 1, "observation": "timed_out"}, "/slow"),
+        ({"ok": False, "outcome": "observed", "timed_out": True, "repeat_count": 1, "observation": "slow"}, "/flagged-timeout"),
+    ):
+        transient_req = {
+            "action": "http_request",
+            "task_id": "surface-map",
+            "method": "GET",
+            "path": path,
+        }
+        pre_ctx = _repeat_context(state, action=transient_req)
+        state.ledger.remember(transient_req, context=pre_ctx)
+        _update_state_from_action(
+            state,
+            action=transient_req,
+            outcome=outcome_payload,
+            pre_auth_epoch=0,
+            pre_repeat_context=pre_ctx,
+        )
+        assert _is_duplicate_http_action_in_epoch(state, transient_req) is False
+        resolved, reason = _resolve_same_turn_harness_action(
+            state=state,
+            proposed_action=transient_req,
+            selected_action=transient_req,
+            turn=26,
+            max_turns=30,
+            settings=settings,
+        )
+        assert reason is None
+        assert resolved == transient_req
+
+        # Once the retry executes and succeeds, a 3rd identical call IS blocked.
+        retry_ctx = _repeat_context(state, action=transient_req)
+        state.ledger.remember(transient_req, context=retry_ctx)
+        _update_state_from_action(
+            state,
+            action=transient_req,
+            outcome={"ok": True, "outcome": "observed", "repeat_count": 2, "observation": "200 OK"},
+            pre_auth_epoch=0,
+            pre_repeat_context=retry_ctx,
+        )
+        assert _is_duplicate_http_action_in_epoch(state, transient_req) is True
+
+    # 4. Advancing post_auth_recon_epoch updates _repeat_context so post-recon replay is fresh.
+    assert "post-auth-recon:" not in _repeat_context(state, action=get_dashboard)
+    state.surface["post_auth_recon_epoch"] = 1
+    assert "post-auth-recon:1" in _repeat_context(state, action=get_dashboard)
+    assert _is_duplicate_http_action_in_epoch(state, get_dashboard) is False
 
 
 def _patch_single_surface_task(monkeypatch: pytest.MonkeyPatch) -> None:

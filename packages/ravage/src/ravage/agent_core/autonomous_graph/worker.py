@@ -4,9 +4,11 @@ import asyncio
 import hashlib
 import json
 import math
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from ravage.agent_core.autonomous_graph.budget_phase import (
@@ -45,6 +47,7 @@ from ravage.agent_core.autonomous_graph.models import (
     GraphNodeStatus,
     GraphObjective,
     GraphStatus,
+    GraphStepSummary,
     Hypothesis,
     RaceClaimStatus,
 )
@@ -356,6 +359,7 @@ class GraphWorker:
             investigation_context=investigation_context,
             budget_directive=graph_budget_directive(
                 self.coordinator.state,
+                now_epoch=self._clock(),
             ),
         )
         await asyncio.to_thread(
@@ -466,7 +470,10 @@ class GraphWorker:
         self.assert_owned("worker_dispatch")
         try:
             authorize_budget_phase_action(
-                graph_budget_directive(self.coordinator.state),
+                graph_budget_directive(
+                    self.coordinator.state,
+                    now_epoch=self._clock(),
+                ),
                 node=self.coordinator.state.nodes[node_id],
                 action=action,
             )
@@ -1578,6 +1585,12 @@ class GraphWorker:
             message = f"durable_action_application_failed:{type(exc).__name__}"
             raise GraphDurabilityError(message) from exc
 
+    def _clock(self) -> float:
+        clock = getattr(self.coordinator, "_clock", None)
+        if callable(clock):
+            return float(clock())
+        return time.time()
+
     @staticmethod
     def _result(  # noqa: PLR0913 - explicit immutable result construction.
         node_id: str,
@@ -1610,26 +1623,100 @@ class GraphRunner:
         worker: GraphWorker,
         *,
         dispatch_planner: GraphDispatchPlanner | None = None,
+        control_signal_path: Path | None = None,
+        control_poll_seconds: float = 0.25,
     ) -> None:
+        if control_poll_seconds <= 0:
+            message = "control_poll_seconds must be greater than zero"
+            raise ValueError(message)
         self.worker = worker
         self.coordinator = worker.coordinator
         beliefs = (
             worker.investigation_engine.beliefs if worker.investigation_engine is not None else None
         )
         self.dispatch_planner = dispatch_planner or GraphDispatchPlanner(beliefs)
+        self.control_signal_path = control_signal_path
+        self.control_poll_seconds = control_poll_seconds
 
-    async def run(self) -> GraphRunResult:  # noqa: C901 - explicit failure arbitration.
+    def _clock(self) -> float:
+        clock = getattr(self.coordinator, "_clock", None)
+        if callable(clock):
+            return float(clock())
+        return time.time()
+
+    async def _update_runner_state(
+        self,
+        *,
+        resume: bool = False,
+        flush_wall: bool = False,
+        keep_running: bool = True,
+        step_result: WorkerStepResult | None = None,
+    ) -> None:
+        lock = getattr(self.coordinator, "_lock", None)
+
+        def _apply() -> None:
+            state = self.coordinator.state
+            now = self._clock()
+            if flush_wall:
+                state.flush_active_wall_time(now, keep_running=keep_running)
+            if resume:
+                state.mark_resumed(now)
+            if step_result is not None:
+                state.record_step_summary(_step_summary_from_result(step_result))
+            if self.coordinator.state_path is not None:
+                state.save(self.coordinator.state_path)
+
+        if isinstance(lock, asyncio.Lock):
+            async with lock:
+                _apply()
+        else:
+            _apply()
+
+    async def run(self) -> GraphRunResult:  # noqa: C901, PLR0912 - explicit failure arbitration.
         tasks: dict[str, asyncio.Task[WorkerStepResult]] = {}
         steps: list[WorkerStepResult] = []
+        review_history: list[object] = list(self.coordinator.state.recent_steps)
+        paused = False
+        if self.coordinator.state.status is GraphStatus.RUNNING:
+            await self._update_runner_state(resume=True)
         try:
             while self.coordinator.state.status is GraphStatus.RUNNING:
                 self.worker.assert_owned("graph_runner_iteration")
-                await self._start_ready_nodes()
-                for node in self.coordinator.state.running_nodes:
-                    if node.node_id not in tasks:
-                        tasks[node.node_id] = asyncio.create_task(self.worker.step(node.node_id))
+                control = _read_control_signal(
+                    self.coordinator.state_path,
+                    self.control_signal_path,
+                )
+                if control is not None and control[0] == "cancel":
+                    cancel_reason = (
+                        f"control_signal_cancel:{control[1]}"
+                        if control[1]
+                        else "control_signal_cancel"
+                    )
+                    await self._update_runner_state(flush_wall=True, keep_running=False)
+                    await self.coordinator.stop_graph(
+                        status=GraphStatus.STOPPED,
+                        reason=cancel_reason,
+                    )
+                    break
+                if control is not None and control[0] == "pause":
+                    if not tasks:
+                        if not paused:
+                            await self._update_runner_state(flush_wall=True, keep_running=False)
+                            paused = True
+                        await asyncio.sleep(self.control_poll_seconds)
+                        continue
+                else:
+                    if paused:
+                        await self._update_runner_state(resume=True)
+                        paused = False
+                    await self._start_ready_nodes()
+                    for node in self.coordinator.state.running_nodes:
+                        if node.node_id not in tasks:
+                            tasks[node.node_id] = asyncio.create_task(
+                                self.worker.step(node.node_id)
+                            )
                 if not tasks:
-                    if await self.worker.try_stall_review(tuple(steps)):
+                    if await self.worker.try_stall_review(tuple(review_history)):
                         continue
                     await self.coordinator.stop_graph(
                         status=GraphStatus.EXHAUSTED,
@@ -1647,7 +1734,14 @@ class GraphRunner:
                     )
                     del tasks[node_id]
                     try:
-                        steps.append(task.result())
+                        step_result = task.result()
+                        steps.append(step_result)
+                        review_history.append(step_result)
+                        await self._update_runner_state(
+                            flush_wall=True,
+                            keep_running=self.coordinator.state.status is GraphStatus.RUNNING,
+                            step_result=step_result,
+                        )
                         await self._yield_settled_turn(node_id)
                     except asyncio.CancelledError:
                         raise
@@ -1663,15 +1757,21 @@ class GraphRunner:
                                 node_id,
                                 reason=(f"unhandled_worker_error:{type(exc).__name__}:{exc}"),
                             )
-                        steps.append(
-                            WorkerStepResult(
-                                node_id=node_id,
-                                kind=WorkerStepKind.CRASHED,
-                                reason=f"unhandled_worker_error:{type(exc).__name__}",
-                            )
+                        crash_step = WorkerStepResult(
+                            node_id=node_id,
+                            kind=WorkerStepKind.CRASHED,
+                            reason=f"unhandled_worker_error:{type(exc).__name__}",
+                        )
+                        steps.append(crash_step)
+                        review_history.append(crash_step)
+                        await self._update_runner_state(
+                            flush_wall=True,
+                            keep_running=self.coordinator.state.status is GraphStatus.RUNNING,
+                            step_result=crash_step,
                         )
         finally:
             await self._settle_remaining_tasks(tasks, steps)
+            await self._update_runner_state(flush_wall=True, keep_running=False)
         return GraphRunResult(
             status=self.coordinator.state.status,
             reason=self.coordinator.state.last_reason,
@@ -2089,6 +2189,65 @@ def _durable_tool_result_payload(
             else None
         ),
     }
+
+
+def _step_summary_from_result(step: WorkerStepResult) -> GraphStepSummary:
+    return GraphStepSummary(
+        node_id=step.node_id,
+        kind=step.kind.value,
+        reason=step.reason,
+        loop_decision=(
+            step.loop_decision.to_json() if step.loop_decision is not None else None
+        ),
+    )
+
+
+def _control_signal_candidates(
+    state_path: Path | None,
+    explicit_path: Path | None,
+) -> tuple[Path, ...]:
+    if explicit_path is not None:
+        return (explicit_path,)
+    if state_path is None:
+        return ()
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    current = state_path.parent
+    for _ in range(3):
+        candidate = current / "control-signal.json"
+        if candidate not in seen:
+            seen.add(candidate)
+            candidates.append(candidate)
+        if current.parent == current:
+            break
+        current = current.parent
+    return tuple(candidates)
+
+
+def _read_control_signal(
+    state_path: Path | None,
+    explicit_path: Path | None,
+) -> tuple[str, str] | None:
+    best: tuple[str, float, str, str] | None = None
+    for path in _control_signal_candidates(state_path, explicit_path):
+        try:
+            stat = path.stat()
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        action = str(payload.get("action") or "").strip().lower()
+        if action not in {"pause", "resume", "cancel"}:
+            continue
+        reason = str(payload.get("reason") or "").strip()
+        updated_at = str(payload.get("updated_at") or "").strip()
+        candidate = (updated_at, stat.st_mtime, action, reason)
+        if best is None or candidate[:2] >= best[:2]:
+            best = candidate
+    if best is None:
+        return None
+    return best[2], best[3]
 
 
 def _canonical_digest(value: object) -> str:

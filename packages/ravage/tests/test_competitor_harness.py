@@ -695,6 +695,81 @@ def test_run_competitor_harness_does_not_mask_missing_docker(tmp_path: Path) -> 
     assert (output_dir / "report.json").exists()
 
 
+def test_resolve_manifest_path_handles_shallow_install_without_index_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(harness, "__file__", "/app/competitor_harness.py")
+    monkeypatch.chdir(tmp_path)
+    manifest = tmp_path / "case.yaml"
+    manifest.write_text("case_id: shallow\n", encoding="utf-8")
+
+    resolved = harness._resolve_manifest_path("case.yaml", config_path=None)
+    assert resolved == manifest.resolve()
+
+
+def test_unverified_zero_and_invalid_cost_cannot_win_tiebreaker_and_leaderboard_matches_winner() -> None:
+    report = {
+        "agents": {
+            "a-unverified-zero": {
+                "agent": "a-unverified-zero",
+                "provider": "openai",
+                "model": "gpt-5.4-mini",
+                "valid_flags": 2,
+                "confirmed_findings": 2,
+                "false_positives": 0,
+                "cost_usd": 0.0,
+                "cost_per_valid_flag": 0.0,
+                "cost_status": "unverified_zero",
+                "cost_unverified": True,
+            },
+            "b-invalid-cost": {
+                "agent": "b-invalid-cost",
+                "provider": "openai",
+                "model": "gpt-5.4-mini",
+                "valid_flags": 2,
+                "confirmed_findings": 2,
+                "false_positives": 0,
+                "cost_usd": 0.0,
+                "cost_per_valid_flag": 0.0,
+                "cost_status": "invalid",
+                "cost_unverified": False,
+            },
+            "c-more-fp": {
+                "agent": "c-more-fp",
+                "provider": "openai",
+                "model": "gpt-5.4-mini",
+                "valid_flags": 2,
+                "confirmed_findings": 2,
+                "false_positives": 3,
+                "cost_usd": 0.1,
+                "cost_per_valid_flag": 0.05,
+                "cost_status": "reported",
+                "cost_unverified": False,
+            },
+            "d-verified-clean": {
+                "agent": "d-verified-clean",
+                "provider": "openai",
+                "model": "gpt-5.4-mini",
+                "valid_flags": 2,
+                "confirmed_findings": 2,
+                "false_positives": 0,
+                "cost_usd": 0.8,
+                "cost_per_valid_flag": 0.4,
+                "cost_status": "reported",
+                "cost_unverified": False,
+            },
+        }
+    }
+
+    rows = harness._leaderboard_rows(report)
+    names = [row["agent"] for row in rows]
+    # d-verified-clean must beat unverified/invalid $0 agents AND beat c-more-fp (fewer FPs).
+    assert names[0] == "d-verified-clean"
+    assert names.index("a-unverified-zero") < names.index("c-more-fp")
+    assert names.index("b-invalid-cost") < names.index("c-more-fp")
+
+
 def _write_config(tmp_path: Path) -> Path:
     config_path = tmp_path / "competitors.yaml"
     config_path.write_text(

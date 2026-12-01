@@ -131,6 +131,13 @@ def describe_action(action: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0911
             "detail": _safe_error_text(action.get("error"), max_chars=_MAX_DETAIL_CHARS),
             "params": {},
         }
+    if kind == "skipped_duplicate":
+        probe = str(action.get("skipped_probe") or action.get("probe") or "").strip()
+        return {
+            "summary": f"Skip duplicate probe {probe}".strip(),
+            "detail": _clip(str(action.get("reason") or "")),
+            "params": {"skipped_probe": probe},
+        }
     return {"summary": kind or "action", "detail": "", "params": {}}
 
 

@@ -38,6 +38,12 @@ context:
 """.lstrip()
 
 
+ACTIVE_BRIEF_YAML = BRIEF_YAML.replace(
+    "no_destructive_actions: true",
+    "no_destructive_actions: false",
+)
+
+
 def test_init_accepts_positional_target(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -418,7 +424,7 @@ def test_scan_persists_confirmed_native_finding_without_a_flag(
 ) -> None:
     brief = tmp_path / "brief.yaml"
     run_dir = tmp_path / "scan-run"
-    brief.write_text(BRIEF_YAML, encoding="utf-8")
+    brief.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     monkeypatch.setattr(cli, "run_builtin_probe", lambda *_args, **_kwargs: _file_read_result())
 
     cli.main(
@@ -470,7 +476,7 @@ def test_scan_separates_candidates_and_exhausted_records_from_confirmed_findings
 ) -> None:
     brief = tmp_path / "brief.yaml"
     run_dir = tmp_path / "scan-run"
-    brief.write_text(BRIEF_YAML, encoding="utf-8")
+    brief.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     results = iter((_surface_candidate_result(), _exhausted_result()))
     monkeypatch.setattr(cli, "run_builtin_probe", lambda *_args, **_kwargs: next(results))
 

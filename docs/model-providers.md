@@ -253,6 +253,32 @@ search are not included in Ravage's token estimate. An unknown
 a paid request. Review the provider's [data-handling
 terms](https://abliteration.ai/data-handling) before sending target evidence.
 
+## Hosted xAI Routes
+
+For `hosted-xai`:
+
+```dotenv
+# .env.ravage
+XAI_API_KEY=your_key_here
+RAVAGE_XAI_MID_MODEL=grok-4.3
+```
+
+Use:
+
+```text
+--model-profile hosted-xai --model-tier mid
+```
+
+Ravage calls xAI's OpenAI-compatible Chat Completions API at
+`https://api.x.ai/v1` using `XAI_API_KEY`. The built-in `high`, `mid`, and
+`low` tiers default to `grok-4.3` and can be overridden with
+`RAVAGE_XAI_HIGH_MODEL`, `RAVAGE_XAI_MID_MODEL`, and `RAVAGE_XAI_LOW_MODEL`.
+
+These are hosted paid-risk routes and require `--allow-paid-models`. Built-in
+standard pricing is included for `grok-4.3`, `grok-4`, `grok-4-fast`, `grok-3`,
+and `grok-3-mini`. An unknown `RAVAGE_XAI_*_MODEL` override remains unpriced
+and is not ready until its prices are provided in a custom model config.
+
 ## Attack Example
 
 Run the local Acme lab first:
@@ -261,12 +287,14 @@ Run the local Acme lab first:
 ravage lab up ravage-acme-box
 ```
 
-Then run the agent with a local route:
+Then run the agent with a local route (use `brief.active.yaml` for active
+local lab verification with `no_destructive_actions: false`; `brief.yaml` is
+the passive `no_destructive_actions: true` variant):
 
 ```bash
 RAVAGE_OLLAMA_MODEL=qwen2.5-coder:32b \
 OLLAMA_BASE_URL=http://localhost:11434/v1 \
-ravage attack examples/labs/ravage-acme-box/brief.yaml \
+ravage attack examples/labs/ravage-acme-box/brief.active.yaml \
   --model-profile local-ollama \
   --model-tier mid \
   --tool-runtime auto \
@@ -277,7 +305,7 @@ ravage attack examples/labs/ravage-acme-box/brief.yaml \
 For hosted routes:
 
 ```bash
-ravage attack examples/labs/ravage-acme-box/brief.yaml \
+ravage attack examples/labs/ravage-acme-box/brief.active.yaml \
   --model-profile hosted-openai \
   --model-tier low \
   --allow-paid-models \
@@ -400,11 +428,12 @@ built-in chat client:
 | --- | --- | --- |
 | `openai` | Yes, native OpenAI | Default native endpoint; use `custom_openai` for gateways |
 | `anthropic` | Yes, native Messages API | Default native endpoint; use LiteLLM for gateways |
+| `xai` | Yes, OpenAI-compatible hosted | `XAI_API_KEY` (`https://api.x.ai/v1`); built-in pricing for `grok-*` |
+| `abliteration`, `gemini`, `openrouter`, `groq`, `together`, `fireworks`, `mistral`, `deepseek` | Yes, OpenAI-compatible hosted | Provider API key plus built-in or explicit pricing |
 | `ollama`, `lmstudio`, `llamacpp`, `vllm` | Yes, OpenAI-compatible local | A reachable local endpoint |
 | `litellm` | Yes, OpenAI-compatible gateway | Gateway URL plus explicit pricing |
 | `custom_openai` | Yes, OpenAI-compatible gateway | Explicit `base_url` plus explicit pricing |
-| `gemini`, `openrouter`, `azure`, `bedrock`, `vertex` | No | Use a configured LiteLLM or `custom_openai` gateway |
-| `groq`, `together`, `fireworks`, `mistral`, `deepseek` | No | Use a configured LiteLLM or `custom_openai` gateway |
+| `azure`, `bedrock`, `vertex` | No | Use a configured LiteLLM or `custom_openai` gateway |
 
 Unsupported direct provider kinds report `ready=false`, even if credentials
 and pricing are present. The built-in client rejects them before constructing

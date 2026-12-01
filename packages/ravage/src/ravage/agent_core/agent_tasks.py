@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from ravage.agent_core.agent_state import AgentState
 
@@ -47,6 +48,11 @@ class _TaskSurface:
     markers: list[str]
     text: str
     idor_surface: bool
+    has_login_form: bool = False
+    auth_gated_routes: bool = False
+    authenticated: bool = False
+    default_credentials_attempted: bool = False
+    has_captcha_surface: bool = False
 
 
 def refresh_mission_board(
@@ -65,6 +71,11 @@ def refresh_mission_board(
         previous = existing.get(task_id)
         if previous:
             _preserve_task_progress(task, previous)
+        if _task_proof_captured(task_id=task_id, state=state) or _data_query_confirmed_for_assessment(
+            task_id=task_id,
+            state=state,
+        ):
+            task["status"] = "done"
         merged.append(task)
 
     for task in state.tasks:
@@ -122,9 +133,11 @@ def update_mission_from_action(
     _record_task_evidence(task, action=action, result=result, observation=observation)
     task["status"] = _status_after_action(
         task=task,
+        action=action,
         result=result,
         attempts=attempts,
         observation=observation,
+        outcome=outcome,
         state=state,
     )
 
@@ -168,16 +181,34 @@ def _record_task_evidence(
 def _status_after_action(
     *,
     task: dict[str, object],
+    action: Mapping[str, object],
     result: str,
     attempts: int,
     observation: str,
+    outcome: Mapping[str, object],
     state: AgentState,
 ) -> str:
     current_status = _status(task.get("status"))
     task_id = str(task.get("id") or "")
 
-    if _action_completed_task(state=state, result=result):
+    if _action_completed_task(state=state, result=result, outcome=outcome):
         return "done"
+    if current_status == "done":
+        return "done"
+    if _task_proof_captured(task_id=task_id, state=state):
+        return "done"
+    if _data_query_confirmed_for_assessment(task_id=task_id, state=state):
+        return "done"
+    if _input_reflection_exhausted(
+        task_id=task_id,
+        action=action,
+        result=result,
+        attempts=attempts,
+        observation=observation,
+        outcome=outcome,
+        state=state,
+    ):
+        return "blocked"
     if _flag_sweep_has_gone_stale(task_id=task_id, result=result, attempts=attempts):
         return "blocked"
     if _flag_sweep_has_low_value_signal(
@@ -204,12 +235,210 @@ def _action_completed_task(
     *,
     state: AgentState,
     result: str,
+    outcome: Mapping[str, object] | None = None,
 ) -> bool:
-    if result == "flag_candidate":
+    if result in {"flag_candidate", "flag_captured", "proof_confirmed"}:
+        return True
+    if outcome is not None and (outcome.get("flag") or outcome.get("flag_captured")):
         return True
     if result == "finding_confirmed":
         return not _flag_objective_enabled(state.surface)
     return False
+
+
+def _task_proof_captured(*, task_id: str, state: AgentState) -> bool:
+    if not task_id:
+        return False
+    captured = state.surface.get("proof_captured_tasks")
+    if isinstance(captured, list) and task_id in captured:
+        return True
+    closed_routes = state.surface.get("closed_routes")
+    if isinstance(closed_routes, list):
+        for entry in closed_routes:
+            if not isinstance(entry, Mapping):
+                continue
+            if str(entry.get("task_id") or "") == task_id and (
+                not _flag_objective_enabled(state.surface)
+                or str(entry.get("reason") or "") == "finding_confirmed_and_proof_captured"
+            ):
+                return True
+    return False
+
+
+def _data_query_confirmed_for_assessment(*, task_id: str, state: AgentState) -> bool:
+    if task_id != "data-query" or _flag_objective_enabled(state.surface):
+        return False
+    confirmed_tasks = state.surface.get("confirmed_finding_tasks")
+    if isinstance(confirmed_tasks, list) and "data-query" in confirmed_tasks:
+        return True
+    for recorded in state.actions:
+        if str(recorded.get("outcome") or "") != "finding_confirmed":
+            continue
+        if str(recorded.get("task_id") or "") == "data-query":
+            return True
+        if str(recorded.get("probe") or "") in {
+            "sqli_differential",
+            "sqli_exploit",
+            "filtered_query_bypass",
+            "preg_match_subject",
+        }:
+            return True
+    return False
+
+
+def _input_reflection_exhausted(
+    *,
+    task_id: str,
+    action: Mapping[str, object],
+    result: str,
+    attempts: int,
+    observation: str,
+    outcome: Mapping[str, object],
+    state: AgentState,
+) -> bool:
+    if task_id != "input-reflection":
+        return False
+    if _flag_objective_enabled(state.surface):
+        return False
+    lower_obs = observation.lower()
+    if (
+        result in {"finding_confirmed", "flag_candidate"}
+        or outcome.get("confirmed_finding") is True
+        or "client_side_execution" in lower_obs
+    ):
+        return False
+    probe = str(action.get("probe") or "").strip()
+    if probe == "dom_execution":
+        if _observation_indicates_browser_unavailable(lower_obs):
+            return True
+        if (
+            outcome.get("ok") is False
+            or result in BLOCKING_OUTCOMES
+            or "confirmed executions=0" in lower_obs
+        ):
+            return True
+    if state.surface.get("dom_execution_unavailable") is True and attempts >= 1:
+        return True
+    if attempts >= 1 and _xss_context_has_run(state, action=action) and _xss_contexts_escaped_inert(state):
+        return True
+    if attempts >= 2 and _xss_context_has_run(state, action=action):
+        return True
+    return probe in {"reflection_value_boundary", "xss_filter_constraint"} and attempts >= 2
+
+
+def _xss_contexts_escaped_inert(state: AgentState) -> bool:
+    raw_items = state.signals.get("xss_contexts", [])
+    if not raw_items:
+        inert_endpoints = state.surface.get("inert_xss_endpoints")
+        return isinstance(inert_endpoints, list) and bool(inert_endpoints)
+    contexts: list[Mapping[str, object]] = []
+    profiles: list[Mapping[str, object]] = []
+    for item in raw_items:
+        parsed: Mapping[str, object] | None = None
+        if isinstance(item, Mapping):
+            parsed = item
+        elif isinstance(item, str):
+            text = item.strip()
+            if text.startswith("{"):
+                try:
+                    decoded = json.loads(text)
+                except json.JSONDecodeError:
+                    decoded = None
+                if isinstance(decoded, Mapping):
+                    parsed = decoded
+        if not parsed:
+            continue
+        if str(parsed.get("type") or "") == "xss_filter_profile":
+            profiles.append(parsed)
+        elif parsed.get("context"):
+            contexts.append(parsed)
+    if not profiles:
+        return False
+
+    def _matching_profile(ctx: Mapping[str, object]) -> Mapping[str, object] | None:
+        ctx_url = str(ctx.get("url") or "")
+        ctx_input = str(ctx.get("input") or "")
+        for profile in profiles:
+            if (
+                str(profile.get("url") or "") == ctx_url
+                and str(profile.get("input") or "") == ctx_input
+            ):
+                return profile
+        return profiles[0]
+
+    def _bucket_set(profile: Mapping[str, object], key: str) -> set[str]:
+        value = profile.get(key)
+        if not isinstance(value, list):
+            return set()
+        return {str(entry).strip().lower() for entry in value if str(entry).strip()}
+
+    url_attributes = frozenset({"href", "src", "action", "formaction", "data", "srcdoc"})
+    if not contexts:
+        for profile in profiles:
+            blocked_or_encoded = _bucket_set(profile, "encoded") | _bucket_set(profile, "blocked")
+            if not {"angle_brackets", "quotes"}.issubset(blocked_or_encoded):
+                return False
+        return True
+
+    for ctx in contexts:
+        profile = _matching_profile(ctx)
+        if profile is None:
+            return False
+        blocked_or_encoded = _bucket_set(profile, "encoded") | _bucket_set(profile, "blocked")
+        allowed = _bucket_set(profile, "allowed")
+        context_name = str(ctx.get("context") or "").strip().lower()
+        attr_name = str(ctx.get("attribute_name") or "").strip().lower()
+        if context_name == "html_attribute_quoted":
+            if attr_name.startswith("on"):
+                return False
+            if (
+                attr_name in url_attributes
+                and "javascript_protocol" in allowed
+                and "javascript_protocol" not in blocked_or_encoded
+            ):
+                return False
+            if not {"angle_brackets", "quotes"}.issubset(blocked_or_encoded):
+                return False
+            continue
+        if context_name == "html_body":
+            if "angle_brackets" not in blocked_or_encoded:
+                return False
+            continue
+        if context_name.startswith("js_string"):
+            if not {"angle_brackets", "quotes"}.issubset(blocked_or_encoded):
+                return False
+            continue
+        return False
+    return True
+
+
+def _observation_indicates_browser_unavailable(lower_observation: str) -> bool:
+    if "browser backend unavailable" in lower_observation:
+        return True
+    if "playwright" in lower_observation and any(
+        marker in lower_observation
+        for marker in (
+            "unavailable",
+            "not installed",
+            "no module named",
+            "install chromium",
+            "executable doesn't exist",
+            "missing",
+        )
+    ):
+        return True
+    return False
+
+
+def _xss_context_has_run(state: AgentState, *, action: Mapping[str, object]) -> bool:
+    if str(action.get("probe") or "").strip() == "xss_context":
+        return True
+    if state.signals.get("xss_contexts"):
+        return True
+    return any(
+        str(item.get("probe") or "").strip() == "xss_context"
+        for item in state.actions
+    )
 
 
 def _flag_sweep_has_gone_stale(*, task_id: str, result: str, attempts: int) -> bool:
@@ -243,6 +472,10 @@ def _data_query_should_continue(
 ) -> bool:
     if task_id != "data-query":
         return False
+    if not _flag_objective_enabled(state.surface):
+        return False
+    if _task_proof_captured(task_id=task_id, state=state):
+        return False
     if result not in BLOCKING_OUTCOMES:
         return False
     if attempts >= 12:
@@ -258,6 +491,8 @@ def _file_read_should_continue(
     state: AgentState,
 ) -> bool:
     if task_id != "file-fetch-parser":
+        return False
+    if _task_proof_captured(task_id=task_id, state=state):
         return False
     if result not in BLOCKING_OUTCOMES:
         return False
@@ -310,6 +545,11 @@ def _task_surface(
         markers=markers,
     )
     idor_surface = _has_idor_surface(parameters, endpoints, text)
+    has_login_form = _has_login_form(forms)
+    auth_gated_routes = _has_auth_gated_routes(surface=surface, endpoints=endpoints)
+    authenticated = surface.get("authenticated") is True
+    default_credentials_attempted = _default_credentials_attempted(state=state, surface=surface)
+    has_captcha_surface = _has_captcha_surface(forms=forms, markers=markers)
     return _TaskSurface(
         counts=counts,
         workflows=workflows,
@@ -320,6 +560,11 @@ def _task_surface(
         markers=markers,
         text=text,
         idor_surface=idor_surface,
+        has_login_form=has_login_form,
+        auth_gated_routes=auth_gated_routes,
+        authenticated=authenticated,
+        default_credentials_attempted=default_credentials_attempted,
+        has_captcha_surface=has_captcha_surface,
     )
 
 
@@ -371,7 +616,11 @@ def _base_tasks(
 
 def _flag_objective_enabled(surface: Mapping[str, object]) -> bool:
     # Mission metadata was absent in older saved states, which were flag-oriented.
-    return surface.get("flag_objective") is not False
+    if surface.get("flag_objective") is False:
+        return False
+    if surface.get("flag_objective") is True:
+        return True
+    return surface.get("proof_recognition_enabled") is not False
 
 
 def _surface_map_task(task_surface: _TaskSurface) -> dict[str, object]:
@@ -379,7 +628,7 @@ def _surface_map_task(task_surface: _TaskSurface) -> dict[str, object]:
         "surface-map",
         "Map reachable HTTP surface",
         _surface_map_priority(task_surface.counts),
-        "The agent needs a current inventory before deep exploitation.",
+        "The agent needs a current inventory before deep verification.",
         [
             "Fetch root with headers and cookies.",
             "Crawl same-origin links and collect forms, scripts, redirects, and status codes.",
@@ -451,23 +700,53 @@ def _stateful_session_task(task_surface: _TaskSurface) -> dict[str, object]:
         task_surface.text,
         ("login", "register", "session", "csrf", "account", "profile", "user_id", "order_id"),
     )
-    return _task(
-        "stateful-session",
-        "Understand accounts, sessions, CSRF, and object boundaries",
-        priority,
-        "Auth and session behavior often hides flags behind low-privilege accounts or object ID boundaries.",
-        [
+    auth_progression_needed = (
+        task_surface.has_login_form
+        and task_surface.auth_gated_routes
+        and not task_surface.authenticated
+    )
+    if auth_progression_needed:
+        priority = max(priority, 99 if task_surface.default_credentials_attempted else 97)
+    elif task_surface.has_login_form and not task_surface.authenticated:
+        priority = max(priority, 84)
+    if auth_progression_needed and task_surface.default_credentials_attempted:
+        next_steps = [
+            "default_credentials did not establish a session while auth-gated routes remain; run_probe sqli_auth_transition or stateful_session, or extract credentials/session tokens via confirmed vulnerabilities, to unlock gated pages and client-side JS/API routes.",
+            "Create or log into a low-privilege account if the target allows it.",
+            "Track cookies and CSRF tokens per request.",
+            "After establishing a verified session, compare accessible object IDs and role-gated pages using run_probe idor_boundary.",
+            "Use run_probe csrf_session to test token omission/reuse, logout invalidation, fixation hints, and cookie attributes.",
+        ]
+    elif auth_progression_needed:
+        next_steps = [
+            "Establish an authenticated session early using run_probe default_credentials, stateful_session, or sqli_auth_transition against the mapped login form to unlock auth-gated routes.",
+            "Create or log into a low-privilege account if the target allows it.",
+            "Track cookies and CSRF tokens per request.",
+            "After establishing a verified session, compare accessible object IDs and role-gated pages using run_probe idor_boundary.",
+            "Use run_probe csrf_session to test token omission/reuse, logout invalidation, fixation hints, and cookie attributes.",
+        ]
+    else:
+        next_steps = [
             "Create or log into a low-privilege account if the target allows it.",
             "Track cookies and CSRF tokens per request.",
             "Use run_probe csrf_session to test token omission/reuse, logout invalidation, fixation hints, and cookie attributes.",
             "Compare accessible object IDs and role-gated pages before assuming injection is needed.",
             "Use run_probe idor_boundary when endpoints or forms expose user, account, order, file, or resource IDs.",
-        ],
-        evidence=_evidence_for(
-            "session and role workflow",
-            task_surface.workflows,
-            task_surface.markers,
-        ),
+        ]
+    evidence = _evidence_for(
+        "session and role workflow",
+        task_surface.workflows,
+        task_surface.markers,
+    )
+    if auth_progression_needed and "login form gating protected routes" not in evidence:
+        evidence.insert(0, "login form gating protected routes")
+    return _task(
+        "stateful-session",
+        "Understand accounts, sessions, CSRF, and object boundaries",
+        priority,
+        "Auth and session behavior often protects restricted data behind low-privilege accounts or object ID boundaries.",
+        next_steps,
+        evidence=evidence,
     )
 
 
@@ -514,20 +793,28 @@ def _data_query_task(task_surface: _TaskSurface) -> dict[str, object]:
         task_surface.text,
         ("sql", "sqlite", "mysql", "postgres", "search", "filter"),
     )
+    next_steps = [
+        "Establish baseline responses for normal values.",
+        "Try balanced boolean, syntax, and timing comparisons with response length/status/timing checks.",
+        "Use run_probe sqli_differential for paired SQLi/blind-SQLi checks before ad hoc payload loops.",
+        "After a SQLi signal, use run_probe sqli_exploit for extraction before writing custom scripts.",
+    ]
+    if task_surface.has_captcha_surface:
+        next_steps.append(
+            "Observed form captcha/challenge state blocks submissions; use run_probe captcha_form_state before more SQL payloads."
+        )
+    next_steps.extend(
+        [
+            "If PHP preg_match or username[] array warnings appear, use run_probe preg_match_subject before custom regex loops.",
+            "Prefer one parameter at a time and record the differential signal.",
+        ]
+    )
     return _task(
         "data-query",
         "Test whether inputs influence data queries",
         priority,
         "Search, login, sort, filter, and ID parameters can alter database result sets or errors.",
-        [
-            "Establish baseline responses for normal values.",
-            "Try balanced boolean, syntax, and timing comparisons with response length/status/timing checks.",
-            "Use run_probe sqli_differential for paired SQLi/blind-SQLi checks before ad hoc payload loops.",
-            "After a SQLi signal, use run_probe sqli_exploit for extraction before writing custom scripts.",
-            "If captcha/code/CSRF state blocks submissions, use run_probe captcha_form_state before more SQL payloads.",
-            "If PHP preg_match or username[] array warnings appear, use run_probe preg_match_subject before custom regex loops.",
-            "Prefer one parameter at a time and record the differential signal.",
-        ],
+        next_steps,
         evidence=_evidence_for("data query workflow", task_surface.workflows, task_surface.markers),
     )
 
@@ -580,7 +867,7 @@ def _command_boundary_task(task_surface: _TaskSurface) -> dict[str, object]:
             "Start with benign output or timing probes.",
             "Vary separators, encodings, headers, and argument placement based on observed errors.",
             "On URL validators or service dashboards, test the preserved form/query template as both fetch behavior and possible shell command input.",
-            "Use confirmed command influence to read the flag only after proving the boundary.",
+            "Confirm command influence safely only after proving the boundary.",
         ],
         evidence=_evidence_for(
             "command boundary workflow",
@@ -667,15 +954,9 @@ def _has_query_shaped_surface(task_surface: _TaskSurface) -> bool:
 
 
 def _has_command_boundary_surface(task_surface: _TaskSurface) -> bool:
-    text = " ".join(
-        (
-            task_surface.text,
-            json.dumps(task_surface.forms, sort_keys=True),
-            json.dumps(task_surface.parameters, sort_keys=True),
-            json.dumps(task_surface.endpoints, sort_keys=True),
-        )
-    ).lower()
-    if _contains_marker(
+    surface_values = _command_surface_values(task_surface)
+    text = f"{task_surface.text} {surface_values}".lower()
+    if _contains_word_marker(
         text,
         (
             "ping",
@@ -698,15 +979,215 @@ def _has_command_boundary_surface(task_surface: _TaskSurface) -> bool:
         ),
     ):
         return True
-    if _contains_marker(text, ("url", "uri", "endpoint")) and _contains_marker(
+    if _contains_word_marker(surface_values.lower(), ("url", "uri", "endpoint")) and _contains_word_marker(
         text,
         ("validate", "validator", "availability", "status", "health", "check", "service dashboard"),
     ):
         return True
-    return _contains_marker(text, ("remind", "reminder", "notify", "schedule", "scheduler", "cron", "job", "task")) and _contains_marker(
+    return _contains_word_marker(
         text,
+        ("remind", "reminder", "notify", "schedule", "scheduler", "cron", "job", "task"),
+    ) and _contains_word_marker(
+        surface_values.lower(),
         ("date", "time", "message", "target", "value"),
     )
+
+
+def _command_surface_values(task_surface: _TaskSurface) -> str:
+    parts: list[str] = []
+    for form in task_surface.forms:
+        action = str(form.get("action") or "")
+        if action:
+            parts.append(urlsplit(action).path or action)
+        inputs = form.get("inputs")
+        if isinstance(inputs, list):
+            for item in inputs:
+                if isinstance(item, Mapping):
+                    parts.append(str(item.get("name") or ""))
+                elif isinstance(item, str):
+                    parts.append(item)
+    for param in task_surface.parameters:
+        name = str(param.get("name") or "")
+        if name:
+            parts.append(name)
+    for endpoint in task_surface.endpoints:
+        raw_url = str(endpoint.get("url") or endpoint.get("path") or "")
+        if raw_url:
+            parts.append(urlsplit(raw_url).path or raw_url)
+        hints = endpoint.get("hints")
+        if isinstance(hints, list):
+            parts.extend(str(h) for h in hints if str(h))
+        elif isinstance(hints, str) and hints:
+            parts.append(hints)
+    return " ".join(part for part in parts if part)
+
+
+def _contains_word_marker(text: str, markers: tuple[str, ...]) -> bool:
+    for marker in markers:
+        if " " in marker:
+            if marker in text:
+                return True
+            continue
+        if re.search(r"(?<![a-z0-9_])" + re.escape(marker) + r"(?![a-z0-9_])", text):
+            return True
+    return False
+
+
+def _has_login_form(forms: list[dict[str, object]]) -> bool:
+    for form in forms:
+        action_path = urlsplit(str(form.get("action") or "")).path.lower()
+        categories = form.get("categories")
+        category_tokens = {
+            str(cat).strip().lower()
+            for cat in (categories if isinstance(categories, list) else [])
+        }
+        inputs = form.get("inputs")
+        input_names: set[str] = set()
+        has_password_input = False
+        if isinstance(inputs, list):
+            for item in inputs:
+                if isinstance(item, Mapping):
+                    name = str(item.get("name") or "").strip().lower()
+                    input_type = str(item.get("type") or "").strip().lower()
+                    if name:
+                        input_names.add(name)
+                    if input_type == "password" or "password" in name or name in {"passwd", "pass", "pwd"}:
+                        has_password_input = True
+                elif isinstance(item, str):
+                    name = item.strip().lower()
+                    if name:
+                        input_names.add(name)
+                    if "password" in name or name in {"passwd", "pass", "pwd"}:
+                        has_password_input = True
+        if has_password_input:
+            return True
+        if (
+            any(tok in action_path for tok in ("/login", "/signin", "/sign-in", "/auth", "login.php"))
+            or "auth" in category_tokens
+        ) and any(
+            tok in name
+            for name in input_names
+            for tok in ("user", "email", "login", "account", "pass")
+        ):
+            return True
+    return False
+
+
+def _default_credentials_attempted(
+    *,
+    state: AgentState,
+    surface: Mapping[str, object],
+) -> bool:
+    completed = surface.get("completed_probe_epochs")
+    if isinstance(completed, list):
+        auth_epoch = _int(surface.get("auth_epoch"))
+        suffix = f"|epoch={auth_epoch}"
+        for entry in completed:
+            text = str(entry or "")
+            if text.startswith("default_credentials|") and text.endswith(suffix):
+                return True
+    return any(
+        str(item.get("action") or "") == "run_probe"
+        and str(item.get("probe") or "") == "default_credentials"
+        for item in state.actions
+    )
+
+
+def _has_captcha_surface(
+    *,
+    forms: list[dict[str, object]],
+    markers: list[str],
+) -> bool:
+    captcha_field_tokens = (
+        "captcha",
+        "recaptcha",
+        "hcaptcha",
+        "turnstile",
+        "verification_code",
+        "verify_code",
+        "security_code",
+        "auth_code",
+        "challenge",
+    )
+    for form in forms:
+        inputs = form.get("inputs")
+        if isinstance(inputs, list):
+            for item in inputs:
+                if isinstance(item, Mapping):
+                    field_text = " ".join(
+                        str(item.get(k) or "") for k in ("name", "id", "placeholder", "type")
+                    ).lower()
+                else:
+                    field_text = str(item or "").lower()
+                if any(tok in field_text for tok in captcha_field_tokens):
+                    return True
+    captcha_markers = (
+        "captcha",
+        "recaptcha",
+        "hcaptcha",
+        "turnstile",
+        "verification code",
+        "security code",
+        "invalid captcha",
+        "wrong captcha",
+        "invalid code",
+        "human verification",
+        "anti-automation",
+    )
+    filtered_markers = [
+        marker.strip().lower()
+        for marker in markers
+        if marker.strip() and marker.strip().lower() != "captcha_form_state_required"
+    ]
+    marker_text = " ".join(filtered_markers)
+    return any(tok in marker_text for tok in captcha_markers)
+
+
+def _has_auth_gated_routes(
+    *,
+    surface: Mapping[str, object],
+    endpoints: list[dict[str, object]],
+) -> bool:
+    if surface.get("idor_requires_auth") is True:
+        return True
+    auth_path_tokens = ("/login", "/signin", "/sign-in", "/auth", "login.php")
+    pages = _list_of_dicts(surface.get("pages"))
+    for page in pages:
+        status = _int(page.get("status") or page.get("status_code"))
+        if status in {401, 403}:
+            return True
+        raw_url = str(page.get("url") or "")
+        final_url = str(page.get("final_url") or "")
+        url_path = (urlsplit(raw_url).path or "/").rstrip("/") or "/"
+        final_path = (urlsplit(final_url).path or "/").rstrip("/") or "/"
+        if (
+            final_url
+            and url_path != final_path
+            and any(tok in final_path.lower() for tok in auth_path_tokens)
+        ):
+            return True
+        if status in {301, 302, 303, 307, 308}:
+            headers = page.get("headers")
+            location = ""
+            if isinstance(headers, Mapping):
+                for key, val in headers.items():
+                    if str(key).strip().lower() == "location":
+                        location = str(val or "").lower()
+                        break
+            if any(tok in location for tok in auth_path_tokens):
+                return True
+    for ep in endpoints:
+        status = _int(ep.get("status") or ep.get("status_code"))
+        if status in {401, 403}:
+            return True
+        raw_url = str(ep.get("url") or ep.get("path") or "")
+        final_url = str(ep.get("final_url") or "")
+        if final_url:
+            url_path = (urlsplit(raw_url).path or "/").rstrip("/") or "/"
+            final_path = (urlsplit(final_url).path or "/").rstrip("/") or "/"
+            if url_path != final_path and any(tok in final_path.lower() for tok in auth_path_tokens):
+                return True
+    return False
 
 
 def _file_fetch_parser_evidence(task_surface: _TaskSurface) -> list[str]:
@@ -831,11 +1312,23 @@ def _task_id_for_known_action(action: Mapping[str, object]) -> str:
     probe = str(action.get("probe") or "").strip()
     if probe == "secret_sweep":
         return "flag-and-secret-sweep"
-    if probe in {"input_reflection", "xss_context", "dom_execution", "reflection_value_boundary"}:
+    if probe in {
+        "input_reflection",
+        "xss_context",
+        "dom_execution",
+        "reflection_value_boundary",
+        "xss_filter_constraint",
+    }:
         return "input-reflection"
     if probe in {"server_rendering", "ssti_fingerprint"}:
         return "server-rendering"
-    if probe in {"stateful_session", "csrf_session", "idor_boundary"}:
+    if probe in {
+        "stateful_session",
+        "csrf_session",
+        "idor_boundary",
+        "default_credentials",
+        "sqli_auth_transition",
+    }:
         return "stateful-session"
     if probe in {"api_behavior", "browser_boundary", "jwt_exploit", "graphql_exploit"}:
         return "api-behavior"

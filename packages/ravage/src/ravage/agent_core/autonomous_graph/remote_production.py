@@ -111,6 +111,14 @@ class RemoteHttpGraphResult:
     def reason(self) -> str:
         return self.run.reason
 
+    @property
+    def route_model_requests(self) -> int:
+        return self.graph.model_requests_started
+
+    @property
+    def route_cost_usd(self) -> float:
+        return self.graph.spent_cost_usd
+
 
 @dataclass(frozen=True)
 class _RemoteManifest:
@@ -433,13 +441,21 @@ async def _run_owned_remote_http_graph(
         if config.investigation_enabled
         else None
     )
+    flag_objective = _remote_flag_objective(brief)
     model_policies = accounted_graph_role_model_policies(
         endpoints=model_endpoints,
         audit=audit,
         engagement_id=brief.engagement_id,
         route_instructions=_remote_route_instructions(profile),
+        enable_native_tools=bool(getattr(settings, "use_native_tools", True)),
+        flag_objective=flag_objective,
+        allowed_tools=("http_request",),
     )
     traffic_policy = _remote_traffic_policy(settings, target_url=target_url)
+    if brief.roe.no_destructive_actions and (
+        traffic_policy is None or not traffic_policy.config.no_destructive_actions
+    ):
+        raise RemoteGraphProductionError("no_destructive_actions requires a restricted traffic ledger")
     http_executor = ScopedGraphHttpExecutor(
         target_url=target_url,
         scope=brief.scope,
@@ -457,6 +473,7 @@ async def _run_owned_remote_http_graph(
     closure_router = GraphClosureRouter(
         blackboard=blackboard,
         objective_for_node=lambda node_id: coordinator.state.nodes[node_id].objective,
+        flag_objective=flag_objective,
     )
     execute = EvidenceGraphExecutor(
         blackboard=blackboard,
@@ -657,6 +674,12 @@ def _remote_execution_policy(
             "config": controller.config.to_json(),
         }
     return policy
+
+
+def _remote_flag_objective(brief: EngagementBrief) -> bool:
+    return "capture_flag" in {
+        str(item).strip().lower().replace("-", "_") for item in brief.objectives
+    }
 
 
 def _scope_policy_identity(scope: Scope) -> tuple[str, ...]:

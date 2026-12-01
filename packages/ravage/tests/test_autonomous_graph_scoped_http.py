@@ -86,6 +86,7 @@ class FakeManagedSession:
 
 class FakeBoundTrafficPolicy:
     target_origin = TARGET_URL
+    config = TrafficPolicyConfig()
 
 
 class FakeManagedAuthentication:
@@ -1908,3 +1909,151 @@ def test_managed_authentication_requires_a_bound_whole_run_policy() -> None:
             resolver=lambda _host, _port: (TARGET_ADDRESS,),
             authentication=authentication,
         )
+
+
+def test_scoped_http_percent_encodes_unencoded_spaces_and_preserves_escapes() -> None:
+    transport = QueuedTransport([_response(status=200, body=b"catalog")])
+    executor = _executor(transport)
+
+    execution = executor(
+        node_id="node-sqli",
+        arguments={"path": "/app/catalog?q=' OR '1'='1&keep=%27%20&plus=a+b"},
+        action_id="action-sqli-spaces",
+    )
+
+    assert execution.result.ok is True
+    assert len(transport.calls) == 1
+    assert (
+        transport.calls[0].url
+        == "https://target.example/app/catalog?q='%20OR%20'1'='1&keep=%27%20&plus=a+b"
+    )
+
+
+def test_scoped_http_rejects_crlf_in_url_before_dispatch() -> None:
+    transport = QueuedTransport([_response(status=200, body=b"ok")])
+    executor = _executor(transport)
+
+    with pytest.raises(ScopedHttpError, match="CR/LF"):
+        executor(
+            node_id="node-crlf",
+            arguments={"path": "/app/catalog?q=foo\r\nX-Injected: bar"},
+            action_id="action-crlf",
+        )
+
+    assert transport.calls == []
+    assert executor.request_count == 0
+
+
+def test_urllib_transport_encodes_spaces_and_handles_invalid_url_as_transport_error() -> None:
+    from http.client import InvalidURL
+
+    seen_urls: list[str] = []
+
+    class _RecordingOpener:
+        def open(self, req: object, *, timeout: float) -> object:
+            del timeout
+            seen_urls.append(getattr(req, "full_url", ""))
+
+            class _Resp:
+                status = 200
+                headers = Message()
+
+                def getcode(self) -> int:
+                    return 200
+
+                def geturl(self) -> str:
+                    return seen_urls[-1]
+
+                def read(self, _limit: int) -> bytes:
+                    return b"ok"
+
+            return _Resp()
+
+    transport = UrllibScopedHttpTransport(lambda _host, _port: (TARGET_ADDRESS,))
+    transport.opener = _RecordingOpener()  # type: ignore[assignment]
+
+    ok_response = transport.send(
+        ScopedHttpTransportRequest(
+            method="GET",
+            url="https://target.example/catalog?q=' OR '1'='1",
+            headers={},
+            body=None,
+            timeout_seconds=5.0,
+        )
+    )
+    assert ok_response.status == 200
+    assert seen_urls == ["https://target.example/catalog?q='%20OR%20'1'='1"]
+
+    crlf_response = transport.send(
+        ScopedHttpTransportRequest(
+            method="GET",
+            url="https://target.example/catalog?q=bad\r\nHeader: 1",
+            headers={},
+            body=None,
+            timeout_seconds=5.0,
+        )
+    )
+    assert crlf_response.status is None
+    assert crlf_response.error.startswith("InvalidURL:")
+
+    class _InvalidUrlOpener:
+        def open(self, req: object, *, timeout: float) -> object:
+            del req, timeout
+            raise InvalidURL("URL can't contain control characters")
+
+    transport.opener = _InvalidUrlOpener()  # type: ignore[assignment]
+    err_response = transport.send(
+        ScopedHttpTransportRequest(
+            method="GET",
+            url="https://target.example/catalog?q=test",
+            headers={},
+            body=None,
+            timeout_seconds=5.0,
+        )
+    )
+    assert err_response.status is None
+    assert err_response.error.startswith("InvalidURL:")
+
+
+def test_shared_traffic_policy_converts_invalid_url_into_transport_error(
+    tmp_path: Path,
+) -> None:
+    from http.client import InvalidURL
+
+    class InvalidUrlTransport:
+        def send(self, request: ScopedHttpTransportRequest) -> ScopedHttpTransportResponse:
+            del request
+            raise InvalidURL("URL can't contain control characters")
+
+    clock = FakeClock()
+    policy = TrafficPolicyController.open(
+        tmp_path / "traffic-policy.json",
+        target_url=TARGET_URL,
+        config=TrafficPolicyConfig(
+            mode=TrafficPolicyMode.ENFORCE,
+            max_physical_requests=2,
+            max_retries=0,
+        ),
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    executor = _executor(
+        InvalidUrlTransport(),  # type: ignore[arg-type]
+        clock=clock,
+        traffic_policy=policy,
+    )
+
+    execution = executor(
+        node_id="node-invalid-url",
+        arguments={"path": "/app/catalog?q=' OR '1'='1"},
+        action_id="action-invalid-url",
+    )
+
+    snapshot = policy.snapshot()
+    assert execution.result.ok is False
+    assert execution.result.outcome == "http_transport_error"
+    assert "InvalidURL" in execution.result.observation
+    assert executor.request_count == 1
+    assert snapshot.physical_request_count == 1
+    assert snapshot.completed_request_count == 1
+    assert snapshot.pending_dispatch_count == 0

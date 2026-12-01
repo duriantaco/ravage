@@ -1006,3 +1006,209 @@ def test_processes_cannot_oversubscribe_total_cap(tmp_path: Path) -> None:
 
     assert sum(bool(queue.get(timeout=2)) for _process in processes) == 2
     assert controller.snapshot().physical_request_count == 2
+
+
+@pytest.mark.parametrize("mode", [TrafficPolicyMode.OBSERVE, TrafficPolicyMode.ENFORCE])
+def test_engagement_restriction_survives_handoff_and_blocks_before_dispatch(
+    tmp_path: Path, mode: TrafficPolicyMode
+) -> None:
+    controller = _controller(tmp_path, TrafficPolicyConfig(mode=mode, no_destructive_actions=True))
+    worker = TrafficPolicyController.from_reference(controller.to_reference())
+    target = "http://127.0.0.1/resource"
+    requests = (
+        RequestIntent("DELETE", target),
+        RequestIntent("PATCH", target),
+        RequestIntent("POST", target),
+        RequestIntent("CUSTOM", target),
+        RequestIntent("GET", target, body=b"field=value"),
+        RequestIntent("GET", target + "?%5Fmethod=DELETE"),
+        RequestIntent("OPTIONS", target, headers={"X-HTTP-Method-Override": "PUT"}),
+        RequestIntent("POST", target, body=b"login=demo"),
+    )
+    for intent in requests:
+        decision = worker.acquire(intent)
+        assert decision.kind is TrafficDecisionKind.BLOCKED
+        assert "no_destructive_actions" in decision.reason
+
+    with pytest.raises(TrafficPolicyBlocked, match="no_destructive_actions"):
+        worker.record_unmetered_action()
+    assert controller.snapshot().physical_request_count == 0
+    assert controller.snapshot().blocked_count == len(requests) + 1
+    allowed = worker.acquire(RequestIntent("HEAD", target))
+    assert allowed.lease is not None
+    worker.cancel(allowed.lease)
+
+
+def test_restricted_resume_rejects_pre_enforcement_ledger_without_changing_it(tmp_path: Path) -> None:
+    legacy = _controller(tmp_path, TrafficPolicyConfig())
+    original = legacy.state_path.read_bytes()
+    with pytest.raises(TrafficPolicyError, match="start a fresh run in a new workspace"):
+        _controller(tmp_path, TrafficPolicyConfig(no_destructive_actions=True))
+    assert legacy.state_path.read_bytes() == original
+
+
+@pytest.mark.skipif(os.name != "posix", reason="dead-PID liveness check uses POSIX kill(pid, 0)")
+def test_dead_subprocess_reservation_is_pruned_before_expiry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock()
+    controller = _controller(
+        tmp_path,
+        TrafficPolicyConfig(
+            mode=TrafficPolicyMode.ENFORCE,
+            cache_enabled=True,
+            deduplicate=True,
+            lease_timeout_seconds=120.0,
+        ),
+        clock=clock,
+    )
+    live_decision = controller.acquire(_intent("/live", cacheable=True))
+    assert live_decision.lease is not None
+
+    dead_pid = 999_991
+    dead_lease_id = f"{dead_pid}-470-618960a75eff0feb"
+    dead_intent = _intent("/dead", cacheable=True)
+    payload = json.loads(controller.state_path.read_text(encoding="utf-8"))
+    payload["reservations"][dead_lease_id] = {
+        "sequence": 470,
+        "fingerprint": dead_intent.fingerprint,
+        "cache_key": dead_intent.fingerprint,
+        "created_at": clock.now,
+        "not_before": clock.now,
+        "expires_at": clock.now + 120.0,
+        "half_open": False,
+        "cacheable": True,
+    }
+    payload["in_flight"][dead_intent.fingerprint] = dead_lease_id
+    controller.state_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    real_kill = os.kill
+
+    def fake_kill(pid: int, sig: int) -> None:
+        if pid == dead_pid and sig == 0:
+            raise ProcessLookupError(3, "No such process")
+        real_kill(pid, sig)
+
+    monkeypatch.setattr(traffic_policy_module.os, "kill", fake_kill)
+
+    snapshot = controller.snapshot()
+    assert snapshot.reservation_count == 1
+    assert snapshot.physical_request_count == 0
+
+    # The dead PID's cache key is no longer blocked in_flight, so acquiring it succeeds immediately.
+    recovered = controller.acquire(dead_intent)
+    assert recovered.kind is TrafficDecisionKind.DISPATCH
+    assert recovered.lease is not None
+    controller.cancel(recovered.lease)
+    controller.cancel(live_decision.lease)
+    assert controller.snapshot().reservation_count == 0
+
+
+def test_probe_session_releases_leases_on_exceptions_and_paces_before_acquire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ravage.web_core import http_probe as http_probe_module
+    from ravage.web_core.http_probe import (
+        ControlledTransportRequest,
+        ControlledTransportResult,
+        ProbeResponse,
+        ProbeSession,
+    )
+
+    policy = _controller(tmp_path, TrafficPolicyConfig(mode=TrafficPolicyMode.OBSERVE))
+    call_order: list[str] = []
+
+    orig_acquire = policy.acquire
+
+    def tracked_acquire(*args: object, **kwargs: object) -> object:
+        call_order.append("acquire")
+        return orig_acquire(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(policy, "acquire", tracked_acquire)
+
+    session = ProbeSession(
+        "http://127.0.0.1/",
+        traffic_policy=policy,
+        max_rps=100.0,
+        resolver=lambda _host, _port: ("127.0.0.1",),
+    )
+
+    orig_wait = session._request_pacer.wait
+
+    def tracked_wait(*args: object, **kwargs: object) -> None:
+        call_order.append("pacer_wait")
+        orig_wait(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(session._request_pacer, "wait", tracked_wait)
+
+    # 1. Exception in request gate after acquire -> reservation cancelled (not leaked)
+    def failing_gate(_method: str, _url: str) -> None:
+        raise RuntimeError("gate boom")
+
+    session.configure_request_gate(failing_gate)
+    with pytest.raises(RuntimeError, match="gate boom"):
+        session.get("http://127.0.0.1/gate-fail")
+
+    assert call_order[:2] == ["pacer_wait", "acquire"]
+    snap = policy.snapshot()
+    assert snap.reservation_count == 0
+    assert snap.physical_request_count == 0
+
+    # 2. Exception during transport after begin_dispatch -> dispatched lease completed
+    session.configure_request_gate(None)
+
+    def crashing_transport(*_args: object, **_kwargs: object) -> ProbeResponse:
+        raise RuntimeError("transport boom")
+
+    monkeypatch.setattr(session, "_execute_transport_request", crashing_transport)
+    with pytest.raises(RuntimeError, match="transport boom"):
+        session.get("http://127.0.0.1/transport-fail")
+
+    snap = policy.snapshot()
+    assert snap.reservation_count == 0
+    assert snap.pending_dispatch_count == 0
+    assert snap.physical_request_count == 1
+    assert snap.completed_request_count == 1
+
+    # 3. Exception constructing TrafficOutcome after transport -> dispatched lease still completed
+    monkeypatch.setattr(
+        session,
+        "_execute_transport_request",
+        lambda *_a, **_kw: ProbeResponse(
+            method="GET",
+            url="http://127.0.0.1/outcome-fail",
+            status=200,
+            final_url="http://127.0.0.1/outcome-fail",
+            elapsed_ms=1,
+            headers={},
+            body="ok",
+        ),
+    )
+
+    def broken_cache_record(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("cache record boom")
+
+    monkeypatch.setattr(http_probe_module, "TrafficCacheRecord", broken_cache_record)
+    with pytest.raises(RuntimeError, match="cache record boom"):
+        session.get("http://127.0.0.1/outcome-fail")
+
+    snap = policy.snapshot()
+    assert snap.reservation_count == 0
+    assert snap.pending_dispatch_count == 0
+    assert snap.physical_request_count == 2
+    assert snap.completed_request_count == 2
+
+    # 4. External transport exception after acquire / begin_dispatch -> zero leaked leases
+    def failing_external(_req: ControlledTransportRequest) -> ControlledTransportResult:
+        raise RuntimeError("external boom")
+
+    with pytest.raises(RuntimeError, match="external boom"):
+        session.run_external_transport("GET", "http://127.0.0.1/ext", failing_external)
+
+    snap = policy.snapshot()
+    assert snap.reservation_count == 0
+    assert snap.pending_dispatch_count == 0
+    assert snap.physical_request_count == 3
+    assert snap.completed_request_count == 3

@@ -269,3 +269,70 @@ def test_validate_http_poc_rejects_invalid_steps_before_dispatch(
     assert not result.ok
     assert call_count == 0
     assert any(error in item for item in result.errors)
+
+
+def test_validate_http_poc_percent_encodes_unencoded_spaces_in_query() -> None:
+    calls: list[str] = []
+
+    def request(
+        method: str,
+        url: str,
+        *,
+        data: bytes | None,
+        headers: dict[str, str],
+        timeout_seconds: int,
+    ) -> ProbeResponse:
+        del data, headers, timeout_seconds
+        calls.append(url)
+        return ProbeResponse(
+            method=method,
+            url=url,
+            status=200,
+            final_url=f"http://127.0.0.1:8088{url}",
+            elapsed_ms=1,
+            body="catalog match",
+        )
+
+    result = validate_http_poc(
+        target_url="http://127.0.0.1:8088/",
+        steps=[
+            {
+                "method": "GET",
+                "path": "/catalog?q=' OR '1'='1",
+                "expect_status": 200,
+                "expect_contains": "catalog match",
+            },
+            {
+                "method": "GET",
+                "path": "/catalog?q=%27%20OR%20%271%27%3D%271&a=1+2",
+                "expect_status": 200,
+                "expect_contains": "catalog match",
+            },
+        ],
+        request=request,
+    )
+
+    assert result.ok is True
+    assert calls == [
+        "/catalog?q='%20OR%20'1'='1",
+        "/catalog?q=%27%20OR%20%271%27%3D%271&a=1+2",
+    ]
+
+
+def test_validate_http_poc_rejects_crlf_in_step_url_before_dispatch() -> None:
+    call_count = 0
+
+    def request(*_args: object, **_kwargs: object) -> ProbeResponse:
+        nonlocal call_count
+        call_count += 1
+        return ProbeResponse("GET", "", 200, "", 0)
+
+    result = validate_http_poc(
+        target_url="http://127.0.0.1:8088/",
+        steps=[{"method": "GET", "path": "/catalog?q=foo\r\nX-Test: 1"}],
+        request=request,
+    )
+
+    assert result.ok is False
+    assert call_count == 0
+    assert any("CR/LF" in item for item in result.errors)

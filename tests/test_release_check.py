@@ -194,28 +194,28 @@ def test_workspace_configuration_rejects_a_duplicate_root_distribution(
     ]
 
 
-def test_workspace_configuration_rejects_active_mcp_scaffolds(
+def test_workspace_configuration_rejects_extra_local_packages(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     root_pyproject = tmp_path / "pyproject.toml"
     root_pyproject.write_text(
         check_release.ROOT_PYPROJECT.read_text(encoding="utf-8").replace(
-            'exclude = ["packages/mcp_servers/*"]', "exclude = []"
+            '"packages/schemas",', '"packages/schemas", "packages/placeholder",'
         ),
         encoding="utf-8",
     )
     lock = tmp_path / "uv.lock"
     lock.write_text(
         check_release.LOCK_FILE.read_text(encoding="utf-8")
-        + '\n[[package]]\nname = "ffuf-mcp"\nversion = "0.1.0"\n'
-        'source = { editable = "packages/mcp_servers/ffuf_mcp" }\n',
+        + '\n[[package]]\nname = "placeholder"\nversion = "0.1.0"\n'
+        'source = { editable = "packages/placeholder" }\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(check_release, "ROOT_PYPROJECT", root_pyproject)
     monkeypatch.setattr(check_release, "LOCK_FILE", lock)
 
     assert check_release._workspace_configuration_errors() == [  # noqa: SLF001
-        "unimplemented MCP scaffolds must be excluded from the UV workspace",
+        "workspace members must contain only packages/ravage and packages/schemas",
         "uv.lock must install only the two real workspace packages",
     ]

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
 import stat
+from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -16,8 +18,17 @@ from ravage.finding_evidence import confirmed_finding_evidence_failures
 from ravage.hosting_layer import HOSTING_LAYER_EVENT_KIND, run_configured_hosting_layer_agent
 from ravage.outcome_evidence import load_run_outcome, load_validated_captured_flags
 from ravage.report_io import atomic_write_private_report
+from ravage.report_sarif import (
+    VULNERABILITY_METADATA,
+    VulnerabilityMetadata,
+    calculate_cvss_v3_base_score,
+    sarif_from_report,
+    vulnerability_metadata_for,
+)
 from ravage.run_data.brief import load_engagement_brief
+from ravage.run_data.redaction import redact_sensitive
 from ravage.run_data.run_manifest import read_manifest
+from ravage.scan_coverage import MAX_PROBE_RECORDS, ProbeDisposition
 from ravage.traffic.manifest import (
     TrafficRunError,
     TrafficRunManifest,
@@ -35,25 +46,15 @@ if TYPE_CHECKING:
 
     from pentest_schemas import EngagementBrief, Scope
 
+    from ravage.traffic.policy import TrafficPolicyController
     from ravage.traffic.provenance import AgentHttpEvidenceLink
 
 REPORT_SCHEMA_VERSION = "2026-09-05"
 PRO_REPORT_MODULE = "ravage_pro.report"
 PRO_REPORT_SUFFIXES = frozenset({".pdf", ".docx"})
-CORE_REPORT_SUFFIXES = frozenset({"", ".md", ".json"})
+CORE_REPORT_SUFFIXES = frozenset({"", ".md", ".json", ".sarif"})
 
-_PROOF_RE = re.compile(r"\b(?:flag|FLAG|HTB|CTF)\{[^}\r\n]{1,512}\}")
 _PATH_SEPARATOR_RE = re.compile(r"([/\\\\]+)")
-_SECRET_PATTERNS = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(
-        r"(?i)\b(api[_-]?key|access[_-]?key|secret|token|password|passwd|pwd)"
-        r"(\s*[=:]\s*)(\"?)([^\"'&\s,;]+)(\"?)"
-    ),
-    re.compile(r"(?i)\b(authorization)(\s*:\s*)(\"?)(bearer\s+)?([^\"'\s,;]+)(\"?)"),
-)
-
-_MIN_SECRET_REPLACEMENT_GROUPS = 5
 _GRAPH_MARKER_MAX_BYTES = 262_144
 _EVENT_WORKSPACE_MARKERS = (
     "working_state.json",
@@ -81,20 +82,33 @@ _SEVERITY_ORDER = {
 _VULN_SEVERITY = {
     "auth_bypass": "Critical",
     "command_injection": "Critical",
+    "rce": "Critical",
+    "ssti": "Critical",
     "insecure_deserialization": "Critical",
+    "sqli": "High",
     "sql_injection": "High",
     "blind_sqli": "High",
+    "nosql_injection": "High",
     "file_upload": "High",
     "idor": "High",
+    "bola": "High",
+    "bfla": "High",
     "jwt": "High",
     "lfi": "High",
     "path_traversal": "High",
     "ssrf": "High",
     "xxe": "High",
+    "mass_assignment": "High",
+    "prototype_pollution": "High",
     "business_logic": "Medium",
+    "cors": "Medium",
+    "csrf": "Medium",
     "graphql": "Medium",
     "http_request_smuggling": "Medium",
+    "open_redirect": "Medium",
+    "race_condition": "Medium",
     "xss": "Medium",
+    "dom_xss": "Medium",
     "information_disclosure": "Low",
 }
 
@@ -103,17 +117,61 @@ _REMEDIATIONS = {
         "Enforce server-side authorization checks on every protected action and "
         "remove trust in client-controlled identity signals."
     ),
+    "bfla": (
+        "Enforce explicit role and permission checks server-side on every administrative "
+        "and privileged API endpoint using deny-by-default authorization policies."
+    ),
+    "blind_sqli": (
+        "Use parameterized queries or safe ORM bindings for every database call, validate "
+        "expected input types, and avoid exposing query timing or boolean state differences."
+    ),
+    "bola": (
+        "Authorize every object access against the authenticated principal and tenant "
+        "boundary before returning or mutating data."
+    ),
+    "business_logic": (
+        "Enforce workflow invariants, state-machine transitions, and pricing or quota "
+        "checks authoritatively on the server rather than trusting client-supplied state."
+    ),
     "command_injection": (
         "Avoid shell execution for user-controlled input; use allowlisted arguments, "
         "structured APIs, and strict escaping where execution is unavoidable."
+    ),
+    "cors": (
+        "Configure Access-Control-Allow-Origin with a strict allowlist of trusted origins, "
+        "never reflect arbitrary Origin headers, and avoid combining wildcards with credentials."
+    ),
+    "csrf": (
+        "Enforce synchronizer or double-submit anti-CSRF tokens on all state-changing "
+        "requests, set SameSite=Lax or Strict on session cookies, and validate Origin headers."
+    ),
+    "dom_xss": (
+        "Avoid dangerous DOM sinks such as innerHTML and eval with untrusted input; use "
+        "textContent, safe templating APIs, DOM sanitization, and a strict Content Security Policy."
     ),
     "file_upload": (
         "Validate uploaded file type and content, store uploads outside the web root, "
         "randomize names, and disable script execution in upload paths."
     ),
+    "graphql": (
+        "Disable introspection in production where unnecessary, enforce query depth and "
+        "complexity limits, and apply per-field authorization checks on every resolver."
+    ),
+    "http_request_smuggling": (
+        "Normalize HTTP framing across reverse proxies and backends, reject ambiguous "
+        "Content-Length and Transfer-Encoding combinations, and prefer end-to-end HTTP/2."
+    ),
     "idor": (
         "Authorize every object access against the authenticated principal before "
         "returning or mutating data."
+    ),
+    "information_disclosure": (
+        "Remove sensitive internals, stack traces, debug endpoints, and secret material "
+        "from responses, and return minimal structured error messages."
+    ),
+    "insecure_deserialization": (
+        "Avoid deserializing untrusted native object graphs; use safe data-only formats "
+        "such as JSON with strict schema validation and cryptographic integrity checks."
     ),
     "jwt": (
         "Use strong signing keys, reject algorithm confusion, validate all claims, "
@@ -123,9 +181,37 @@ _REMEDIATIONS = {
         "Normalize paths, enforce an allowlist of readable files, and keep user input "
         "out of filesystem joins."
     ),
+    "mass_assignment": (
+        "Bind request payloads to explicit allowlisted DTO fields rather than directly "
+        "updating internal model attributes or privileged properties."
+    ),
+    "nosql_injection": (
+        "Reject untrusted query operator objects, coerce and validate parameter types "
+        "strictly, and construct database queries with explicit field bindings."
+    ),
+    "open_redirect": (
+        "Restrict redirect targets to relative application paths or an explicit allowlist "
+        "of trusted destinations, and reject protocol-relative or external URLs."
+    ),
     "path_traversal": (
         "Normalize and constrain requested paths to an allowlisted base directory "
         "before file access."
+    ),
+    "prototype_pollution": (
+        "Reject __proto__, constructor, and prototype keys during recursive object merges, "
+        "use null-prototype maps for untrusted dictionaries, and validate input schemas."
+    ),
+    "race_condition": (
+        "Enforce atomic database transactions, row-level locking or unique idempotency "
+        "constraints, and serializable state checks around concurrent sensitive operations."
+    ),
+    "rce": (
+        "Eliminate dynamic code evaluation and unsafe command execution on untrusted input; "
+        "enforce strict input allowlists and run services with least-privilege sandboxing."
+    ),
+    "sqli": (
+        "Use parameterized queries or safe ORM bindings for every database call and "
+        "remove string-concatenated SQL."
     ),
     "sql_injection": (
         "Use parameterized queries or safe ORM bindings for every database call and "
@@ -169,6 +255,7 @@ class _AuditSourceHealth:
 @dataclass(frozen=True)
 class _AuditFindingsSource(_AuditSourceHealth):
     findings: list[dict[str, Any]] = field(default_factory=list)
+    finding_ids: set[str] = field(default_factory=set)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -178,6 +265,11 @@ class _AuditFindingsSource(_AuditSourceHealth):
             "accepted_findings": len(self.findings),
             "rejected_rows": self.rejected_rows,
         }
+
+
+@dataclass(frozen=True)
+class _AuditLogSource(_AuditSourceHealth):
+    lifecycle_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -208,7 +300,7 @@ class ProFeatureRequiredError(RuntimeError):
         self,
         message: str = (
             ".pdf/.docx professional report export requires Ravage Pro. "
-            "Install the proprietary ravage-pro package or write .md/.json from core."
+            "Install the proprietary ravage-pro package or write .md/.json/.sarif from core."
         ),
     ) -> None:
         super().__init__(message)
@@ -230,7 +322,7 @@ def write_pentest_report(  # noqa: PLR0913
     target_url: str,
     workspace_dir: Path,
     output_path: Path,
-    status: str,
+    status: str | None,
     completed: bool,
     audit_db_path: Path | None = None,
     error: str | None = None,
@@ -241,14 +333,11 @@ def write_pentest_report(  # noqa: PLR0913
     The primary output is selected by ``output_path``:
     - ``.md`` or no suffix writes Markdown and a sibling JSON summary.
     - ``.json`` writes JSON and a sibling Markdown report.
+    - ``.sarif`` exports confirmed findings directly from saved evidence.
     - ``.pdf``/``.docx`` delegates to the optional Ravage Pro report package.
     """
     ensure_report_output_supported(output_path)
-    _run_hosting_layer_report_agent(
-        brief_path=brief_path,
-        target_url=target_url,
-        workspace_dir=workspace_dir,
-    )
+    suffix = output_path.suffix.lower()
     report = build_pentest_report(
         brief_path=brief_path,
         target_url=target_url,
@@ -258,8 +347,12 @@ def write_pentest_report(  # noqa: PLR0913
         audit_db_path=audit_db_path,
         error=error,
     )
+    if suffix == ".sarif":
+        report["artifacts"] = redact_report_payload({"sarif_report_path": str(output_path)})
+        sarif = sarif_from_report(report)
+        atomic_write_private_report(output_path, json.dumps(sarif, indent=2) + "\n")
+        return report
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    suffix = output_path.suffix.lower()
     json_path = output_path.with_suffix(".json")
     markdown_path = output_path.with_suffix(".md")
     pro_path: Path | None = None
@@ -294,7 +387,7 @@ def ensure_report_output_supported(output_path: Path) -> None:
         return
     if suffix not in PRO_REPORT_SUFFIXES:
         msg = (
-            f"unsupported report output suffix {suffix!r}; use .md/.json in core "
+            f"unsupported report output suffix {suffix!r}; use .md/.json/.sarif in core "
             "or .pdf/.docx with Ravage Pro"
         )
         raise ValueError(msg)
@@ -307,17 +400,41 @@ def pro_report_available() -> bool:
     return _load_pro_report_module() is not None
 
 
-def _run_hosting_layer_report_agent(
+def collect_live_report_hosting(  # noqa: PLR0913
     *,
-    brief_path: Path,
+    brief: EngagementBrief,
     target_url: str,
     workspace_dir: Path,
+    traffic_policy: TrafficPolicyController,
+    report_path: Path | None,
+    allow_remote_target: bool,
+    managed_identity: bool,
+) -> None:
+    """Collect optional hosting evidence during a live run, before terminal accounting."""
+    if not allow_remote_target or managed_identity or report_path is None:
+        return
+    if report_path.suffix.lower() != ".sarif":
+        _run_hosting_layer_report_agent(
+            brief=brief,
+            target_url=target_url,
+            workspace_dir=workspace_dir,
+            traffic_policy=traffic_policy,
+        )
+
+
+def _run_hosting_layer_report_agent(
+    *,
+    brief: EngagementBrief,
+    target_url: str,
+    workspace_dir: Path,
+    traffic_policy: TrafficPolicyController,
 ) -> None:
     try:
         run_configured_hosting_layer_agent(
-            brief_path=brief_path,
+            brief=brief,
             target_url=target_url,
             workspace_dir=workspace_dir,
+            traffic_policy=traffic_policy,
         )
     except (OSError, RuntimeError, TypeError, ValueError):
         # Hosting checks are an informational report appendage; never let DNS,
@@ -358,14 +475,23 @@ def build_pentest_report(  # noqa: PLR0913
     brief_path: Path,
     target_url: str,
     workspace_dir: Path,
-    status: str,
+    status: str | None,
     completed: bool,
     audit_db_path: Path | None = None,
     error: str | None = None,
 ) -> dict[str, Any]:
     brief = load_engagement_brief(brief_path)
     event_sources = _load_run_events(workspace_dir, audit_requested=audit_db_path is not None)
-    events = [event for source in event_sources for event in source.events]
+    event_streams = [
+        _engagement_events(source.events, brief.engagement_id) for source in event_sources
+    ]
+    events = [event for stream in event_streams for event in stream]
+    audit_log_source = _audit_log_health(audit_db_path, engagement_id=brief.engagement_id)
+    lifecycle_streams = [*event_streams, audit_log_source.lifecycle_events]
+    if status is None:
+        latest = _latest_lifecycle_events(lifecycle_streams, _REPORT_LIFECYCLE_KINDS)
+        states = {_event_report_status(event) for event in latest}
+        status, completed = states.pop() if len(states) == 1 else ("incomplete", False)
     parse_errors = sum(source.parse_errors for source in event_sources)
     event_paths = [
         source.path for source in event_sources if source.status in {"available", "invalid_records"}
@@ -381,14 +507,15 @@ def build_pentest_report(  # noqa: PLR0913
         scope=brief.scope,
         engagement_id=brief.engagement_id,
     )
-    audit_log_source = _audit_log_health(audit_db_path, engagement_id=brief.engagement_id)
     findings = list(audit_source.findings)
     event_findings, rejected_confirmed_events = _confirmed_findings(
         events,
         scope=brief.scope,
         engagement_id=brief.engagement_id,
     )
-    findings.extend(event_findings)
+    findings.extend(
+        item for item in event_findings if item["finding_id"] not in audit_source.finding_ids
+    )
     findings = _dedupe_findings(findings)
     outcome = load_run_outcome(
         db_path=audit_db_path,
@@ -400,14 +527,15 @@ def build_pentest_report(  # noqa: PLR0913
     hosting_layer = _hosting_layer_summary(events)
     proof_observations = _proof_observations(events)
     severity_counts = _severity_counts(findings)
+    telemetry = _run_telemetry_summary(
+        events,
+        lifecycle_events=audit_log_source.lifecycle_events,
+    )
     evidence_complete = (
         audit_source.complete
         and audit_log_source.complete
         and all(source.complete for source in event_sources)
         and rejected_confirmed_events == 0
-    )
-    overall_risk = _overall_risk(
-        findings=findings, flags=flags, status=status, evidence_complete=evidence_complete
     )
     recommendations = _recommendations(findings=findings, flags=flags)
 
@@ -424,19 +552,66 @@ def build_pentest_report(  # noqa: PLR0913
         target_url=target,
         scope=brief.scope,
     )
-    scan_coverage = _scan_coverage_summary(workspace_dir)
+    if traffic_accounting.get("status") == "exact":
+        # Older runs collected hosting checks after the final ledger snapshot.
+        # Events may be mirrored in multiple evidence streams.
+        known_hosting_checks = max(
+            (
+                len(_list(_dict(event.get("payload")).get("checks")))
+                for event in events
+                if event.get("kind") == HOSTING_LAYER_EVENT_KIND
+            ),
+            default=0,
+        )
+        if known_hosting_checks:
+            traffic_accounting.update(
+                status="lower_bound",
+                unmetered_action_count=known_hosting_checks,
+                untracked_hosting_checks=True,
+            )
+    scan_events = _latest_lifecycle_events(
+        lifecycle_streams, {"scan_completed", "scan_started", "scan_failed", "scan_cancelled"}
+    )
+    scan_coverage = _scan_coverage_summary(workspace_dir, scan_events=scan_events)
+    if traffic_accounting.get("untracked_hosting_checks") and scan_coverage["status"] in {
+        "complete",
+        "partial",
+    }:
+        scan_coverage["status"] = "partial"
+        scan_coverage["limitations"] = _dedupe_strings(
+            [*scan_coverage["limitations"], "untracked_hosting_checks"]
+        )
+        scan_traffic = scan_coverage.setdefault("traffic", {})
+        if scan_traffic.get("accounting_status") != "unavailable":
+            scan_traffic["accounting_status"] = "lower_bound"
+        scan_traffic["unmetered_action_count"] = traffic_accounting["unmetered_action_count"]
+    coverage_limited = scan_coverage["status"] in {"partial", "unavailable"}
+    overall_risk = _overall_risk(
+        findings=findings,
+        flags=flags,
+        status=status,
+        evidence_complete=evidence_complete and not coverage_limited,
+    )
     report = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "generated_at": generated_at,
         "status": status,
         "completed": completed,
         "error": redact_sensitive(error or ""),
+        "cost_usd": telemetry["cost_usd"],
+        "cost_accounting_complete": telemetry["cost_accounting_complete"],
+        "turns": telemetry["turns"],
+        "elapsed_seconds": telemetry["elapsed_seconds"],
         "run": {
             "workspace_dir": str(workspace_dir),
             "manifest_path": str(workspace_dir.parent / "run.json") if manifest else "",
             "run_id": manifest.run_id if manifest else "",
             "flag_found": bool(flags),
             "manifest_flag_found": bool(manifest.flag_found if manifest else False),
+            "cost_usd": telemetry["cost_usd"],
+            "cost_accounting_complete": telemetry["cost_accounting_complete"],
+            "turns": telemetry["turns"],
+            "elapsed_seconds": telemetry["elapsed_seconds"],
         },
         "engagement": _engagement_payload(brief, brief_path=brief_path, target_url=target),
         "executive_summary": {
@@ -453,6 +628,7 @@ def build_pentest_report(  # noqa: PLR0913
                 flag_count=len(flags),
                 error=error,
                 evidence_complete=evidence_complete,
+                coverage_limited=coverage_limited,
             ),
         },
         "reconnaissance": recon,
@@ -472,7 +648,7 @@ def build_pentest_report(  # noqa: PLR0913
         "scan_coverage": scan_coverage,
         "agent_http_evidence": agent_http_evidence,
         "work_performed": work,
-        "methodology": _methodology(),
+        "methodology": _methodology(work, recon),
         "recommendations": recommendations,
         "limitations": _limitations(brief),
         "evidence_handling": [
@@ -494,6 +670,309 @@ def build_pentest_report(  # noqa: PLR0913
         },
     }
     return redact_report_payload(report)
+
+
+def canonical_report_status(status: str) -> tuple[str, bool]:
+    if status in {"completed", "solved"}:
+        return "completed", True
+    if status in {"failed", "error"}:
+        return "error", False
+    if status in {"cancelled", "interrupted"}:
+        return "interrupted", False
+    return "incomplete", False
+
+
+_FIXED_REPORT_STATUS = {
+    "agent_started": "incomplete",
+    "scan_started": "incomplete",
+    "frontier_route_started": "incomplete",
+    "autonomous_graph_started": "incomplete",
+    "remote_autonomous_graph_started": "incomplete",
+    "scan_completed": "completed",
+    "scan_failed": "failed",
+    "agent_failed": "failed",
+    "frontier_route_failed": "failed",
+    "autonomous_graph_failed": "failed",
+    "scan_cancelled": "cancelled",
+    "agent_cancelled": "cancelled",
+    "frontier_route_cancelled": "cancelled",
+    "autonomous_graph_cancelled": "cancelled",
+}
+_REPORT_LIFECYCLE_KINDS = _FIXED_REPORT_STATUS.keys() | {
+    "agent_finished",
+    "frontier_route_finished",
+    "autonomous_graph_finished",
+    "remote_autonomous_graph_finished",
+}
+
+
+def _event_report_status(event: dict[str, Any]) -> tuple[str, bool]:
+    kind = event.get("kind")
+    status = _FIXED_REPORT_STATUS.get(
+        str(kind), str(_dict(event.get("payload")).get("status") or "")
+    )
+    return canonical_report_status(status)
+
+
+def _engagement_events(
+    events: list[dict[str, Any]], engagement_id: UUID | str
+) -> list[dict[str, Any]]:
+    selected = []
+    expected = str(engagement_id)
+    active = ""
+    for event in events:
+        outer = event.get("engagement_id")
+        inner = _dict(event.get("payload")).get("engagement_id")
+        owner = str(outer or inner or "")
+        if event.get("kind") in _REPORT_LIFECYCLE_KINDS and str(event["kind"]).endswith("_started"):
+            active = owner
+        if outer and inner and outer != inner:
+            continue
+        if (owner or active or expected) == expected:
+            selected.append(event)
+    return selected
+
+
+def _event_time(event: dict[str, Any]) -> datetime | None:
+    try:
+        timestamp = datetime.fromisoformat(str(event.get("timestamp") or ""))
+    except ValueError:
+        return None
+    return timestamp if timestamp.tzinfo is not None else None
+
+
+def _latest_lifecycle_events(
+    streams: list[list[dict[str, Any]]], kinds: set[str]
+) -> list[dict[str, Any]]:
+    # Appended events within one stream are ordered, including legacy undated records.
+    # Between streams, use recorded time. An ambiguous completion must stay incomplete.
+    candidates = []
+    for stream in streams:
+        for event in reversed(stream):
+            if isinstance(event.get("kind"), str) and event["kind"] in kinds:
+                candidates.append(event)
+                break
+    dated = [(timestamp, event) for event in candidates if (timestamp := _event_time(event))]
+    latest_time = max((timestamp for timestamp, _ in dated), default=None)
+    return [event for event in candidates if _event_time(event) in (None, latest_time)]
+
+
+_MODEL_REPLY_KINDS = frozenset({"model_reply_received", "model_replied"})
+_RUN_STARTED_KINDS = frozenset(
+    {
+        "agent_started",
+        "scan_started",
+        "frontier_route_started",
+        "autonomous_graph_started",
+        "remote_autonomous_graph_started",
+    }
+)
+_RUN_TERMINAL_KINDS = frozenset(
+    {
+        "agent_finished",
+        "agent_failed",
+        "agent_cancelled",
+        "frontier_route_finished",
+        "frontier_route_failed",
+        "frontier_route_cancelled",
+        "autonomous_graph_finished",
+        "autonomous_graph_failed",
+        "autonomous_graph_cancelled",
+        "remote_autonomous_graph_finished",
+        "scan_completed",
+        "scan_failed",
+        "scan_cancelled",
+    }
+)
+_TURN_EVENT_KINDS = frozenset(
+    {
+        "model_reply_received",
+        "model_replied",
+        "action_started",
+        "agent_action_selected",
+        "agent_attempt_recorded",
+        "harness_turn_trace",
+    }
+)
+
+
+def _non_negative_float(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+        if math.isfinite(parsed) and parsed >= 0.0:
+            return parsed
+    return None
+
+
+def _non_negative_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def _run_telemetry_summary(
+    events: list[dict[str, Any]],
+    *,
+    lifecycle_events: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    all_events = [*events, *(lifecycle_events or [])]
+    seen_reply_keys: set[str] = set()
+    reply_cost_sum = 0.0
+    replies_count = 0
+    replies_with_cost = 0
+    replies_missing_or_unknown = 0
+    seen_request_keys: set[str] = set()
+    request_started_count = 0
+
+    latest_agent_finished: dict[str, Any] | None = None
+    latest_route_costs: dict[str, float] = {}
+    explicit_elapsed: float | None = None
+    max_observed_turn = 0
+
+    for event in all_events:
+        kind = str(event.get("kind") or "")
+        payload = _dict(event.get("payload"))
+
+        if kind in _MODEL_REPLY_KINDS:
+            dedupe_key = str(
+                payload.get("model_request_id") or event.get("event_id") or ""
+            ).strip()
+            if dedupe_key:
+                if dedupe_key in seen_reply_keys:
+                    continue
+                seen_reply_keys.add(dedupe_key)
+            replies_count += 1
+            cost_val = _non_negative_float(payload.get("cost_usd"))
+            cost_known = payload.get("cost_known")
+            if cost_val is not None:
+                reply_cost_sum += cost_val
+                replies_with_cost += 1
+            if cost_val is None or cost_known is False:
+                replies_missing_or_unknown += 1
+        elif kind == "model_request_started":
+            dedupe_key = str(
+                payload.get("model_request_id") or event.get("event_id") or ""
+            ).strip()
+            if dedupe_key:
+                if dedupe_key in seen_request_keys:
+                    continue
+                seen_request_keys.add(dedupe_key)
+            request_started_count += 1
+        elif kind == "agent_finished":
+            latest_agent_finished = payload
+        elif kind in {
+            "frontier_route_finished",
+            "autonomous_graph_finished",
+            "remote_autonomous_graph_finished",
+        }:
+            route_cost = _non_negative_float(
+                payload.get("route_cost_usd")
+                if payload.get("route_cost_usd") is not None
+                else payload.get("cost_usd")
+            )
+            if route_cost is not None:
+                latest_route_costs[kind] = route_cost
+
+        if kind in _RUN_TERMINAL_KINDS:
+            elapsed_val = _non_negative_float(payload.get("elapsed_seconds"))
+            if elapsed_val is not None:
+                explicit_elapsed = round(elapsed_val, 3)
+
+        if kind in _TURN_EVENT_KINDS:
+            turn_val = _non_negative_int(payload.get("turn"))
+            if turn_val is not None and turn_val > max_observed_turn:
+                max_observed_turn = turn_val
+
+    finished_cost = (
+        _non_negative_float(latest_agent_finished.get("cost_usd"))
+        if latest_agent_finished is not None
+        else None
+    )
+    route_has_cost = bool(latest_route_costs)
+    route_cost_total = sum(latest_route_costs.values())
+
+    cost_usd: float | None
+    if finished_cost is not None:
+        combined_finished = finished_cost + (route_cost_total if route_has_cost else 0.0)
+        if replies_with_cost > 0 and (
+            (combined_finished == 0.0 and reply_cost_sum > 0.0)
+            or reply_cost_sum > combined_finished + 1e-5
+        ):
+            cost_usd = round(reply_cost_sum, 6)
+        else:
+            cost_usd = round(combined_finished, 6)
+    elif replies_with_cost > 0:
+        cost_usd = round(reply_cost_sum, 6)
+    elif route_has_cost:
+        cost_usd = round(route_cost_total, 6)
+    else:
+        cost_usd = None
+
+    finished_complete = (
+        latest_agent_finished.get("cost_accounting_complete")
+        if latest_agent_finished is not None
+        else None
+    )
+    if isinstance(finished_complete, bool):
+        cost_accounting_complete = finished_complete and replies_missing_or_unknown == 0
+    elif replies_count > 0:
+        cost_accounting_complete = replies_missing_or_unknown == 0 and (
+            request_started_count == 0 or replies_count >= request_started_count
+        )
+    else:
+        cost_accounting_complete = False
+
+    finished_turns = (
+        _non_negative_int(latest_agent_finished.get("turns"))
+        if latest_agent_finished is not None
+        else None
+    )
+    if finished_turns is not None:
+        turns = finished_turns
+    elif max_observed_turn > 0:
+        turns = max_observed_turn
+    else:
+        turns = replies_count
+
+    elapsed_seconds = explicit_elapsed
+    if elapsed_seconds is None:
+        elapsed_seconds = _elapsed_seconds_from_events(all_events)
+
+    return {
+        "cost_usd": cost_usd,
+        "cost_accounting_complete": cost_accounting_complete,
+        "turns": turns,
+        "elapsed_seconds": elapsed_seconds,
+    }
+
+
+def _elapsed_seconds_from_events(events: list[dict[str, Any]]) -> float | None:
+    started_times: list[datetime] = []
+    terminal_times: list[datetime] = []
+    all_times: list[datetime] = []
+    for event in events:
+        timestamp = _event_time(event)
+        if timestamp is None:
+            continue
+        all_times.append(timestamp)
+        kind = str(event.get("kind") or "")
+        if kind in _RUN_STARTED_KINDS:
+            started_times.append(timestamp)
+        elif kind in _RUN_TERMINAL_KINDS:
+            terminal_times.append(timestamp)
+    if started_times and terminal_times:
+        delta = (max(terminal_times) - min(started_times)).total_seconds()
+        if delta >= 0.0:
+            return round(delta, 3)
+    if len(all_times) >= 2:
+        delta = (max(all_times) - min(all_times)).total_seconds()
+        if delta >= 0.0:
+            return round(delta, 3)
+    return None
 
 
 def render_markdown_report(report: dict[str, Any]) -> str:  # noqa: PLR0915
@@ -745,16 +1224,45 @@ def _scan_coverage_markdown(coverage: dict[str, Any]) -> list[str]:
     return lines
 
 
-def redact_sensitive(value: str) -> str:
-    redacted = _PROOF_RE.sub(lambda match: _mask_proof(match.group(0)), str(value))
-    for pattern in _SECRET_PATTERNS:
-        redacted = pattern.sub(_secret_replacement, redacted)
-    return redacted
-
-
-def _scan_coverage_summary(workspace_dir: Path) -> dict[str, object]:
+def _scan_coverage_summary(
+    workspace_dir: Path, *, scan_events: list[dict[str, Any]]
+) -> dict[str, Any]:
+    completions = [
+        _dict(event.get("payload"))
+        for event in scan_events
+        if event.get("kind") == "scan_completed"
+    ]
+    zero_executed = any(event.get("probes_run") == 0 for event in completions)
+    limits = _dedupe_strings(
+        [
+            item
+            for event in completions
+            for item in _list(event.get("coverage_limitations"))
+            if isinstance(item, str)
+        ]
+    )
+    bases = [event.get("coverage_completion_basis") for event in completions]
+    basis = next(
+        (name for name in ("planner_frontier_open", "planner_frontier_exhausted") if name in bases),
+        None,
+    )
+    partial = (
+        zero_executed
+        or basis == "planner_frontier_open"
+        or bool(limits)
+        or any(event.get("coverage_status") == "partial" for event in completions)
+    )
     artifact_path = workspace_dir.parent / "scan-coverage.json"
     if not artifact_path.exists():
+        if partial:
+            return {
+                "status": "partial",
+                "completion_basis": basis,
+                "limitations": limits,
+                "summary": {"completed_probe_count": 0} if zero_executed else {},
+            }
+        if any(event.get("coverage_artifact") for event in completions):
+            return {"status": "unavailable", "limitations": ["coverage_artifact_missing"]}
         return {"status": "not_available"}
     payload = _read_bounded_json_object(artifact_path)
     if (
@@ -769,6 +1277,24 @@ def _scan_coverage_summary(workspace_dir: Path) -> dict[str, object]:
             "limitations": ["coverage_artifact_unreadable"],
         }
     summary = _dict(payload.get("summary"))
+    records = payload.get("probes")
+    if (
+        not isinstance(records, list)
+        or not _coverage_counts_match(summary, records)
+        or (zero_executed and summary["completed_probe_count"] > 0)
+    ):
+        return {"status": "unavailable", "limitations": ["coverage_counts_inconsistent"]}
+    partial = (
+        partial
+        or summary["completed_probe_count"] == 0
+        or payload["completion_basis"] == "planner_frontier_open"
+        or bool(payload.get("limitations"))
+        or any(
+            record["disposition"]
+            in {"blocked_policy", "blocked_budget", "unsupported", "transport_incomplete"}
+            for record in records
+        )
+    )
     traffic = _dict(payload.get("traffic"))
     probes = [
         {
@@ -784,17 +1310,58 @@ def _scan_coverage_summary(workspace_dir: Path) -> dict[str, object]:
                 "surface_ref",
             )
         }
-        for item in _list(payload.get("probes"))[:512]
-        if (record := _dict(item))
+        for record in records
     ]
     return {
-        "status": payload["status"],
+        "status": "partial" if partial else payload["status"],
         "completion_basis": payload["completion_basis"],
-        "limitations": [str(item) for item in _list(payload.get("limitations"))[:64]],
+        "limitations": _dedupe_strings(
+            limits + [str(item) for item in _list(payload.get("limitations"))[:64]]
+        ),
         "summary": summary,
         "traffic": traffic,
         "probes": probes,
     }
+
+
+def _coverage_counts_match(summary: dict[str, Any], records: list[Any]) -> bool:
+    if len(records) > MAX_PROBE_RECORDS:
+        return False
+    counts: Counter[str] = Counter()
+    findings = 0
+    for record in records:
+        if not isinstance(record, dict):
+            return False
+        disposition = record.get("disposition")
+        count = record.get("finding_count")
+        if not isinstance(disposition, str) or disposition not in ProbeDisposition:
+            return False
+        if (
+            type(count) is not int
+            or count < 0
+            or (count > 0) != (disposition == "completed_finding")
+        ):
+            return False
+        counts[disposition] += 1
+        findings += count
+    expected = {
+        "planner_decision_count": len(records),
+        "completed_probe_count": counts["completed_finding"] + counts["completed_no_finding"],
+        "finding_count": findings,
+    }
+    stored = summary.get("disposition_counts")
+    return (
+        all(
+            type(summary.get(key)) is int and summary[key] == count
+            for key, count in expected.items()
+        )
+        and isinstance(stored, dict)
+        and all(
+            key in ProbeDisposition and type(count) is int and count >= 0
+            for key, count in stored.items()
+        )
+        and Counter(stored) == counts
+    )
 
 
 def _traffic_accounting_summary(
@@ -1183,8 +1750,10 @@ def _agent_http_evidence_markdown(summary: dict[str, Any]) -> list[str]:
         ]
 
     lines = [
-        "Only redacted identifiers are included; captured request and response content "
-        "remains in the private traffic store.",
+        (
+            "Only redacted identifiers are included; captured request and response content "
+            "remains in the private traffic store."
+        ),
         "",
         f"- Status: {summary.get('status', '')}",
         f"- Captured agent requests: {summary.get('request_count', 0)}",
@@ -1253,7 +1822,11 @@ def _load_events(path: Path) -> _EventSourceHealth:
         except json.JSONDecodeError:
             parse_errors += 1
             continue
-        if isinstance(event, dict):
+        if (
+            isinstance(event, dict)
+            and isinstance(event.get("kind"), str)
+            and isinstance(event.get("payload"), dict)
+        ):
             events.append(event)
         else:
             parse_errors += 1
@@ -1310,23 +1883,25 @@ def _confirmed_findings(
     return findings, rejected_events
 
 
-def _audit_log_health(db_path: Path | None, *, engagement_id: UUID | str) -> _AuditSourceHealth:
+def _audit_log_health(db_path: Path | None, *, engagement_id: UUID | str) -> _AuditLogSource:
     if db_path is None:
-        return _AuditSourceHealth(status="not_requested")
+        return _AuditLogSource(status="not_requested")
     try:
         if not stat.S_ISREG(db_path.stat().st_mode):
-            return _AuditSourceHealth(status="unreadable")
+            return _AuditLogSource(status="unreadable")
         with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
             rows = conn.execute(
-                "SELECT action, payload_json FROM audit_log WHERE engagement_id = ? ORDER BY id",
+                "SELECT timestamp, action, payload_json FROM audit_log "
+                "WHERE engagement_id = ? ORDER BY id",
                 (str(engagement_id),),
             ).fetchall()
     except FileNotFoundError:
-        return _AuditSourceHealth(status="missing")
+        return _AuditLogSource(status="missing")
     except (OSError, sqlite3.Error):
-        return _AuditSourceHealth(status="unreadable")
+        return _AuditLogSource(status="unreadable")
     rejected_rows = 0
-    for action, raw_payload in rows:
+    lifecycle_events = []
+    for timestamp, action, raw_payload in rows:
         if not isinstance(raw_payload, str):
             rejected_rows += 1
             continue
@@ -1335,20 +1910,28 @@ def _audit_log_health(db_path: Path | None, *, engagement_id: UUID | str) -> _Au
         except json.JSONDecodeError:
             rejected_rows += 1
             continue
-        if not isinstance(action, str) or not action.strip() or not isinstance(payload, dict):
+        if (
+            not isinstance(action, str)
+            or not action.strip()
+            or not isinstance(payload, dict)
+            or (payload.get("engagement_id") and payload["engagement_id"] != str(engagement_id))
+        ):
             rejected_rows += 1
-    return _AuditSourceHealth(
+        elif action in _REPORT_LIFECYCLE_KINDS:
+            lifecycle_events.append({"timestamp": timestamp, "kind": action, "payload": payload})
+    return _AuditLogSource(
         status="invalid_records" if rejected_rows else "available",
         rows_loaded=len(rows),
         rejected_rows=rejected_rows,
+        lifecycle_events=lifecycle_events,
     )
 
 
 def _audit_findings(
     db_path: Path | None,
     *,
-    scope: Scope | None = None,
-    engagement_id: UUID | str | None = None,
+    scope: Scope,
+    engagement_id: UUID | str,
 ) -> _AuditFindingsSource:
     if db_path is None:
         return _AuditFindingsSource(status="not_requested")
@@ -1358,45 +1941,42 @@ def _audit_findings(
         # Read-only mode prevents a missing/raced-away evidence source from becoming
         # a new empty database. URI escaping preserves literal '?' and '#' in paths.
         with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-            if engagement_id is None:
-                rows = conn.execute(
-                    """
-                    SELECT payload_json
-                    FROM findings
-                    WHERE status = 'confirmed'
-                    ORDER BY finding_id
-                    """
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT payload_json
-                    FROM findings
-                    WHERE status = 'confirmed' AND engagement_id = ?
-                    ORDER BY finding_id
-                    """,
-                    (str(engagement_id),),
-                ).fetchall()
+            rows = conn.execute(
+                """
+                SELECT finding_id, engagement_id, status, validator_vote, payload_json
+                FROM findings
+                WHERE engagement_id = ?
+                ORDER BY finding_id
+                """,
+                (str(engagement_id),),
+            ).fetchall()
     except FileNotFoundError:
         return _AuditFindingsSource(status="missing")
     except (OSError, sqlite3.Error):
         return _AuditFindingsSource(status="unreadable")
     findings: list[dict[str, Any]] = []
+    finding_ids = set()
     rejected_rows = 0
-    for row in rows:
+    confirmed_rows = 0
+    for finding_id, row_engagement, status, vote, raw_payload in rows:
+        finding_ids.add(finding_id)
+        if status != "confirmed":
+            continue
+        confirmed_rows += 1
         try:
-            payload = json.loads(str(row[0]))
+            payload = json.loads(str(raw_payload))
         except json.JSONDecodeError:
             rejected_rows += 1
             continue
+        if isinstance(payload, dict):
+            payload.setdefault("finding_id", finding_id)
+            payload.setdefault("engagement_id", row_engagement)
         if (
             not isinstance(payload, dict)
             or payload.get("status") != "confirmed"
-            or (
-                engagement_id is not None
-                and payload.get("engagement_id") is not None
-                and str(payload["engagement_id"]) != str(engagement_id)
-            )
+            or (vote is not None and vote != "confirm")
+            or (payload.get("finding_id") is not None and payload["finding_id"] != finding_id)
+            or payload.get("engagement_id") != row_engagement
             or confirmed_finding_evidence_failures(payload, scope=scope)
         ):
             rejected_rows += 1
@@ -1405,7 +1985,8 @@ def _audit_findings(
     return _AuditFindingsSource(
         status="invalid_records" if rejected_rows else "available",
         findings=findings,
-        rows_loaded=len(rows),
+        finding_ids=finding_ids,
+        rows_loaded=confirmed_rows,
         rejected_rows=rejected_rows,
     )
 
@@ -1418,11 +1999,26 @@ def _normalize_finding(raw: dict[str, Any]) -> dict[str, Any]:
     impact = str(proof.get("impact_description") or raw.get("impact") or "")
     title = _title_for(vuln_class, endpoint)
     severity = _severity_for(vuln_class, raw)
+    metadata = vulnerability_metadata_for(vuln_class)
+    cwe = _finding_cwe(raw, metadata)
+    owasp = _finding_owasp(raw, metadata)
+    cvss_v3_score, cvss_v3_vector = _finding_cvss(raw, metadata)
+    remediation = _finding_remediation(raw, vuln_class)
+    raw_recommendation = raw.get("recommendation")
+    recommendation = (
+        raw_recommendation.strip()
+        if isinstance(raw_recommendation, str) and raw_recommendation.strip()
+        else remediation
+    )
     return {
         "finding_id": str(raw.get("finding_id") or ""),
         "title": title,
         "vuln_class": vuln_class,
         "severity": severity,
+        "cwe": cwe,
+        "owasp": owasp,
+        "cvss_v3_score": cvss_v3_score,
+        "cvss_v3_vector": cvss_v3_vector,
         "status": str(raw.get("status") or "confirmed"),
         "endpoint": endpoint,
         "input": finding_input,
@@ -1430,8 +2026,78 @@ def _normalize_finding(raw: dict[str, Any]) -> dict[str, Any]:
         "impact": impact or _impact_for(vuln_class, severity),
         "evidence": _evidence_for(raw),
         "validator_vote": str(raw.get("validator_vote") or ""),
-        "recommendation": _remediation_for(vuln_class),
+        "remediation": remediation,
+        "recommendation": recommendation,
     }
+
+
+def _finding_remediation(raw: dict[str, Any], vuln_class: str) -> str:
+    for key in ("remediation", "recommendation"):
+        supplied = raw.get(key)
+        if isinstance(supplied, str) and supplied.strip():
+            return supplied.strip()
+    return _remediation_for(vuln_class)
+
+
+def _finding_cwe(
+    raw: dict[str, Any],
+    metadata: VulnerabilityMetadata | None,
+) -> dict[str, str] | None:
+    supplied = raw.get("cwe")
+    if isinstance(supplied, dict) and str(supplied.get("id") or "").strip():
+        return {
+            "id": str(supplied["id"]).strip(),
+            "name": str(supplied.get("name") or "").strip(),
+        }
+    if isinstance(supplied, str) and supplied.strip():
+        return {"id": supplied.strip(), "name": metadata.cwe_name if metadata else ""}
+    return metadata.cwe_dict if metadata is not None else None
+
+
+def _finding_owasp(
+    raw: dict[str, Any],
+    metadata: VulnerabilityMetadata | None,
+) -> list[str]:
+    supplied = raw.get("owasp")
+    if isinstance(supplied, list):
+        cleaned = _dedupe_strings([str(item) for item in supplied if str(item).strip()])
+        if cleaned:
+            return cleaned
+    elif isinstance(supplied, str) and supplied.strip():
+        return [supplied.strip()]
+    return metadata.owasp_categories if metadata is not None else []
+
+
+def _finding_cvss(
+    raw: dict[str, Any],
+    metadata: VulnerabilityMetadata | None,
+) -> tuple[float | None, str]:
+    raw_vector = raw.get("cvss_v3_vector")
+    supplied_vector = raw_vector.strip() if isinstance(raw_vector, str) and raw_vector.strip() else ""
+    raw_score = raw.get("cvss_v3_score")
+    supplied_score: float | None = None
+    if (
+        isinstance(raw_score, (int, float))
+        and not isinstance(raw_score, bool)
+        and math.isfinite(raw_score)
+        and 0.0 <= float(raw_score) <= 10.0
+    ):
+        supplied_score = round(float(raw_score), 1)
+    if supplied_vector:
+        try:
+            calculated_score = calculate_cvss_v3_base_score(supplied_vector)
+        except ValueError:
+            supplied_vector = ""
+        else:
+            return (
+                supplied_score if supplied_score is not None else calculated_score,
+                supplied_vector,
+            )
+    if supplied_score is not None:
+        return supplied_score, ""
+    if metadata is not None:
+        return metadata.cvss_v3_score, metadata.cvss_v3_vector
+    return None, ""
 
 
 def _endpoint(value: object) -> dict[str, Any]:
@@ -1550,6 +2216,7 @@ def _work_performed(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     _probe_work_item(
                         _tool_probe_result(payload),
                         outcome=_probe_outcome(payload),
+                        display_summary=_dict(payload.get("display_summary")),
                     )
                 )
             continue
@@ -1577,19 +2244,33 @@ def _probe_work_item(
     payload: dict[str, Any],
     *,
     outcome: str,
+    display_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    probe = str(payload.get("probe") or "")
-    summary = str(payload.get("summary") or "")
-    detail = ": ".join(part for part in (probe, summary) if part)
+    parts: list[str] = []
+    for key in ("probe", "summary"):
+        value = payload.get(key)
+        if not isinstance(value, str) or not value.strip():
+            value = (display_summary or {}).get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(redact_sensitive(value.strip()))
+    recorded_outcome = _probe_outcome(payload) or outcome
     return {
         "turn": payload.get("turn", ""),
-        "action": "run_probe",
-        "detail": _clip(detail, 180),
-        "outcome": outcome or _probe_outcome(payload),
+        "action": "probe_denied" if recorded_outcome == "blocked by policy" else "run_probe",
+        "detail": _clip(": ".join(parts), 180),
+        "outcome": recorded_outcome,
     }
 
 
 def _probe_outcome(payload: dict[str, Any]) -> str:
+    if (
+        payload.get("ok") is False
+        and str(payload.get("summary") or "").startswith("blocked by whole-run traffic policy:")
+        and payload.get("http_request_count") == 0
+        and payload.get("http_request_count_status") == "exact"
+        and payload.get("requests") == []
+    ):
+        return "blocked by policy"
     if payload.get("timed_out") is True:
         return "timed out"
     ok = payload.get("ok")
@@ -1600,15 +2281,14 @@ def _probe_outcome(payload: dict[str, Any]) -> str:
 
 def _tool_probe_result(payload: dict[str, Any]) -> dict[str, Any]:
     result = payload.get("result")
-    if not isinstance(result, str):
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except (json.JSONDecodeError, RecursionError):
+            return payload
+    if not isinstance(result, dict) or result.get("truncated") is True:
         return payload
-    try:
-        parsed = json.loads(result)
-    except (json.JSONDecodeError, RecursionError):
-        return payload
-    if not isinstance(parsed, dict):
-        return payload
-    normalized = {str(key): value for key, value in parsed.items()}
+    normalized = dict(result)
     if "ok" not in normalized and isinstance(payload.get("ok"), bool):
         normalized["ok"] = payload["ok"]
     if payload.get("timed_out") is True:
@@ -1912,21 +2592,27 @@ def _engagement_payload(
     }
 
 
-def _methodology() -> list[str]:
-    return [
-        "Reviewed the engagement brief, scope, rules of engagement, and objective constraints.",
-        "Performed bounded attack-surface discovery against in-scope target URLs.",
-        (
-            "Executed targeted probes and custom validation steps for evidence-backed "
-            "exploit hypotheses."
-        ),
-        "Captured and redacted proof material when observed in target output.",
-        "Produced this report from persisted workspace events and audit artifacts.",
-    ]
+def _methodology(work: list[dict[str, Any]], recon: dict[str, Any]) -> list[str]:
+    methods = ["Reviewed the engagement brief, scope, rules of engagement, and objectives."]
+    if recon.get("page_count") or recon.get("surface_response_count"):
+        methods.append("Reviewed recorded discovery responses from the target.")
+    actions = {item["action"] for item in work}
+    if "probe_denied" in actions:
+        methods.append("Recorded probe requests denied by the traffic policy before dispatch.")
+    if "run_probe" in actions:
+        methods.append("Reviewed the recorded probe attempts and their outcomes.")
+    if "validate_poc" in actions:
+        methods.append("Reviewed the recorded validation attempts and their outcomes.")
+    methods.append("Produced this report from persisted workspace events and audit artifacts.")
+    return methods
 
 
 def _recommendations(*, findings: list[dict[str, Any]], flags: list[str]) -> list[str]:
-    recommendations = [_remediation_for(str(item.get("vuln_class") or "")) for item in findings]
+    recommendations = [
+        str(item.get("remediation") or item.get("recommendation") or "").strip()
+        or _remediation_for(str(item.get("vuln_class") or ""))
+        for item in findings
+    ]
     if flags and not findings:
         recommendations.append(
             "Review the exploited path that exposed the captured proof, add regression "
@@ -1957,7 +2643,7 @@ def _limitations(brief: EngagementBrief) -> list[str]:
             "Automated testing can miss vulnerabilities that require business context, "
             "privileged credentials, or long-running manual workflows."
         ),
-        "No destructive actions were attempted where prohibited by the rules of engagement.",
+        "Server-side effects depend on how the application handles each request.",
     ]
     if brief.roe.data_handling != "full":
         items.append(
@@ -1976,13 +2662,16 @@ def _executive_summary_text(  # noqa: PLR0913
     flag_count: int,
     error: str | None,
     evidence_complete: bool,
+    coverage_limited: bool,
 ) -> str:
-    if not evidence_complete:
+    if not evidence_complete or coverage_limited:
         return _incomplete_evidence_summary(
             finding_count=finding_count,
             flag_count=flag_count,
             overall_risk=overall_risk,
             error=error,
+            evidence_complete=evidence_complete,
+            coverage_limited=coverage_limited,
         )
     if error:
         return (
@@ -2018,11 +2707,22 @@ def _executive_summary_text(  # noqa: PLR0913
     )
 
 
-def _incomplete_evidence_summary(
-    *, finding_count: int, flag_count: int, overall_risk: str, error: str | None
+def _incomplete_evidence_summary(  # noqa: PLR0913
+    *,
+    finding_count: int,
+    flag_count: int,
+    overall_risk: str,
+    error: str | None,
+    evidence_complete: bool,
+    coverage_limited: bool,
 ) -> str:
-    summary = (
-        "Evidence sources are incomplete or unreadable. Results should be treated as partial; "
+    reasons = []
+    if not evidence_complete:
+        reasons.append("Evidence sources are incomplete or unreadable.")
+    if coverage_limited:
+        reasons.append("Deterministic scan coverage is partial or unavailable.")
+    summary = " ".join(reasons) + (
+        " Results should be treated as partial; "
         "missing findings cannot be interpreted as a clean assessment."
     )
     if finding_count:
@@ -2151,14 +2851,30 @@ def _finding_markdown(index: int, finding: dict[str, Any]) -> list[str]:
         f"- Severity: {finding.get('severity', 'Informational')}",
         f"- Class: {finding.get('vuln_class', '')}",
         f"- Endpoint: {endpoint.get('method', '')} {endpoint.get('url', '')}".rstrip(),
-        "",
-        "Impact:",
-        "",
-        str(finding.get("impact") or ""),
-        "",
-        "Evidence:",
-        "",
     ]
+    cwe = _dict(finding.get("cwe"))
+    if cwe.get("id"):
+        cwe_text = f"{cwe['id']} ({cwe['name']})" if cwe.get("name") else str(cwe["id"])
+        lines.append(f"- CWE: {cwe_text}")
+    owasp = _list(finding.get("owasp"))
+    if owasp:
+        lines.append(f"- OWASP: {_join(owasp)}")
+    cvss_score = finding.get("cvss_v3_score")
+    cvss_vector = str(finding.get("cvss_v3_vector") or "").strip()
+    if isinstance(cvss_score, (int, float)) and not isinstance(cvss_score, bool):
+        cvss_text = f"{cvss_score:.1f} ({cvss_vector})" if cvss_vector else f"{cvss_score:.1f}"
+        lines.append(f"- CVSS v3.1: {cvss_text}")
+    lines.extend(
+        [
+            "",
+            "Impact:",
+            "",
+            str(finding.get("impact") or ""),
+            "",
+            "Evidence:",
+            "",
+        ]
+    )
     evidence = _list(finding.get("evidence"))
     if evidence:
         lines.extend(f"- {item}" for item in evidence)
@@ -2171,7 +2887,7 @@ def _finding_markdown(index: int, finding: dict[str, Any]) -> list[str]:
             "",
             "Recommendation:",
             "",
-            str(finding.get("recommendation") or ""),
+            str(finding.get("remediation") or finding.get("recommendation") or ""),
             "",
         ]
     )
@@ -2201,15 +2917,6 @@ def _redact_recursive(value: object, *, path_context: bool = False) -> object:
             )
         return redact_sensitive(value)
     return value
-
-
-def _secret_replacement(match: re.Match[str]) -> str:
-    if match.re.pattern.lower().startswith("\\bsk-"):
-        return "<SECRET_REDACTED>"
-    groups = match.groups()
-    if len(groups) >= _MIN_SECRET_REPLACEMENT_GROUPS:
-        return f"{groups[0]}{groups[1]}{groups[2]}<SECRET_REDACTED>{groups[-1] or ''}"
-    return "<SECRET_REDACTED>"
 
 
 def _mask_proof(value: str) -> str:

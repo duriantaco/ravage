@@ -379,3 +379,225 @@ class _FakeRedirectResponse:
 
     def getcode(self) -> int:
         return self.status
+
+
+def test_dom_execution_passes_traffic_policy_and_propagates_exact_accounting(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from ravage.traffic.policy import TrafficPolicyConfig, TrafficPolicyController
+
+    _set_available(monkeypatch, available=True)
+    policy = TrafficPolicyController.open(
+        tmp_path / "traffic.json",
+        target_url="http://127.0.0.1/search",
+        config=TrafficPolicyConfig(),
+    )
+    seen_policies: list[object] = []
+
+    def fake_render(url: str, **kwargs: object) -> BrowserObservation:
+        seen_policies.append(kwargs.get("traffic_policy"))
+        token = str(kwargs.get("token") or "")
+        return BrowserObservation(
+            available=True,
+            url=url,
+            token_executed=True,
+            final_url=url,
+            executed_values=[token],
+            traffic_metered=True,
+            metered_request_count=3,
+            browser_launched=True,
+            http_request_count_status="exact",
+        )
+
+    monkeypatch.setattr(probe_suite, "render_url", fake_render)
+
+    result = run_builtin_probe(
+        "dom_execution",
+        target_url="http://127.0.0.1/search",
+        state=_state_with_reflected_param(),
+        traffic_policy=policy,
+    )
+
+    assert result.ok is True
+    assert seen_policies and all(item is policy for item in seen_policies)
+    assert result.http_request_count_status == "exact"
+    assert result.http_request_count >= 3
+
+
+def test_dom_execution_passes_traffic_policy_to_post_render_request(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from ravage.traffic.policy import TrafficPolicyConfig, TrafficPolicyController
+
+    _set_available(monkeypatch, available=True)
+    policy = TrafficPolicyController.open(
+        tmp_path / "traffic.json",
+        target_url="http://127.0.0.1:8000/app/start",
+        config=TrafficPolicyConfig(),
+    )
+    state = AgentState()
+    state.surface = {
+        "target_url": "http://127.0.0.1:8000/app/start",
+        "forms": [
+            {
+                "action": "submit",
+                "page": "/nested/form",
+                "method": "POST",
+                "inputs": [{"name": "comment", "type": "text"}],
+            }
+        ],
+    }
+    seen_policies: list[object] = []
+
+    def fake_render_request(url: str, **kwargs: object) -> BrowserObservation:
+        seen_policies.append(kwargs.get("traffic_policy"))
+        token = str(kwargs.get("token") or "")
+        return BrowserObservation(
+            available=True,
+            url=url,
+            token_executed=True,
+            final_url=url,
+            executed_values=[token],
+            traffic_metered=True,
+            metered_request_count=2,
+            browser_launched=True,
+            http_request_count_status="exact",
+        )
+
+    monkeypatch.setattr(probe_suite, "render_request", fake_render_request)
+
+    result = run_builtin_probe(
+        "dom_execution",
+        target_url="http://127.0.0.1:8000/app/start",
+        state=state,
+        traffic_policy=policy,
+    )
+
+    assert result.ok is True
+    assert seen_policies and all(item is policy for item in seen_policies)
+    assert result.http_request_count_status == "exact"
+    assert result.http_request_count >= 2 * len(seen_policies)
+
+
+def test_dom_execution_reports_lower_bound_when_any_render_is_unmetered_or_opaque(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from ravage.traffic.policy import TrafficPolicyConfig, TrafficPolicyController
+
+    _set_available(monkeypatch, available=True)
+    policy = TrafficPolicyController.open(
+        tmp_path / "traffic.json",
+        target_url="http://127.0.0.1/search",
+        config=TrafficPolicyConfig(),
+    )
+    calls = 0
+
+    def fake_render(url: str, **kwargs: object) -> BrowserObservation:
+        nonlocal calls
+        calls += 1
+        token = str(kwargs.get("token") or "")
+        if calls == 1:
+            return BrowserObservation(
+                available=True,
+                url=url,
+                token_executed=False,
+                traffic_metered=True,
+                metered_request_count=1,
+                browser_launched=True,
+                http_request_count_status="exact",
+            )
+        return BrowserObservation(
+            available=True,
+            url=url,
+            token_executed=True,
+            final_url=url,
+            executed_values=[token],
+            traffic_metered=True,
+            metered_request_count=1,
+            browser_launched=True,
+            http_request_count_status="lower_bound",
+        )
+
+    monkeypatch.setattr(probe_suite, "render_url", fake_render)
+
+    result = run_builtin_probe(
+        "dom_execution",
+        target_url="http://127.0.0.1/search",
+        state=_state_with_reflected_param(),
+        traffic_policy=policy,
+    )
+
+    assert result.ok is True
+    assert result.http_request_count_status == "lower_bound"
+    assert result.http_request_count >= 2
+
+
+def test_dom_execution_reports_exact_zero_when_no_browser_launches(monkeypatch) -> None:
+    _set_available(monkeypatch, available=False, reason="playwright missing")
+
+    result = run_builtin_probe(
+        "dom_execution",
+        target_url="http://127.0.0.1/search",
+        state=_state_with_reflected_param(),
+    )
+
+    assert result.ok is False
+    assert result.http_request_count == 0
+    assert result.http_request_count_status == "exact"
+
+
+def test_dom_execution_falls_back_to_stateful_owner_traffic_policy(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from ravage.traffic.policy import TrafficPolicyConfig, TrafficPolicyController
+    from ravage.web_core.http_probe import ProbeSession
+
+    _set_available(monkeypatch, available=True)
+    policy = TrafficPolicyController.open(
+        tmp_path / "traffic.json",
+        target_url="http://127.0.0.1/search",
+        config=TrafficPolicyConfig(),
+    )
+
+    class _StatefulDelegateSession(ProbeSession):
+        def __init__(self, target_url: str, owner_policy: TrafficPolicyController) -> None:
+            super().__init__(target_url)
+            self._stateful_owner = SimpleNamespace(traffic_policy=owner_policy)
+
+    session = _StatefulDelegateSession("http://127.0.0.1/search", policy)
+    assert session.traffic_policy is None
+    seen_policies: list[object] = []
+
+    def fake_render(url: str, **kwargs: object) -> BrowserObservation:
+        seen_policies.append(kwargs.get("traffic_policy"))
+        token = str(kwargs.get("token") or "")
+        return BrowserObservation(
+            available=True,
+            url=url,
+            token_executed=True,
+            final_url=url,
+            executed_values=[token],
+            traffic_metered=True,
+            metered_request_count=1,
+            browser_launched=True,
+            http_request_count_status="exact",
+        )
+
+    monkeypatch.setattr(probe_suite, "render_url", fake_render)
+
+    result = run_builtin_probe(
+        "dom_execution",
+        target_url="http://127.0.0.1/search",
+        state=_state_with_reflected_param(),
+        session=session,
+    )
+
+    assert result.ok is True
+    assert seen_policies and all(item is policy for item in seen_policies)
+    assert result.http_request_count_status == "exact"

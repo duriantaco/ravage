@@ -9,11 +9,22 @@ from ravage.agent_core.ai_agent import (
     _open_run_traffic_policy,
     run_ai_web_agent,
 )
+from ravage.agent_core.autonomous_graph.adapter import GraphRouteConfig
+from ravage.agent_core.autonomous_graph.operational_profile import (
+    GraphOperationalProfileName,
+)
 from ravage.agent_core.autonomous_graph.production import (
     GraphProductionError,
     ProductionGraphRouteResult,
-    run_autonomous_graph_route,
 )
+from ravage.agent_core.autonomous_graph.production import (
+    run_autonomous_graph_route as run_local_autonomous_graph_route,
+)
+from ravage.agent_core.autonomous_graph.remote_production import (
+    RemoteHttpGraphResult,
+    run_remote_http_graph_route,
+)
+from ravage.agent_core.autonomous_graph.work_planner import InvestigationPlannerMode
 from ravage.agent_core.frontier_route import (
     BaseRouteOutcome,
     route_eligibility,
@@ -27,9 +38,12 @@ from ravage.agent_core.frontier_transition import inspect_base_route
 from ravage.run_data.brief import load_engagement_brief
 from ravage.run_data.workspace import AgentWorkspace
 from ravage.traffic.policy import TrafficPolicyController, TrafficPolicyError
+from ravage.web_core.scope_policy import is_local_url
 
 if TYPE_CHECKING:
-    from ravage.agent_core.autonomous_graph.adapter import GraphRouteConfig
+    from collections.abc import Callable, Sequence
+
+    from ravage.agent_core.autonomous_graph.scoped_http import ScopedHttpTransport
 
 
 class GraphBaseRunner(Protocol):
@@ -55,12 +69,26 @@ class AutonomousGraphRunner(Protocol):
     ) -> ProductionGraphRouteResult: ...
 
 
+class RemoteGraphRunner(Protocol):
+    def __call__(  # noqa: PLR0913 - mirrors run_remote_http_graph_route boundary.
+        self,
+        *,
+        brief_path: Path,
+        target_url: str,
+        settings: AIWebAgentSettings,
+        workspace_dir: Path,
+        config: GraphRouteConfig,
+        transport: ScopedHttpTransport | None = None,
+        resolver: Callable[[str, int], Sequence[str]] | None = None,
+    ) -> RemoteHttpGraphResult: ...
+
+
 @dataclass(frozen=True)
 class BaseThenGraphResult:
     """Frozen-base outcome plus an optional opt-in graph-route result."""
 
     base: BaseRouteOutcome
-    route: ProductionGraphRouteResult | None
+    route: ProductionGraphRouteResult | RemoteHttpGraphResult | None
     base_ran: bool
     route_entered: bool
     route_resumed: bool
@@ -87,6 +115,81 @@ class BaseThenGraphResult:
         return self.base_cost_usd + self.route_cost_usd
 
 
+def should_use_remote_http_graph(
+    *,
+    target_url: str,
+    settings: AIWebAgentSettings,
+    config: GraphRouteConfig | None = None,
+    workspace_dir: Path | None = None,
+) -> bool:
+    """Return whether a graph route should execute via the remote HTTP-only engine."""
+    if not settings.allow_remote_target or is_local_url(target_url):
+        return False
+    if settings.authentication is not None:
+        return False
+    effective_config = config or GraphRouteConfig()
+    if effective_config.planner_mode is not InvestigationPlannerMode.LEGACY:
+        return False
+    if workspace_dir is not None:
+        if (workspace_dir / "remote-graph-state.json").exists():
+            return True
+        if (workspace_dir / "graph-state.json").exists():
+            return False
+    return (
+        settings.traffic_policy_mode == "low-noise"
+        or effective_config.operational_profile is GraphOperationalProfileName.LOW_NOISE
+    )
+
+
+def run_autonomous_graph_route(  # noqa: PLR0913 - unified graph orchestration boundary.
+    *,
+    brief_path: Path,
+    target_url: str,
+    settings: AIWebAgentSettings,
+    workspace_dir: Path,
+    base: BaseRouteOutcome | None = None,
+    config: GraphRouteConfig | None = None,
+    local_graph_runner: AutonomousGraphRunner = run_local_autonomous_graph_route,
+    remote_graph_runner: RemoteGraphRunner = run_remote_http_graph_route,
+    transport: ScopedHttpTransport | None = None,
+    resolver: Callable[[str, int], Sequence[str]] | None = None,
+) -> ProductionGraphRouteResult | RemoteHttpGraphResult:
+    """
+    Dispatch an autonomous graph route through a single unified contract.
+
+    Authorized remote unauthenticated low-noise / HTTP-only graph routes execute
+    through ``remote_production.run_remote_http_graph_route``; local, managed-
+    identity, and process-capable observe routes execute through
+    ``production.run_autonomous_graph_route``.
+    """
+    if should_use_remote_http_graph(
+        target_url=target_url,
+        settings=settings,
+        config=config,
+        workspace_dir=workspace_dir,
+    ):
+        return remote_graph_runner(
+            brief_path=brief_path,
+            target_url=target_url,
+            settings=settings,
+            workspace_dir=workspace_dir,
+            config=config or GraphRouteConfig(),
+            transport=transport,
+            resolver=resolver,
+        )
+    if base is None:
+        message = "local or process-capable graph route requires a base route outcome"
+        raise GraphProductionError(message)
+    return local_graph_runner(
+        brief_path=brief_path,
+        target_url=target_url,
+        base=base,
+        settings=settings,
+        workspace_dir=workspace_dir,
+        config=config,
+    )
+
+
 def run_base_then_autonomous_graph_route(  # noqa: PLR0913 - public boundary.
     *,
     brief_path: Path,
@@ -94,18 +197,25 @@ def run_base_then_autonomous_graph_route(  # noqa: PLR0913 - public boundary.
     settings: AIWebAgentSettings,
     config: GraphRouteConfig | None = None,
     base_runner: GraphBaseRunner = run_ai_web_agent,
-    graph_runner: AutonomousGraphRunner = run_autonomous_graph_route,
+    graph_runner: AutonomousGraphRunner = run_local_autonomous_graph_route,
+    remote_graph_runner: RemoteGraphRunner = run_remote_http_graph_route,
 ) -> BaseThenGraphResult:
     """
     Run the frozen base, then independently enter the opt-in agent graph.
 
     This is intentionally separate from run_base_then_autonomous_route so the
     serial frontier remains the default until graph evidence earns promotion.
+    Authorized remote HTTP-only graph runs dispatch through the unified router
+    into ``remote_production.run_remote_http_graph_route`` while sharing the
+    verified base traffic-policy ledger.
     """
     brief = load_engagement_brief(brief_path)
     base_workspace = settings.workspace_dir or Path("runs/ravage-agent/workspace")
     graph_workspace = base_workspace / "autonomous-route" / "agent-graph"
-    graph_state_exists = (graph_workspace / "graph-state.json").exists()
+    graph_state_exists = (
+        (graph_workspace / "graph-state.json").exists()
+        or (graph_workspace / "remote-graph-state.json").exists()
+    )
     base_ran = False
     shared_runtime: SharedToolRuntime | None = None
 
@@ -168,36 +278,52 @@ def run_base_then_autonomous_graph_route(  # noqa: PLR0913 - public boundary.
             base=base,
             target_url=target_url,
             roe_max_rps=brief.roe.max_rps,
+            no_destructive_actions=brief.roe.no_destructive_actions,
         )
-        handoff = prepare_frontier_runtime(
+        use_remote_http = should_use_remote_http_graph(
+            target_url=target_url,
             settings=settings,
-            brief=brief,
+            config=config,
             workspace_dir=graph_workspace,
-            base_runtime=shared_runtime,
         )
-        if not handoff.verified or handoff.runtime is None:
-            return BaseThenGraphResult(
-                base=base,
-                route=None,
-                base_ran=base_ran,
-                route_entered=False,
-                route_resumed=False,
-                reason=handoff.reason,
+        if use_remote_http:
+            route_settings = replace(
+                settings,
+                recovery_profile="off",
+                traffic_policy_reference=traffic_policy_reference,
             )
-        shared_runtime = handoff.runtime
-        route_settings = replace(
-            settings,
-            recovery_profile="off",
-            tool_runtime=shared_runtime,
-            traffic_policy_reference=traffic_policy_reference,
-        )
-        route = graph_runner(
+        else:
+            handoff = prepare_frontier_runtime(
+                settings=settings,
+                brief=brief,
+                workspace_dir=graph_workspace,
+                base_runtime=shared_runtime,
+            )
+            if not handoff.verified or handoff.runtime is None:
+                return BaseThenGraphResult(
+                    base=base,
+                    route=None,
+                    base_ran=base_ran,
+                    route_entered=False,
+                    route_resumed=False,
+                    reason=handoff.reason,
+                )
+            shared_runtime = handoff.runtime
+            route_settings = replace(
+                settings,
+                recovery_profile="off",
+                tool_runtime=shared_runtime,
+                traffic_policy_reference=traffic_policy_reference,
+            )
+        route = run_autonomous_graph_route(
             brief_path=brief_path,
             target_url=target_url,
             base=base,
             settings=route_settings,
             workspace_dir=graph_workspace,
             config=config,
+            local_graph_runner=graph_runner,
+            remote_graph_runner=remote_graph_runner,
         )
         return BaseThenGraphResult(
             base=base,
@@ -229,6 +355,7 @@ def _base_traffic_policy_reference(
     base: BaseRouteOutcome,
     target_url: str,
     roe_max_rps: float,
+    no_destructive_actions: bool = False,
 ) -> dict[str, object]:
     """Resolve and verify the base run's controller before graph dispatch."""
     base_workspace = AgentWorkspace.open(Path(base.state_ref).expanduser().absolute().parent)
@@ -238,6 +365,7 @@ def _base_traffic_policy_reference(
             base_workspace=base_workspace,
             target_url=target_url,
             roe_max_rps=roe_max_rps,
+            no_destructive_actions=no_destructive_actions,
         )
     except (OSError, TrafficPolicyError, ValueError) as exc:
         detail = f"base traffic policy handoff is invalid: {exc}"
@@ -259,12 +387,14 @@ def _open_base_traffic_policy(
     base_workspace: AgentWorkspace,
     target_url: str,
     roe_max_rps: float,
+    no_destructive_actions: bool = False,
 ) -> TrafficPolicyController:
     controller = _open_run_traffic_policy(
         settings=settings,
         workspace=base_workspace,
         target_url=target_url,
         roe_max_rps=roe_max_rps,
+        no_destructive_actions=no_destructive_actions,
     )
     ledger_path = base_workspace.root / "traffic-policy.json"
     if settings.traffic_policy_reference is None:
@@ -280,6 +410,7 @@ def _open_base_traffic_policy(
         workspace=base_workspace,
         target_url=target_url,
         roe_max_rps=roe_max_rps,
+        no_destructive_actions=no_destructive_actions,
     )
     if _traffic_policy_binding(controller) != _traffic_policy_binding(run_owned):
         message = "traffic policy reference does not match the canonical base run ledger"
@@ -301,5 +432,8 @@ __all__ = [
     "AutonomousGraphRunner",
     "BaseThenGraphResult",
     "GraphBaseRunner",
+    "RemoteGraphRunner",
+    "run_autonomous_graph_route",
     "run_base_then_autonomous_graph_route",
+    "should_use_remote_http_graph",
 ]

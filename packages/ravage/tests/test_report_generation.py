@@ -15,7 +15,11 @@ import pytest
 import ravage.report as report_module
 from ravage import __main__ as cli
 from ravage import report_io
-from ravage.agent_core.action_executor import ActionResult
+from ravage.agent_core.action_executor import (
+    ActionResult,
+    _durable_result_text,
+    _probe_display_summary,
+)
 from ravage.agent_core.ai_agent import AIWebAgentSettings
 from ravage.agent_core.autonomous_graph.evidence import EvidenceBlackboard
 from ravage.report import ProFeatureRequiredError, build_pentest_report, write_pentest_report
@@ -837,7 +841,10 @@ def test_report_accepts_the_policy_writers_unicode_host_normalization(tmp_path: 
     assert output_path.exists()
 
 
-def test_report_includes_path_free_scan_coverage_without_overclaiming(tmp_path: Path) -> None:
+@pytest.mark.parametrize("case", ["complete", "contradictory_count", "legacy_hosting"])
+def test_report_includes_path_free_scan_coverage_without_overclaiming(
+    tmp_path: Path, case: str
+) -> None:
     brief_path = _brief(tmp_path)
     workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
     traffic_policy = TrafficPolicyController.open(
@@ -862,8 +869,9 @@ def test_report_includes_path_free_scan_coverage_without_overclaiming(tmp_path: 
             disposition=ProbeDisposition.COMPLETED_NO_FINDING,
         )
     )
+    certificate_path = workspace.root.parent / "scan-coverage.json"
     write_scan_coverage_certificate(
-        workspace.root.parent / "scan-coverage.json",
+        certificate_path,
         recorder.finalize(
             planner_frontier_exhausted=True,
             traffic_snapshot=traffic_policy.snapshot(),
@@ -871,6 +879,14 @@ def test_report_includes_path_free_scan_coverage_without_overclaiming(tmp_path: 
         ),
     )
 
+    workspace.record_event(kind="scan_completed", payload={"probes_run": 1})
+    if case == "contradictory_count":
+        payload = json.loads(certificate_path.read_bytes())
+        payload["probes"][0]["disposition"] = "blocked_budget"
+        certificate_path.write_text(json.dumps(payload), encoding="utf-8")
+    elif case == "legacy_hosting":
+        workspace.record_event(kind="hosting_layer_checked", payload={"checks": [{"ok": True}]})
+    saved_certificate = certificate_path.read_bytes()
     output_path = workspace.root.parent / "coverage-report.md"
     report = write_pentest_report(
         brief_path=brief_path,
@@ -882,6 +898,17 @@ def test_report_includes_path_free_scan_coverage_without_overclaiming(tmp_path: 
     )
 
     markdown = output_path.read_text(encoding="utf-8")
+    assert certificate_path.read_bytes() == saved_certificate
+    if case != "complete":
+        assert report["executive_summary"]["overall_risk"] == "Unknown"
+        sarif_run = report_module.sarif_from_report(report)["runs"][0]
+        assert sarif_run["invocations"][0]["executionSuccessful"] is False
+        if case == "legacy_hosting":
+            assert report["scan_coverage"]["traffic"]["accounting_status"] == "lower_bound"
+            assert report["scan_coverage"]["status"] == "partial"
+        else:
+            assert report["scan_coverage"]["status"] == "unavailable"
+        return
     assert report["scan_coverage"]["status"] == "complete"
     assert report["scan_coverage"]["completion_basis"] == "planner_frontier_exhausted"
     assert "## Deterministic Scan Coverage" in markdown
@@ -1115,6 +1142,144 @@ def test_report_summarizes_orphan_tool_probe_without_duplicating_agent_actions(
         "status": "unavailable",
         "provenance": "traffic_policy_ledger_missing",
     }
+
+
+@pytest.mark.parametrize(
+    ("result_chars", "transcript_limit", "stored_as"),
+    [
+        (108, 80_000, "inline"),
+        (7_108, 80_000, "artifact"),
+        (90_108, 80_000, "artifact-preview"),
+        (90_108, 5_000, "preview"),
+    ],
+)
+def test_persisted_probe_work_detail_survives_result_compaction(
+    tmp_path: Path, result_chars: int, transcript_limit: int, stored_as: str
+) -> None:
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    result = {"probe": "surface_map", "summary": "checked token=private", "body": "private-body"}
+    result["body"] += "z" * (result_chars - len(json.dumps(result)))
+    raw = json.dumps(result)
+    assert len(raw) == result_chars
+    workspace.record_event(
+        kind="tool_run_probe",
+        payload={
+            "ok": True,
+            "display_summary": _probe_display_summary(raw),
+            "result": _durable_result_text(raw, max_chars=transcript_limit),
+        },
+    )
+    stored = json.loads(workspace.events_path.read_text())["payload"]["result"]
+    if stored_as.startswith("artifact"):
+        # A portable report must work even after the external raw result expires.
+        path = Path(stored["artifact_path"])
+        if stored_as == "artifact-preview":
+            assert json.loads(path.read_text())["original_chars"] == result_chars
+        path.unlink()
+    elif stored_as == "preview":
+        assert json.loads(stored)["original_chars"] == result_chars
+    else:
+        assert stored == raw
+
+    report = build_pentest_report(
+        brief_path=_brief(tmp_path),
+        target_url="http://127.0.0.1:8765",
+        workspace_dir=workspace.root,
+        status="completed",
+        completed=True,
+    )
+
+    assert report["work_performed"] == [
+        {
+            "turn": "",
+            "action": "run_probe",
+            "detail": "surface_map: checked token=<SECRET_REDACTED>",
+            "outcome": "ok",
+        }
+    ]
+    assert "private-body" not in json.dumps(report)
+    assert report["findings"] == []
+    assert report["proof_observations"] == []
+    if stored_as != "inline":
+        assert report["reconnaissance"]["source_kinds"] == []
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_persisted_display_summary_redacts_proofs_across_clipping_boundary(
+    tmp_path: Path, *, legacy: bool
+) -> None:
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    canary = "synthetic-proof-prefix"
+    summary = "read flag{" + canary + "z" * 270 + "} ok"
+    raw = json.dumps({"probe": "inventory", "summary": summary})
+    display = (
+        {"probe": "inventory", "summary": summary[:240]} if legacy else _probe_display_summary(raw)
+    )
+    workspace.record_event(
+        kind="tool_run_probe",
+        payload={
+            "ok": True,
+            "result": '{"truncated": true, "original_chars": 90000}',
+            "display_summary": display,
+        },
+    )
+    if not legacy:
+        assert canary not in workspace.events_path.read_text()
+
+    output = workspace.root.parent / "audit.md"
+    report = write_pentest_report(
+        brief_path=_brief(tmp_path),
+        target_url="http://127.0.0.1:8765",
+        workspace_dir=workspace.root,
+        output_path=output,
+        status="completed",
+        completed=True,
+    )
+
+    detail = "inventory: read flag{REDACTED}" + ("" if legacy else " ok")
+    assert report["work_performed"][0]["detail"] == detail
+    for path in (output, output.with_suffix(".json")):
+        rendered = path.read_text()
+        assert detail in rendered
+        assert canary not in rendered
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("label", ["pAsSwOrD=", '"token": ', "Authorization: Bearer "])
+def test_quoted_credential_display_summary_preserves_text_after_closing_quote(
+    tmp_path: Path, quote: str, label: str
+) -> None:
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    canary = "synthetic fixture"
+    quoted = f"{label}{quote}{canary}; with an escaped \\{quote} delimiter"
+    prefix = "Authorization: " if label.startswith("Authorization") else label
+    redacted = f"checked {prefix}{quote}<SECRET_REDACTED>"
+    expected: list[str] = []
+    for closed in (True, False):
+        suffix = f"{quote}; done" if closed else ""
+        summary = f"checked {quoted}{suffix}"
+        fields = {"probe": "inventory", "summary": summary}
+        display = _probe_display_summary(json.dumps(fields))
+        assert display["summary"] == redacted + suffix
+        for metadata in (display, fields):  # Current and previously recorded metadata.
+            workspace.record_event(
+                kind="tool_run_probe",
+                payload={"ok": True, "result": '{"truncated":true}', "display_summary": metadata},
+            )
+            expected.append("inventory: " + redacted + suffix)
+
+    output = workspace.root.parent / "quoted.md"
+    report = write_pentest_report(
+        brief_path=_brief(tmp_path),
+        target_url="http://127.0.0.1:8765",
+        workspace_dir=workspace.root,
+        output_path=output,
+        status="completed",
+        completed=True,
+    )
+    assert [row["detail"] for row in report["work_performed"]] == expected
+    for path in (output, output.with_suffix(".json")):
+        assert canary not in path.read_text()
 
 
 def test_report_links_nested_agent_http_traffic_to_identifier_only_evidence(
@@ -1972,6 +2137,350 @@ def test_cli_report_command_writes_report_for_existing_run(
     assert "report written" in capsys.readouterr().out
 
 
+def test_cli_sarif_exports_redacted_findings_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = _workspace_with_report_events(tmp_path)
+    second = _confirmed_finding_payload(
+        finding_id="finding-2", vuln_class="sql_injection", severity="Medium"
+    )
+    second["endpoint"] = {
+        "url": "http://127.0.0.1:8765/search?q=private-query-value#private-fragment",
+        "method": "GET",
+    }
+    workspace.record_event(kind="finding_confirmed", payload=second)
+    workspace.record_event(kind="agent_finished", payload={"status": "completed"})
+    monkeypatch.setattr(
+        report_module,
+        "_run_hosting_layer_report_agent",
+        lambda **_: pytest.fail("saved SARIF export attempted a hosting check"),
+    )
+    output = tmp_path / "exports" / "findings.sarif"
+    cli.main(
+        ["report", str(workspace.root), "--brief", str(_brief(tmp_path)), "--output", str(output)]
+    )
+
+    assert str(output) in capsys.readouterr().out
+    assert stat.S_IMODE(output.stat().st_mode) == _PRIVATE_ARTIFACT_MODE
+    assert list(output.parent.iterdir()) == [output]
+    raw = output.read_text(encoding="utf-8")
+    for secret in (
+        "private-query-value",
+        "private-fragment",
+        "unit_report_secret",
+        "sk-ABCDEF",
+    ):
+        assert secret not in raw
+    payload = json.loads(raw)
+    assert payload["version"] == "2.1.0"
+    run = payload["runs"][0]
+    assert run["properties"]["evidenceStatus"] == "complete"
+    assert run["invocations"] == [{"executionSuccessful": True}]
+    (rule,) = run["tool"]["driver"]["rules"]
+    assert rule["properties"]["tags"] == ["external/cwe/cwe-89", "external/owasp/a03-2021"]
+    assert rule["properties"]["security-severity"] == "8.6"
+    first, second_result = run["results"]
+    assert first["ruleId"] == second_result["ruleId"] == rule["id"]
+    assert [first["level"], second_result["level"]] == ["error", "warning"]
+    assert second_result["properties"]["status"] == "confirmed"
+    uri = second_result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+    assert uri == "http://127.0.0.1:8765/search?q=%5BREDACTED%5D"
+
+
+def test_sarif_keeps_valid_locations_and_drops_unsafe_fields(tmp_path: Path) -> None:
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    finding = _confirmed_finding_payload(
+        finding_id="ghp_SECRETIDENTIFIER", vuln_class="Session=SECRETCLASS", severity="High"
+    )
+    finding["endpoint"] = {
+        "method": "Bearer SECRETMETHOD",
+        "url": "http://127.0.0.1:8765/%5Bsafe%5D",
+    }
+    workspace.record_event(kind="finding_confirmed", payload=finding)
+    finding["endpoint"] = {"method": "GET", "url": "http://127.0.0.1:SECRETPORT/test"}
+    workspace.record_event(kind="finding_confirmed", payload=finding)
+    workspace.record_event(kind="scan_completed", payload={})
+    output = tmp_path / "report.sarif"
+    cli.main(
+        ["report", str(workspace.root), "--brief", str(_brief(tmp_path)), "--output", str(output)]
+    )
+    raw = output.read_text(encoding="utf-8")
+    assert "SECRET" not in raw
+    run = json.loads(raw)["runs"][0]
+    assert run["properties"]["evidenceStatus"] == "incomplete"
+    assert run["invocations"][0]["executionSuccessful"] is False
+    (result,) = run["results"]
+    assert result["ruleId"] == "ravage/unspecified"
+    assert "method" not in result["properties"]
+    assert result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"].endswith(
+        "/%5Bsafe%5D"
+    )
+
+
+@pytest.mark.parametrize("with_finding", [True, False])
+def test_partial_coverage_limits_assessment_even_after_scan_completion(
+    tmp_path: Path,
+    *,
+    with_finding: bool,
+) -> None:
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    if with_finding:
+        workspace.record_event(
+            kind="finding_confirmed",
+            payload=_confirmed_finding_payload(
+                finding_id="known", vuln_class="xss", severity="High"
+            ),
+        )
+    workspace.record_event(kind="scan_completed", payload={"probes_run": 0})
+    output = tmp_path / "report.sarif"
+    report = write_pentest_report(
+        brief_path=_brief(tmp_path),
+        target_url="",
+        workspace_dir=workspace.root,
+        output_path=output,
+        status=None,
+        completed=False,
+    )
+    assert report["completed"] is True
+    assert report["executive_summary"]["overall_risk"] == ("High" if with_finding else "Unknown")
+    assert "coverage is partial" in report["executive_summary"]["summary"]
+    run = json.loads(output.read_text(encoding="utf-8"))["runs"][0]
+    assert run["properties"]["coverageStatus"] == "partial"
+    assert run["properties"]["completedProbeCount"] == 0
+    assert len(run["results"]) == int(with_finding)
+    assert run["invocations"][0]["executionSuccessful"] is False
+    assert "coverage" in run["invocations"][0]["toolExecutionNotifications"][0]["message"]["text"]
+
+
+def test_saved_status_uses_event_time_and_engagement_across_sources(tmp_path: Path) -> None:
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    graph = AgentWorkspace.open(workspace.root / "autonomous-route" / "agent-graph")
+    graph.record_event(kind="autonomous_graph_finished", payload={"status": "solved"})
+    workspace.record_event(kind="agent_started", payload={})
+    graph.record_event(
+        kind="autonomous_graph_finished",
+        payload={
+            "engagement_id": "99999999-9999-4999-8999-999999999999",
+            "status": "solved",
+        },
+    )
+    args = {
+        "brief_path": _brief(tmp_path),
+        "target_url": "",
+        "workspace_dir": workspace.root,
+        "status": None,
+        "completed": False,
+    }
+    assert build_pentest_report(**args)["status"] == "incomplete"
+    workspace.record_event(kind="agent_finished", payload={"status": "failed"})
+    assert build_pentest_report(**args)["status"] == "error"
+    graph.record_event(kind="autonomous_graph_started", payload={})
+    assert build_pentest_report(**args)["status"] == "incomplete"
+    graph.record_event(kind="autonomous_graph_cancelled", payload={})
+    assert build_pentest_report(**args)["status"] == "interrupted"
+
+
+@pytest.mark.parametrize(
+    ("other_time", "coverage"),
+    [
+        (None, "partial"),
+        ("2026-11-29T09:00:00+08:00", "partial"),
+        ("2026-11-28T00:00Z", "not_available"),
+    ],
+)
+def test_zero_probe_status_retained_across_ambiguous_terminal_events(
+    tmp_path: Path,
+    other_time: str | None,
+    coverage: str,
+) -> None:
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    graph = AgentWorkspace.open(workspace.root / "autonomous-route" / "agent-graph")
+    for target, payload, time in (
+        (workspace, {}, "2026-11-29T01:00:00Z"),
+        (graph, {"probes_run": 0}, other_time),
+    ):
+        target.events_path.write_text(
+            json.dumps({"kind": "scan_completed", "payload": payload, "timestamp": time}) + "\n",
+            encoding="utf-8",
+        )
+    report = build_pentest_report(
+        brief_path=_brief(tmp_path),
+        target_url="",
+        workspace_dir=workspace.root,
+        status=None,
+        completed=False,
+    )
+    assert report["completed"] is True
+    assert report["scan_coverage"]["status"] == coverage
+    assert report["executive_summary"]["overall_risk"] == (
+        "Unknown" if coverage == "partial" else "Low"
+    )
+
+
+@pytest.mark.parametrize("accounting", ["exact", "unavailable"])
+def test_report_identifies_blocked_probe_only_from_recorded_dispatch_evidence(
+    tmp_path: Path,
+    accounting: str,
+) -> None:
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    workspace.record_event(
+        kind="scan_probe",
+        payload={
+            "ok": False,
+            "probe": "sample",
+            "requests": [],
+            "http_request_count": 0,
+            "http_request_count_status": accounting,
+            "summary": "blocked by whole-run traffic policy: denied",
+        },
+    )
+    workspace.record_event(kind="scan_completed", payload={"probes_run": 0})
+    report = build_pentest_report(
+        brief_path=_brief(tmp_path),
+        target_url="",
+        workspace_dir=workspace.root,
+        status=None,
+        completed=False,
+    )
+    (work,) = report["work_performed"]
+    if accounting == "exact":
+        assert work["action"] == "probe_denied"
+        assert work["outcome"] == "blocked by policy"
+        assert not any(
+            "discovery" in line or "validation" in line for line in report["methodology"]
+        )
+    else:
+        assert work["action"] == "run_probe"
+        assert work["outcome"] == "not confirmed"
+
+
+def test_audit_terminal_event_can_complete_saved_report(tmp_path: Path) -> None:
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    audit_path = workspace.root.parent / "audit.db"
+    with closing(AuditStore(audit_path)) as audit:
+        audit.record(
+            engagement_id=UUID("88888888-8888-4888-8888-888888888888"),
+            actor="scan",
+            action="scan_completed",
+            payload={},
+        )
+        audit.record(
+            engagement_id=UUID("99999999-9999-4999-8999-999999999999"),
+            actor="scan",
+            action="scan_failed",
+            payload={},
+        )
+    report = build_pentest_report(
+        brief_path=_brief(tmp_path),
+        target_url="",
+        workspace_dir=workspace.root,
+        status=None,
+        completed=False,
+        audit_db_path=audit_path,
+    )
+    assert report["status"] == "completed"
+    assert report["completed"] is True
+
+
+def test_authoritative_rejected_vote_overrides_saved_finding_copy(tmp_path: Path) -> None:
+    workspace = _workspace_with_report_events(tmp_path)
+    audit_path = workspace.root.parent / "audit.db"
+    AuditStore(audit_path).close()
+    payload = _confirmed_finding_payload(
+        finding_id="finding-1", vuln_class="sql_injection", severity="High"
+    )
+    with closing(sqlite3.connect(audit_path)) as conn:
+        conn.execute(
+            "INSERT INTO findings VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                payload["finding_id"],
+                payload["engagement_id"],
+                payload["vuln_class"],
+                "confirmed",
+                "reject",
+                json.dumps(payload),
+            ),
+        )
+        conn.commit()
+    report = build_pentest_report(
+        brief_path=_brief(tmp_path),
+        target_url="",
+        workspace_dir=workspace.root,
+        status=None,
+        completed=False,
+        audit_db_path=audit_path,
+    )
+    assert report["source_quality"]["audit_source"]["rejected_rows"] == 1
+    assert report["findings"] == []
+
+
+@pytest.mark.parametrize("finish_recorded", [True, False])
+def test_cli_sarif_preserves_an_incomplete_run(tmp_path: Path, *, finish_recorded: bool) -> None:
+    workspace = _workspace_with_report_events(tmp_path)
+    if finish_recorded:
+        workspace.record_event(kind="agent_finished", payload={"status": "incomplete"})
+    output = tmp_path / "findings.sarif"
+    cli.main(
+        ["report", str(workspace.root), "--brief", str(_brief(tmp_path)), "--output", str(output)]
+    )
+    run = json.loads(output.read_text(encoding="utf-8"))["runs"][0]
+    assert run["properties"] == {
+        "status": "incomplete",
+        "completed": False,
+        "evidenceStatus": "complete",
+    }
+    assert run["invocations"] == [{"executionSuccessful": False}]
+    assert len(run["results"]) == 1
+
+
+@pytest.mark.parametrize("source", ["events", "audit"])
+def test_sarif_records_incomplete_evidence_for_malformed_explicit_bundle(
+    tmp_path: Path, source: str
+) -> None:
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    finding = _confirmed_finding_payload(finding_id="unverified", vuln_class="xss", severity="High")
+    finding["proof_bundle"] = {"verifier": {"verdict": "accepted"}, "controls": [{"passed": True}]}
+    audit_path = None
+    if source == "events":
+        workspace.record_event(kind="finding_confirmed", payload=finding)
+    else:
+        audit_path = workspace.root.parent / "audit.db"
+        AuditStore(audit_path).close()
+        with closing(sqlite3.connect(audit_path)) as connection:
+            connection.execute(
+                "INSERT INTO findings VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "unverified",
+                    finding["engagement_id"],
+                    "xss",
+                    "confirmed",
+                    "confirm",
+                    json.dumps(finding),
+                ),
+            )
+            connection.commit()
+    output = tmp_path / "findings.sarif"
+    report = write_pentest_report(
+        brief_path=_brief(tmp_path),
+        target_url="http://127.0.0.1:8765",
+        workspace_dir=workspace.root,
+        output_path=output,
+        status="interrupted",
+        completed=False,
+        audit_db_path=audit_path,
+    )
+    assert report["findings"] == []
+    run = json.loads(output.read_text(encoding="utf-8"))["runs"][0]
+    assert run["properties"] == {
+        "status": "interrupted",
+        "completed": False,
+        "evidenceStatus": "incomplete",
+    }
+    assert run["results"] == []
+    assert run["invocations"][0]["executionSuccessful"] is False
+    assert run["invocations"][0]["toolExecutionNotifications"][0]["level"] == "warning"
+
+
 @pytest.mark.parametrize("location", ["run", "workspace", "manifest", "manifest_relative"])
 @pytest.mark.parametrize("workspace_argument", [False, True])
 def test_cli_report_resolves_audit_only_evidence_without_mutating_database(
@@ -2185,6 +2694,7 @@ def test_cli_ai_web_report_flag_sets_report_settings(
     tmp_path: Path,
 ) -> None:
     brief_path = _brief(tmp_path)
+    monkeypatch.chdir(tmp_path)
     report_path = tmp_path / "run" / "report.md"
     captured: dict[str, object] = {}
 

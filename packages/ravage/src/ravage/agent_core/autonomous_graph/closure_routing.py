@@ -75,9 +75,11 @@ class GraphClosureRouter:
         *,
         blackboard: EvidenceBlackboard,
         objective_for_node: Callable[[str], GraphObjective],
+        flag_objective: bool = True,
     ) -> None:
         self.blackboard = blackboard
         self.objective_for_node = objective_for_node
+        self.flag_objective = flag_objective
 
     def observe(
         self,
@@ -91,7 +93,7 @@ class GraphClosureRouter:
         if objective.family != "sql_injection" or not promotion.source_trusted:
             return ClosureRoutingUpdate()
         observation = result.evidence_observation or result.observation
-        frontier = _frontier_objective(objective)
+        frontier = _frontier_objective(objective, flag_objective=self.flag_objective)
         evidence_refs: list[str] = []
         receipts: list[ProgressReceipt] = []
         visible: dict[str, object] = {}
@@ -199,6 +201,7 @@ class GraphClosureRouter:
             rejection_ref=rejection_update.record.evidence_id,
             representation_hint=replay.representation_hint,
             candidate_kind=replay.candidate_kind,
+            flag_objective=self.flag_objective,
         )
         registration = self.blackboard.register_work(
             kind=EvidenceWorkKind.CLOSURE_OBLIGATION,
@@ -245,7 +248,7 @@ class GraphClosureRouter:
         tool: str,
         arguments: Mapping[str, object],
     ) -> None:
-        """Reject the Run-27 loop before it reaches tool accounting or the target."""
+        """Reject repeated extraction or unchanged replay of a rejected stored credential."""
         if tool not in {"run_command", "run_python"}:
             return
         objective = self.objective_for_node(node_id)
@@ -328,13 +331,18 @@ def merge_closure_update(
     )
 
 
-def _frontier_objective(objective: GraphObjective) -> FrontierObjective:
+def _frontier_objective(
+    objective: GraphObjective,
+    *,
+    flag_objective: bool = True,
+) -> FrontierObjective:
+    channel = "proof_channel" if flag_objective else "finding_evidence"
     return FrontierObjective.create(
         family=objective.family,
         probe=objective.strategy or objective.endpoint,
         endpoint=objective.endpoint,
         inputs=objective.inputs,
-        payload_class="confirmed_primitive:sqli_confirmed:proof_channel",
+        payload_class=f"confirmed_primitive:sqli_confirmed:{channel}",
         expected_signal=objective.expected_signal,
     )
 
@@ -346,23 +354,38 @@ def _credential_recovery_objective(
     rejection_ref: str,
     representation_hint: str,
     candidate_kind: str,
+    flag_objective: bool = True,
 ) -> GraphObjective:
-    return GraphObjective.create(
-        family="credential_recovery",
-        instruction=(
+    if flag_objective:
+        instruction = (
             f"Close authentication for {source.endpoint}. The extracted {candidate_kind} "
             f"is {representation_hint} and the target rejected it as plaintext. Do not "
             "extract or replay it again. Use one bounded offline representation recovery "
             "or adjacent username/password authentication-bypass strategy, then require "
             "an explicit login success and protected same-session access."
-        ),
+        )
+        expected_signal = (
+            "target-observed explicit authentication success plus protected same-session "
+            "access, or typed counter-evidence from one bounded materially different attempt"
+        )
+    else:
+        instruction = (
+            f"Close finding validation for {source.endpoint}. The extracted {candidate_kind} "
+            f"is {representation_hint} and the target rejected it as plaintext. Do not "
+            "extract or replay it unchanged. Confirm or bound the SQL injection and "
+            "authentication impact with executor-owned evidence."
+        )
+        expected_signal = (
+            "executor-owned SQL injection or authentication-bypass finding confirmation, "
+            "or typed counter-evidence from one bounded materially different check"
+        )
+    return GraphObjective.create(
+        family="credential_recovery",
+        instruction=instruction,
         endpoint=source.endpoint,
         inputs=source.inputs,
         strategy="credential_representation_recovery",
-        expected_signal=(
-            "target-observed explicit authentication success plus protected same-session "
-            "access, or typed counter-evidence from one bounded materially different attempt"
-        ),
+        expected_signal=expected_signal,
         evidence_refs=(checkpoint_ref, rejection_ref),
     )
 

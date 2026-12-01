@@ -91,6 +91,7 @@ def run_frontier_route(  # noqa: C901, PLR0912, PLR0913, PLR0915
         base=base,
         target_url=target_url,
         roe_max_rps=brief.roe.max_rps,
+        no_destructive_actions=brief.roe.no_destructive_actions,
     )
     route_state_path = workspace.root / "frontier-route.json"
     route_state_existed = route_state_path.exists()
@@ -565,6 +566,8 @@ def _make_route_runtime(
     settings: AIWebAgentSettings,
     brief: EngagementBrief,
 ) -> ToolRuntime:
+    if brief.roe.no_destructive_actions:
+        return NoProcessToolRuntime(reason="no_destructive_actions prohibits opaque network actions")
     if settings.traffic_policy_mode == "low-noise":
         return NoProcessToolRuntime(
             reason="whole-run low-noise traffic policy exposes native metered HTTP lanes only"
@@ -589,6 +592,7 @@ def _frontier_traffic_policy(
     base: BaseRouteOutcome,
     target_url: str,
     roe_max_rps: float,
+    no_destructive_actions: bool = False,
 ) -> TrafficPolicyController:
     base_workspace = AgentWorkspace.open(Path(base.state_ref).parent)
     ledger_path = base_workspace.root / "traffic-policy.json"
@@ -605,6 +609,7 @@ def _frontier_traffic_policy(
             workspace=base_workspace,
             target_url=target_url,
             roe_max_rps=roe_max_rps,
+            no_destructive_actions=no_destructive_actions,
         )
         referenced = TrafficPolicyController.from_reference(
             reference,
@@ -620,6 +625,7 @@ def _frontier_traffic_policy(
             workspace=base_workspace,
             target_url=target_url,
             roe_max_rps=roe_max_rps,
+            no_destructive_actions=no_destructive_actions,
         )
     if settings.traffic_policy_mode != "observe":
         return _open_run_traffic_policy(
@@ -627,6 +633,7 @@ def _frontier_traffic_policy(
             workspace=base_workspace,
             target_url=target_url,
             roe_max_rps=roe_max_rps,
+            no_destructive_actions=no_destructive_actions,
         )
     if (
         settings.traffic_policy_max_physical_requests is not None
@@ -634,15 +641,12 @@ def _frontier_traffic_policy(
     ):
         message = "traffic policy limits require low-noise mode"
         raise ValueError(message)
-    controller = TrafficPolicyController.open(
+    return TrafficPolicyController.open(
         ledger_path,
         target_url=target_url,
-        config=TrafficPolicyConfig(),
+        config=TrafficPolicyConfig(no_destructive_actions=no_destructive_actions),
+        unknown_prior_traffic=True,
     )
-    # A legacy base state without a ledger has unknown prior traffic. Preserve
-    # truthful lower-bound accounting before metering every frontier action.
-    controller.record_unmetered_action()
-    return controller
 
 
 def _traffic_policy_binding(

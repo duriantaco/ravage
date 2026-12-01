@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import json
+import os
 import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
@@ -24,6 +26,15 @@ if TYPE_CHECKING:
 
 HARNESS_TRACE_SCHEMA_VERSION = 2
 _MAX_SANITIZED_CHARS = 1000
+_TRACE_FINGERPRINT_KEY_BYTES = 32
+
+
+def new_trace_fingerprint_key() -> bytes:
+    """Return a fresh 256-bit ephemeral key for keyed trace action fingerprints."""
+    return os.urandom(_TRACE_FINGERPRINT_KEY_BYTES)
+
+
+_DEFAULT_FINGERPRINT_KEY = new_trace_fingerprint_key()
 
 _PROOF_RE = re.compile(r"\b(?:flag|FLAG|HTB|CTF)\{[^}\s]{3,512}\}")
 _SENSITIVE_KEY_RE = re.compile(
@@ -162,10 +173,12 @@ def attempt_record_payload(  # noqa: PLR0913 - mirrors the turn boundary.
     pre_state: Mapping[str, object],
     post_state: Mapping[str, object],
     outcome: Mapping[str, object],
+    fingerprint_key: bytes | None = None,
 ) -> dict[str, object]:
     delta = state_trace_delta(pre_state, post_state)
     classification = str(outcome.get("outcome") or "observed")
     novel = _attempt_has_progress(classification=classification, state_delta=delta)
+    key = _DEFAULT_FINGERPRINT_KEY if fingerprint_key is None else fingerprint_key
     return {
         "schema_version": HARNESS_TRACE_SCHEMA_VERSION,
         "turn": turn,
@@ -185,11 +198,12 @@ def attempt_record_payload(  # noqa: PLR0913 - mirrors the turn boundary.
             selected_action,
             context=repeat_context,
         ),
-        "exact_selected_fingerprint": _stable_digest(
+        "exact_selected_fingerprint": _keyed_digest(
             action_fingerprint(
-                sanitize_action(selected_action),
+                selected_action,
                 context=repeat_context,
-            )
+            ),
+            key=key,
         ),
         "evidence_epoch_before": _evidence_epoch(pre_state),
         "evidence_epoch_after": _evidence_epoch(post_state),
@@ -391,7 +405,7 @@ def _attempt_status(*, classification: str, novel: bool, stop: bool) -> str:
         return "completed"
     if novel:
         return "progressed"
-    if classification in {"blocked", "same_as_before", "observed"}:
+    if classification in {"blocked", "same_as_before", "observed", "skipped_duplicate"}:
         return "low_value"
     return "attempted"
 
@@ -408,6 +422,12 @@ def _evidence_epoch(snapshot: Mapping[str, object]) -> str:
 
 def _stable_digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+def _keyed_digest(value: str, *, key: bytes) -> str:
+    if not isinstance(key, (bytes, bytearray)) or not key:
+        raise ValueError("fingerprint_key must be non-empty bytes")
+    return hmac.new(key, value.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
 
 
 def _mapping_of_ints(value: object) -> dict[str, int]:

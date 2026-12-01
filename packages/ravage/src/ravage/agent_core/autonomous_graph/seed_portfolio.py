@@ -165,7 +165,7 @@ def build_seed_portfolio(
     base: BaseRouteOutcome,
     limit: int,
     policy: SeedLearningPolicy | None = None,
-    flag_objective: bool = True,
+    flag_objective: bool | None = None,
 ) -> SeedPortfolio:
     """
     Select a bounded, evidence-diverse graph frontier without mutating base state.
@@ -174,11 +174,12 @@ def build_seed_portfolio(
     this post-base route must retain strong closure paths without letting one weak
     surface marker consume nearly every worker.
     """
+    resolved_flag_objective = _resolve_flag_objective(state, flag_objective)
     if limit <= 0:
         return SeedPortfolio(
             objectives=(),
             ranking=(),
-            flag_objective=flag_objective,
+            flag_objective=resolved_flag_objective,
         )
     pool_limit = max(_CANDIDATE_POOL_LIMIT, limit * 8)
     inherited = [
@@ -193,7 +194,7 @@ def build_seed_portfolio(
         state,
         base=base,
         inherited=inherited,
-        flag_objective=flag_objective,
+        flag_objective=resolved_flag_objective,
     )
     inherited, shadowed_suppressed = _suppress_shadowed_reconnaissance(
         inherited,
@@ -211,14 +212,19 @@ def build_seed_portfolio(
         *supplemental,
         *inherited,
     ]
-    if not flag_objective:
+    if not resolved_flag_objective:
         ordered = tuple(_ordinary_assessment_objective(item) for item in ordered)
     candidates = _rank_candidates(
         state,
         _dedupe_objectives(ordered),
         policy=policy,
+        flag_objective=resolved_flag_objective,
     )
-    selected = _select_candidates(candidates, limit=limit)
+    selected = _select_candidates(
+        candidates,
+        limit=limit,
+        flag_objective=resolved_flag_objective,
+    )
     selected_fingerprints = {candidate.objective.fingerprint for candidate in selected}
     ranking = tuple(
         RankedSeed(
@@ -235,8 +241,22 @@ def build_seed_portfolio(
         ranking=ranking,
         suppressed=suppressed,
         policy_id=policy.policy_id if policy is not None else "",
-        flag_objective=flag_objective,
+        flag_objective=resolved_flag_objective,
     )
+
+
+def _resolve_flag_objective(state: AgentState, flag_objective: bool | None) -> bool:
+    if flag_objective is not None:
+        return flag_objective
+    surface_value = state.surface.get("flag_objective")
+    if isinstance(surface_value, bool):
+        return surface_value
+    mission = str(state.surface.get("mission") or "").strip().lower()
+    if mission in {"vulnerability_assessment", "assessment", "dast", "ordinary"}:
+        return False
+    if mission in {"flag_capture", "ctf", "flag"}:
+        return True
+    return True
 
 
 def _suppress_unbound_seeds(
@@ -339,6 +359,8 @@ def _xss_filter_constraint_objective(
     inherited: Sequence[FrontierObjective],
     flag_objective: bool,
 ) -> FrontierObjective | None:
+    if not flag_objective:
+        return None
     description = str(state.surface.get("visible_description") or "")
     reflection = _reflection_contract(state)
     if reflection is None or _DIALOG_CALL.search(description) is None:
@@ -434,11 +456,11 @@ def _template_form_closure_objective(
     state: AgentState,
     *,
     base: BaseRouteOutcome,
-    flag_objective: bool,
+    flag_objective: bool = True,
 ) -> FrontierObjective | None:
     if deferred_ssti_contract(state) is not None:
         return None
-    contract = template_form_contract(state)
+    contract = template_form_contract(state, flag_objective=flag_objective)
     if contract is None:
         return None
     return FrontierObjective.create(
@@ -448,16 +470,8 @@ def _template_form_closure_objective(
         inputs=(contract.payload_field, *contract.required_fields),
         payload_class="graph_constraint:bounded_template_form_closure",
         expected_signal=(
-            "Preserve the observed POST form and companion fields. Run one tiny "
-            + (
-                "template-dialect matrix, then immediately use only the confirmed "
-                "engine for proof extraction. Stop on target-returned proof or finite "
-                "dialect exhaustion."
-                if flag_objective
-                else "template-dialect matrix, then validate a confirmed engine with "
-                "paired control and exploit observations. Persist the finding or finish "
-                "with finite dialect coverage."
-            )
+            "Observe whether the preserved form evaluates an arithmetic expression "
+            "and stop after the bounded dialect checks."
         ),
         evidence_refs=(f"base-state:{base.state_digest}",),
         basis=FrontierObjectiveBasis.BASE_FRONTIER,
@@ -489,6 +503,7 @@ def _rank_candidates(
     objectives: Sequence[FrontierObjective],
     *,
     policy: SeedLearningPolicy | None,
+    flag_objective: bool = True,
 ) -> tuple[_Candidate, ...]:
     task_scores = _task_scores(state)
     probe_tasks = _probe_tasks()
@@ -509,7 +524,11 @@ def _rank_candidates(
             primitive_name=primitive_name,
             probe_tasks=probe_tasks,
         )
-        score = _base_score(objective, confidence=confidence)
+        score = _base_score(
+            objective,
+            confidence=confidence,
+            flag_objective=flag_objective,
+        )
         score += task_scores.get(task_id, 0) * 4
         score += recommendation_scores.get(objective.probe, 0) * 12
         score -= min(attempt_counts.get(objective.probe, 0), 10) * 45
@@ -540,6 +559,7 @@ def _select_candidates(  # noqa: C901 - selection caps are explicit audit invari
     candidates: Sequence[_Candidate],
     *,
     limit: int,
+    flag_objective: bool = True,
 ) -> tuple[_Candidate, ...]:
     if limit <= 0:
         return ()
@@ -563,9 +583,10 @@ def _select_candidates(  # noqa: C901 - selection caps are explicit audit invari
         if candidate.primitive_name and primitive_counts[candidate.primitive_name] >= primitive_cap:
             return False
         probe_cap = _WEAK_PRIMITIVE_CAP if objective.probe in weak_probes else _DEFAULT_PROBE_CAP
-        if objective.probe != "sqli_auth_transition" and probe_counts[objective.probe] >= probe_cap:
+        bypass_caps = flag_objective and objective.probe == "sqli_auth_transition"
+        if not bypass_caps and probe_counts[objective.probe] >= probe_cap:
             return False
-        if enforce_diversity and objective.probe != "sqli_auth_transition":
+        if enforce_diversity and not bypass_caps:
             family_cap = (
                 _STRONG_PRIMITIVE_CAP if candidate.confidence == "strong" else _DIVERSE_FAMILY_CAP
             )
@@ -587,11 +608,12 @@ def _select_candidates(  # noqa: C901 - selection caps are explicit audit invari
             task_counts[candidate.task_id] += 1
         return True
 
-    for candidate in candidates:
-        if candidate.objective.probe == "sqli_auth_transition":
-            add(candidate, enforce_diversity=False)
-            if len(selected) >= limit:
-                return tuple(selected[:limit])
+    if flag_objective:
+        for candidate in candidates:
+            if candidate.objective.probe == "sqli_auth_transition":
+                add(candidate, enforce_diversity=False)
+                if len(selected) >= limit:
+                    return tuple(selected[:limit])
 
     for candidate in candidates:
         if len(selected) >= limit:
@@ -605,11 +627,16 @@ def _select_candidates(  # noqa: C901 - selection caps are explicit audit invari
     return tuple(selected[:limit])
 
 
-def _base_score(objective: FrontierObjective, *, confidence: str) -> int:
+def _base_score(
+    objective: FrontierObjective,
+    *,
+    confidence: str,
+    flag_objective: bool = True,
+) -> int:
     if objective.probe == "sqli_auth_transition":
-        return 100_000
+        return 100_000 if flag_objective else 3_600
     if objective.payload_class.startswith("graph_constraint:"):
-        return 5_000
+        return 5_000 if flag_objective else 3_200
     if confidence == "strong":
         return 3_000
     if confidence == "medium":

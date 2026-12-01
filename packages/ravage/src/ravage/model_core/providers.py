@@ -35,6 +35,7 @@ type ProviderKind = Literal[
     "fireworks",
     "mistral",
     "deepseek",
+    "xai",
 ]
 type ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
 type OutputTokenLimitParameter = Literal["max_completion_tokens", "max_tokens", "none"]
@@ -53,10 +54,19 @@ DEFAULT_API_KEY_ENV: dict[ProviderKind, str] = {
     "fireworks": "FIREWORKS_API_KEY",
     "mistral": "MISTRAL_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
+    "xai": "XAI_API_KEY",
 }
 DEFAULT_BASE_URL: dict[ProviderKind, str] = {
     "anthropic": "https://api.anthropic.com",
     "abliteration": "https://api.abliteration.ai/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "together": "https://api.together.xyz/v1",
+    "fireworks": "https://api.fireworks.ai/inference/v1",
+    "mistral": "https://api.mistral.ai/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+    "xai": "https://api.x.ai/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
     "llamacpp": "http://localhost:8080/v1",
@@ -66,11 +76,27 @@ DEFAULT_BASE_URL: dict[ProviderKind, str] = {
 OPENAI_NATIVE_BASE_URL = "https://api.openai.com/v1"
 ANTHROPIC_NATIVE_BASE_URL = "https://api.anthropic.com"
 ABLITERATION_NATIVE_BASE_URL = "https://api.abliteration.ai/v1"
+GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+OPENROUTER_NATIVE_BASE_URL = "https://openrouter.ai/api/v1"
+GROQ_NATIVE_BASE_URL = "https://api.groq.com/openai/v1"
+TOGETHER_NATIVE_BASE_URL = "https://api.together.xyz/v1"
+FIREWORKS_NATIVE_BASE_URL = "https://api.fireworks.ai/inference/v1"
+MISTRAL_NATIVE_BASE_URL = "https://api.mistral.ai/v1"
+DEEPSEEK_NATIVE_BASE_URL = "https://api.deepseek.com/v1"
+XAI_NATIVE_BASE_URL = "https://api.x.ai/v1"
 DIRECT_CHAT_PROVIDERS: frozenset[ProviderKind] = frozenset(
     {
         "openai",
         "anthropic",
         "abliteration",
+        "gemini",
+        "openrouter",
+        "groq",
+        "together",
+        "fireworks",
+        "mistral",
+        "deepseek",
+        "xai",
         "litellm",
         "custom_openai",
         *LOCAL_PROVIDERS,
@@ -142,6 +168,147 @@ ABLITERATION_STANDARD_TOKEN_PRICES: dict[str, TokenPrices] = {
 
 def abliteration_standard_token_prices(model: str) -> TokenPrices | None:
     return ABLITERATION_STANDARD_TOKEN_PRICES.get(model)
+
+
+# Google Gemini OpenAI-compatible list pricing per 1M tokens.
+GEMINI_STANDARD_TOKEN_PRICES: dict[str, TokenPrices] = {
+    "gemini-2.5-pro": TokenPrices(1.25, 0.3125, 10.0),
+    "gemini-2.5-flash": TokenPrices(0.15, 0.0375, 0.60),
+    "gemini-2.5-flash-lite": TokenPrices(0.10, 0.025, 0.40),
+    "gemini-2.0-flash": TokenPrices(0.10, 0.025, 0.40),
+    "gemini-2.0-flash-lite": TokenPrices(0.075, 0.01875, 0.30),
+}
+
+
+def gemini_standard_token_prices(model: str) -> TokenPrices | None:
+    return GEMINI_STANDARD_TOKEN_PRICES.get(model)
+
+
+# OpenRouter reference pricing per 1M tokens for common routed models.
+OPENROUTER_STANDARD_TOKEN_PRICES: dict[str, TokenPrices] = {
+    "openai/gpt-5.4": TokenPrices(2.5, 0.25, 15.0),
+    "openai/gpt-5.4-mini": TokenPrices(0.75, 0.075, 4.5),
+    "anthropic/claude-opus-4-7": TokenPrices(5.0, 0.5, 25.0),
+    "anthropic/claude-sonnet-4-6": TokenPrices(3.0, 0.3, 15.0),
+    "google/gemini-2.5-pro": TokenPrices(1.25, 0.3125, 10.0),
+    "google/gemini-2.5-flash": TokenPrices(0.15, 0.0375, 0.60),
+    "deepseek/deepseek-chat": TokenPrices(0.27, 0.07, 1.10),
+    "deepseek/deepseek-r1": TokenPrices(0.55, 0.14, 2.19),
+    "meta-llama/llama-3.3-70b-instruct": TokenPrices(0.40, 0.40, 0.40),
+}
+
+
+def openrouter_standard_token_prices(model: str) -> TokenPrices | None:
+    return OPENROUTER_STANDARD_TOKEN_PRICES.get(model)
+
+
+# Groq list pricing per 1M tokens.
+GROQ_STANDARD_TOKEN_PRICES: dict[str, TokenPrices] = {
+    "llama-3.3-70b-versatile": TokenPrices(0.59, 0.59, 0.79),
+    "llama-3.1-8b-instant": TokenPrices(0.05, 0.05, 0.08),
+    "deepseek-r1-distill-llama-70b": TokenPrices(0.75, 0.75, 0.99),
+    "qwen-qwq-32b": TokenPrices(0.29, 0.29, 0.39),
+    "meta-llama/llama-4-scout-17b-16e-instruct": TokenPrices(0.11, 0.11, 0.34),
+    "meta-llama/llama-4-maverick-17b-128e-instruct": TokenPrices(0.20, 0.20, 0.60),
+}
+
+
+def groq_standard_token_prices(model: str) -> TokenPrices | None:
+    return GROQ_STANDARD_TOKEN_PRICES.get(model)
+
+
+# Together AI list pricing per 1M tokens.
+TOGETHER_STANDARD_TOKEN_PRICES: dict[str, TokenPrices] = {
+    "meta-llama/Llama-3.3-70B-Instruct-Turbo": TokenPrices(0.88, 0.88, 0.88),
+    "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo": TokenPrices(0.18, 0.18, 0.18),
+    "deepseek-ai/DeepSeek-V3": TokenPrices(1.25, 1.25, 1.25),
+    "deepseek-ai/DeepSeek-R1": TokenPrices(3.0, 3.0, 7.0),
+    "Qwen/Qwen2.5-Coder-32B-Instruct": TokenPrices(0.80, 0.80, 0.80),
+}
+
+
+def together_standard_token_prices(model: str) -> TokenPrices | None:
+    return TOGETHER_STANDARD_TOKEN_PRICES.get(model)
+
+
+# Fireworks AI list pricing per 1M tokens.
+FIREWORKS_STANDARD_TOKEN_PRICES: dict[str, TokenPrices] = {
+    "accounts/fireworks/models/llama-v3p3-70b-instruct": TokenPrices(0.90, 0.90, 0.90),
+    "accounts/fireworks/models/deepseek-v3": TokenPrices(0.90, 0.90, 0.90),
+    "accounts/fireworks/models/deepseek-r1": TokenPrices(3.0, 3.0, 8.0),
+    "accounts/fireworks/models/qwen2p5-coder-32b-instruct": TokenPrices(0.90, 0.90, 0.90),
+}
+
+
+def fireworks_standard_token_prices(model: str) -> TokenPrices | None:
+    return FIREWORKS_STANDARD_TOKEN_PRICES.get(model)
+
+
+# Mistral API list pricing per 1M tokens.
+MISTRAL_STANDARD_TOKEN_PRICES: dict[str, TokenPrices] = {
+    "mistral-large-latest": TokenPrices(2.0, 2.0, 6.0),
+    "mistral-medium-latest": TokenPrices(0.40, 0.40, 2.0),
+    "mistral-small-latest": TokenPrices(0.10, 0.10, 0.30),
+    "codestral-latest": TokenPrices(0.30, 0.30, 0.90),
+    "ministral-8b-latest": TokenPrices(0.10, 0.10, 0.10),
+}
+
+
+def mistral_standard_token_prices(model: str) -> TokenPrices | None:
+    return MISTRAL_STANDARD_TOKEN_PRICES.get(model)
+
+
+# DeepSeek API list pricing per 1M tokens.
+DEEPSEEK_STANDARD_TOKEN_PRICES: dict[str, TokenPrices] = {
+    "deepseek-chat": TokenPrices(0.27, 0.07, 1.10),
+    "deepseek-reasoner": TokenPrices(0.55, 0.14, 2.19),
+}
+
+
+def deepseek_standard_token_prices(model: str) -> TokenPrices | None:
+    return DEEPSEEK_STANDARD_TOKEN_PRICES.get(model)
+
+
+# xAI API list pricing per 1M tokens.
+XAI_STANDARD_TOKEN_PRICES: dict[str, TokenPrices] = {
+    "grok-4.3": TokenPrices(1.0, 0.25, 3.0),
+    "grok-4": TokenPrices(3.0, 0.75, 15.0),
+    "grok-4-fast": TokenPrices(0.20, 0.05, 0.50),
+    "grok-3": TokenPrices(3.0, 0.75, 15.0),
+    "grok-3-mini": TokenPrices(0.30, 0.075, 0.50),
+}
+
+
+def xai_standard_token_prices(model: str) -> TokenPrices | None:
+    return XAI_STANDARD_TOKEN_PRICES.get(model)
+
+
+_PROVIDER_STANDARD_PRICE_TABLES: dict[ProviderKind, dict[str, TokenPrices]] = {
+    "anthropic": ANTHROPIC_STANDARD_TOKEN_PRICES,
+    "abliteration": ABLITERATION_STANDARD_TOKEN_PRICES,
+    "gemini": GEMINI_STANDARD_TOKEN_PRICES,
+    "openrouter": OPENROUTER_STANDARD_TOKEN_PRICES,
+    "groq": GROQ_STANDARD_TOKEN_PRICES,
+    "together": TOGETHER_STANDARD_TOKEN_PRICES,
+    "fireworks": FIREWORKS_STANDARD_TOKEN_PRICES,
+    "mistral": MISTRAL_STANDARD_TOKEN_PRICES,
+    "deepseek": DEEPSEEK_STANDARD_TOKEN_PRICES,
+    "xai": XAI_STANDARD_TOKEN_PRICES,
+}
+
+
+def provider_standard_token_prices(
+    provider: ProviderKind,
+    model: str,
+    *,
+    input_tokens: int = 0,
+) -> TokenPrices | None:
+    if provider == "openai":
+        return openai_standard_token_prices(model, input_tokens=input_tokens)
+    table = _PROVIDER_STANDARD_PRICE_TABLES.get(provider)
+    if table is None:
+        return None
+    return table.get(model)
 
 
 DEFAULT_MODEL_CONFIG: dict[str, object] = {
@@ -374,6 +541,253 @@ DEFAULT_MODEL_CONFIG: dict[str, object] = {
                             "abliterated-model}"
                         ),
                         "api_key_env": "ABLIT_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+            },
+        },
+        "hosted-gemini": {
+            "default_tier": "mid",
+            "routes": {
+                "high": [
+                    {
+                        "provider": "gemini",
+                        "model": "${RAVAGE_GEMINI_HIGH_MODEL:gemini-2.5-pro}",
+                        "api_key_env": "GOOGLE_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "mid": [
+                    {
+                        "provider": "gemini",
+                        "model": "${RAVAGE_GEMINI_MID_MODEL:gemini-2.5-flash}",
+                        "api_key_env": "GOOGLE_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "low": [
+                    {
+                        "provider": "gemini",
+                        "model": "${RAVAGE_GEMINI_LOW_MODEL:gemini-2.5-flash-lite}",
+                        "api_key_env": "GOOGLE_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+            },
+        },
+        "hosted-openrouter": {
+            "default_tier": "mid",
+            "routes": {
+                "high": [
+                    {
+                        "provider": "openrouter",
+                        "model": "${RAVAGE_OPENROUTER_HIGH_MODEL:anthropic/claude-opus-4-7}",
+                        "api_key_env": "OPENROUTER_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "mid": [
+                    {
+                        "provider": "openrouter",
+                        "model": "${RAVAGE_OPENROUTER_MID_MODEL:anthropic/claude-sonnet-4-6}",
+                        "api_key_env": "OPENROUTER_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "low": [
+                    {
+                        "provider": "openrouter",
+                        "model": "${RAVAGE_OPENROUTER_LOW_MODEL:google/gemini-2.5-flash}",
+                        "api_key_env": "OPENROUTER_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+            },
+        },
+        "hosted-groq": {
+            "default_tier": "mid",
+            "routes": {
+                "high": [
+                    {
+                        "provider": "groq",
+                        "model": "${RAVAGE_GROQ_HIGH_MODEL:llama-3.3-70b-versatile}",
+                        "api_key_env": "GROQ_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "mid": [
+                    {
+                        "provider": "groq",
+                        "model": "${RAVAGE_GROQ_MID_MODEL:llama-3.3-70b-versatile}",
+                        "api_key_env": "GROQ_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "low": [
+                    {
+                        "provider": "groq",
+                        "model": "${RAVAGE_GROQ_LOW_MODEL:llama-3.1-8b-instant}",
+                        "api_key_env": "GROQ_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+            },
+        },
+        "hosted-together": {
+            "default_tier": "mid",
+            "routes": {
+                "high": [
+                    {
+                        "provider": "together",
+                        "model": "${RAVAGE_TOGETHER_HIGH_MODEL:deepseek-ai/DeepSeek-R1}",
+                        "api_key_env": "TOGETHER_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "mid": [
+                    {
+                        "provider": "together",
+                        "model": (
+                            "${RAVAGE_TOGETHER_MID_MODEL:"
+                            "meta-llama/Llama-3.3-70B-Instruct-Turbo}"
+                        ),
+                        "api_key_env": "TOGETHER_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "low": [
+                    {
+                        "provider": "together",
+                        "model": (
+                            "${RAVAGE_TOGETHER_LOW_MODEL:"
+                            "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo}"
+                        ),
+                        "api_key_env": "TOGETHER_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+            },
+        },
+        "hosted-fireworks": {
+            "default_tier": "mid",
+            "routes": {
+                "high": [
+                    {
+                        "provider": "fireworks",
+                        "model": (
+                            "${RAVAGE_FIREWORKS_HIGH_MODEL:"
+                            "accounts/fireworks/models/deepseek-r1}"
+                        ),
+                        "api_key_env": "FIREWORKS_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "mid": [
+                    {
+                        "provider": "fireworks",
+                        "model": (
+                            "${RAVAGE_FIREWORKS_MID_MODEL:"
+                            "accounts/fireworks/models/deepseek-v3}"
+                        ),
+                        "api_key_env": "FIREWORKS_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "low": [
+                    {
+                        "provider": "fireworks",
+                        "model": (
+                            "${RAVAGE_FIREWORKS_LOW_MODEL:"
+                            "accounts/fireworks/models/llama-v3p3-70b-instruct}"
+                        ),
+                        "api_key_env": "FIREWORKS_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+            },
+        },
+        "hosted-mistral": {
+            "default_tier": "mid",
+            "routes": {
+                "high": [
+                    {
+                        "provider": "mistral",
+                        "model": "${RAVAGE_MISTRAL_HIGH_MODEL:mistral-large-latest}",
+                        "api_key_env": "MISTRAL_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "mid": [
+                    {
+                        "provider": "mistral",
+                        "model": "${RAVAGE_MISTRAL_MID_MODEL:mistral-medium-latest}",
+                        "api_key_env": "MISTRAL_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "low": [
+                    {
+                        "provider": "mistral",
+                        "model": "${RAVAGE_MISTRAL_LOW_MODEL:mistral-small-latest}",
+                        "api_key_env": "MISTRAL_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+            },
+        },
+        "hosted-deepseek": {
+            "default_tier": "mid",
+            "routes": {
+                "high": [
+                    {
+                        "provider": "deepseek",
+                        "model": "${RAVAGE_DEEPSEEK_HIGH_MODEL:deepseek-reasoner}",
+                        "api_key_env": "DEEPSEEK_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "mid": [
+                    {
+                        "provider": "deepseek",
+                        "model": "${RAVAGE_DEEPSEEK_MID_MODEL:deepseek-chat}",
+                        "api_key_env": "DEEPSEEK_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "low": [
+                    {
+                        "provider": "deepseek",
+                        "model": "${RAVAGE_DEEPSEEK_LOW_MODEL:deepseek-chat}",
+                        "api_key_env": "DEEPSEEK_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+            },
+        },
+        "hosted-xai": {
+            "default_tier": "mid",
+            "routes": {
+                "high": [
+                    {
+                        "provider": "xai",
+                        "model": "${RAVAGE_XAI_HIGH_MODEL:grok-4.3}",
+                        "api_key_env": "XAI_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "mid": [
+                    {
+                        "provider": "xai",
+                        "model": "${RAVAGE_XAI_MID_MODEL:grok-4.3}",
+                        "api_key_env": "XAI_API_KEY",
+                        "max_output_tokens": 4096,
+                    }
+                ],
+                "low": [
+                    {
+                        "provider": "xai",
+                        "model": "${RAVAGE_XAI_LOW_MODEL:grok-4.3}",
+                        "api_key_env": "XAI_API_KEY",
                         "max_output_tokens": 4096,
                     }
                 ],
@@ -698,14 +1112,7 @@ def _effective_token_prices(
         return configured
     if route.base_url is not None:
         return configured
-    if route.provider == "openai":
-        known = openai_standard_token_prices(route.model)
-    elif route.provider == "anthropic":
-        known = anthropic_standard_token_prices(route.model)
-    elif route.provider == "abliteration":
-        known = abliteration_standard_token_prices(route.model)
-    else:
-        known = None
+    known = provider_standard_token_prices(route.provider, route.model)
     if known is None:
         return configured
     return known.input_per_1m, known.cached_input_per_1m, known.output_per_1m
@@ -742,6 +1149,8 @@ def model_route_transport_issue(route: ResolvedModelRoute) -> str | None:
         return "anthropic_native_base_url_required"
     if route.provider == "abliteration" and base_url != ABLITERATION_NATIVE_BASE_URL:
         return "abliteration_native_base_url_required"
+    if route.provider == "gemini" and base_url and base_url != GEMINI_OPENAI_BASE_URL:
+        return "gemini_openai_base_url_required"
     return None
 
 
@@ -767,6 +1176,11 @@ def model_route_transport_error(route: ResolvedModelRoute) -> str | None:
     if issue == "abliteration_native_base_url_required":
         return (
             f"provider=abliteration only supports {ABLITERATION_NATIVE_BASE_URL}; "
+            "use provider=custom_openai for a gateway"
+        )
+    if issue == "gemini_openai_base_url_required":
+        return (
+            f"provider=gemini only supports {GEMINI_OPENAI_BASE_URL}; "
             "use provider=custom_openai for a gateway"
         )
     return None

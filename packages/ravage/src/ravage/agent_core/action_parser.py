@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ravage.agent_core.source_context import (
@@ -9,6 +10,8 @@ from ravage.agent_core.source_context import (
     normalize_source_context_action,
     source_context_action_error,
 )
+from ravage.agent_core.tool_schemas import tool_call_to_action_dict
+from ravage.model_core.client import ModelReply, ToolCall
 
 VALID_ACTIONS = {
     "http_request",
@@ -37,6 +40,42 @@ _FINDING_TEXT_FIELDS = ("vuln_class", "severity", "hypothesis", "impact")
 _FINDING_SEVERITIES = {"critical", "high", "medium", "low", "informational"}
 _MAX_FINDING_FIELD_CHARS = 1_000
 _VULN_CLASS_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+
+
+def parse_tool_call_action(
+    tool_call: ToolCall,
+    *,
+    allow_source_context: bool = False,
+) -> dict[str, object]:
+    """Normalize a provider-native ``ToolCall`` into a validated action dictionary."""
+    if isinstance(tool_call.arguments, Mapping) and "_raw_arguments" in tool_call.arguments:
+        action = str(tool_call.name or "").strip()
+        raw = "" if action == SOURCE_CONTEXT_ACTION else str(tool_call.arguments["_raw_arguments"])
+        return invalid_action("tool call arguments were not a valid JSON object", raw=raw)
+    action_dict = tool_call_to_action_dict(tool_call)
+    return normalize_action(action_dict, allow_source_context=allow_source_context)
+
+
+def parse_action_reply(
+    reply: ModelReply | str | object,
+    *,
+    allow_source_context: bool = False,
+) -> dict[str, object]:
+    """Parse a model reply, preferring native ``tool_calls[0]`` with text JSON fallback."""
+    if isinstance(reply, str):
+        return parse_action(reply, allow_source_context=allow_source_context)
+    raw_tool_calls = getattr(reply, "tool_calls", ())
+    if isinstance(raw_tool_calls, Sequence) and not isinstance(raw_tool_calls, (str, bytes)):
+        for candidate in raw_tool_calls:
+            if isinstance(candidate, ToolCall):
+                return parse_tool_call_action(
+                    candidate,
+                    allow_source_context=allow_source_context,
+                )
+    content = getattr(reply, "content", None)
+    if content is None:
+        content = getattr(reply, "text", "")
+    return parse_action(str(content or ""), allow_source_context=allow_source_context)
 
 
 def parse_action(text: str, *, allow_source_context: bool = False) -> dict[str, object]:
@@ -78,11 +117,36 @@ def parse_action(text: str, *, allow_source_context: bool = False) -> dict[str, 
     return normalize_action(payload, allow_source_context=allow_source_context)
 
 
+def _unpack_action_payload(action: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    unpacked: dict[str, Any] = {str(key): value for key, value in payload.items()}
+    if action == SOURCE_CONTEXT_ACTION:
+        if "rationale" in unpacked and not str(unpacked.get("rationale") or "").strip():
+            unpacked.pop("rationale", None)
+        return unpacked
+    nested_args = unpacked.get("args")
+    if isinstance(nested_args, Mapping):
+        merged: dict[str, Any] = {}
+        for key, value in nested_args.items():
+            key_str = str(key)
+            if key_str == "action" or key_str in _EXECUTOR_OWNED_ACTION_FIELDS:
+                continue
+            merged[key_str] = value
+        for key, value in unpacked.items():
+            if key == "args":
+                continue
+            if key == "rationale" and not str(value or "").strip():
+                continue
+            merged[key] = value
+        return merged
+    return unpacked
+
+
 def normalize_action(
     payload: dict[str, Any], *, allow_source_context: bool = False
 ) -> dict[str, object]:
     action = _action_name(payload)
     raw_payload = _raw_payload(payload)
+    payload = _unpack_action_payload(action, payload)
     if action == SOURCE_CONTEXT_ACTION and allow_source_context:
         payload = normalize_source_context_action(payload)
     validation_error = _validation_error(

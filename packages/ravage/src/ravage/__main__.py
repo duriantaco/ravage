@@ -16,11 +16,12 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping
-from contextlib import closing, redirect_stderr, redirect_stdout, suppress
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import yaml  # type: ignore[import-untyped]
@@ -61,9 +62,11 @@ from ravage.agent_core.autonomous_route_selection import (
     run_selected_autonomous_route,
 )
 from ravage.agent_core.observation_analysis import merge_recon_state
-from ravage.agent_core.surface_graph import SurfaceGraphState
+from ravage.agent_core.surface_graph import SurfaceGraphError, SurfaceGraphState
 from ravage.agent_core.surface_graph_ingest import (
+    ApiSpecIngestSummary,
     ingest_recon_surface,
+    load_api_spec_into_surface,
     project_surface_graph,
 )
 from ravage.agent_knowledge import describe_knowledge_pack
@@ -124,6 +127,7 @@ from ravage.live_dashboard import (
     serve_dashboard,
     settings_from_run_dir,
 )
+from ravage.memory import MemoryRunSettings
 from ravage.model_core.providers import (
     ModelTier,
     load_model_registry,
@@ -134,12 +138,15 @@ from ravage.outcome_evidence import load_validated_captured_flags
 from ravage.probe_suite import (
     authenticated_probe_unavailability,
     available_probes,
+    probe_is_passive,
     probe_requires_anonymous_session,
     run_builtin_probe,
 )
 from ravage.probe_suite_parts.result import ProbeRunResult
 from ravage.report import (
     ProFeatureRequiredError,
+    canonical_report_status,
+    collect_live_report_hosting,
     ensure_report_output_supported,
     write_pentest_report,
 )
@@ -176,6 +183,7 @@ from ravage.scan_planner import (
     ScanPlanDecision,
     ScanPlanStatus,
     build_adaptive_scan_plan,
+    seed_scan_state_from_api_specs,
 )
 from ravage.scan_planner import (
     DISCOVERY_SCAN_PROBES as _SCAN_DISCOVERY_PROBES,
@@ -201,6 +209,7 @@ from ravage.traffic.manifest import (
     write_traffic_manifest,
 )
 from ravage.traffic.policy import (
+    PHYSICAL_REQUEST_LIMIT_REACHED,
     TrafficPolicyBlocked,
     TrafficPolicyConfig,
     TrafficPolicyController,
@@ -297,10 +306,19 @@ class _ScanProbeExecution:
     probe: str
     result: ProbeRunResult
     policy_blocked: bool = False
+    started: bool = True
     opaque_unmetered: bool = False
 
 
 _SCAN_UNMETERED_PROBES = frozenset({"dom_execution"})
+_AGENT_MODE_CHOICES = ("assessment", "ctf-free-roam", "hybrid")
+_MEMORY_MODE_CHOICES = ("off", "on", "auto")
+_DEFAULT_MEMORY_DB_PATH = Path(".ravage/memory.db")
+_ENV_CA_BUNDLE = "RAVAGE_CA_BUNDLE"
+_ENV_CLIENT_CERT = "RAVAGE_CLIENT_CERT"
+_ENV_CLIENT_KEY = "RAVAGE_CLIENT_KEY"
+_ENV_UPSTREAM_PROXY = "RAVAGE_UPSTREAM_PROXY"
+_ENV_MEMORY_DB = "RAVAGE_MEMORY_DB"
 
 BRIEF_DESCRIPTION_TODO = (
     "TODO: describe the target, challenge text, rules, credentials, and win condition."
@@ -312,6 +330,175 @@ DESCRIPTION_PLACEHOLDER_PREFIXES = (
     "fill this in",
     "describe the target",
 )
+
+
+def _normalize_agent_mode(mode: str) -> Literal["assessment", "ctf-free-roam", "hybrid"]:
+    if mode == "assessment":
+        return "assessment"
+    if mode == "hybrid":
+        return "hybrid"
+    return "ctf-free-roam"
+
+
+def _resolve_memory_settings(
+    *,
+    mode: str,
+    db_path: Path | None,
+) -> tuple[MemoryRunSettings | None, bool]:
+    if mode == "off":
+        return None, False
+    env_db = os.environ.get(_ENV_MEMORY_DB, "").strip()
+    resolved_db = db_path if db_path is not None else (Path(env_db) if env_db else _DEFAULT_MEMORY_DB_PATH)
+    if mode == "on":
+        return MemoryRunSettings(mode="learn", db_path=resolved_db), True
+    if mode == "auto":
+        if resolved_db.is_file():
+            return MemoryRunSettings(mode="read", db_path=resolved_db), True
+        return None, False
+    return None, False
+
+
+def _add_enterprise_network_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--ca-bundle",
+        type=Path,
+        help="path to a custom PEM CA bundle for internal TLS verification (env: RAVAGE_CA_BUNDLE)",
+    )
+    parser.add_argument(
+        "--upstream-proxy",
+        help="HTTP(S) upstream proxy URL for outbound target requests (env: RAVAGE_UPSTREAM_PROXY)",
+    )
+    parser.add_argument(
+        "--client-cert",
+        type=Path,
+        help="path to a PEM client certificate for mTLS target authentication (env: RAVAGE_CLIENT_CERT)",
+    )
+    parser.add_argument(
+        "--client-key",
+        type=Path,
+        help="path to a PEM client private key paired with --client-cert (env: RAVAGE_CLIENT_KEY)",
+    )
+
+
+def _validate_enterprise_network_args(
+    parser: argparse.ArgumentParser,
+    parsed: argparse.Namespace,
+) -> None:
+    ca_bundle = getattr(parsed, "ca_bundle", None)
+    if ca_bundle is not None and not Path(ca_bundle).is_file():
+        parser.error(f"--ca-bundle file does not exist: {ca_bundle}")
+    client_cert = getattr(parsed, "client_cert", None)
+    if client_cert is not None and not Path(client_cert).is_file():
+        parser.error(f"--client-cert file does not exist: {client_cert}")
+    client_key = getattr(parsed, "client_key", None)
+    if client_key is not None:
+        if not Path(client_key).is_file():
+            parser.error(f"--client-key file does not exist: {client_key}")
+        if client_cert is None and not os.environ.get(_ENV_CLIENT_CERT, "").strip():
+            parser.error("--client-key requires --client-cert")
+    upstream_proxy = getattr(parsed, "upstream_proxy", None)
+    if upstream_proxy is not None:
+        raw_proxy = str(upstream_proxy).strip()
+        parts = urlsplit(raw_proxy)
+        try:
+            _ = parts.port
+        except ValueError:
+            parser.error("--upstream-proxy must be a valid http:// or https:// URL")
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            parser.error("--upstream-proxy must be a valid http:// or https:// URL")
+
+
+@contextmanager
+def _enterprise_network_env(
+    *,
+    ca_bundle: Path | None = None,
+    upstream_proxy: str | None = None,
+    client_cert: Path | None = None,
+    client_key: Path | None = None,
+) -> Iterator[None]:
+    overrides: dict[str, str] = {}
+    if ca_bundle is not None:
+        overrides[_ENV_CA_BUNDLE] = str(ca_bundle)
+    if upstream_proxy is not None:
+        overrides[_ENV_UPSTREAM_PROXY] = str(upstream_proxy).strip()
+    if client_cert is not None:
+        overrides[_ENV_CLIENT_CERT] = str(client_cert)
+    if client_key is not None:
+        overrides[_ENV_CLIENT_KEY] = str(client_key)
+    if not overrides:
+        yield
+        return
+    previous = {key: os.environ.get(key) for key in overrides}
+    os.environ.update(overrides)
+    try:
+        yield
+    finally:
+        for key, old_value in previous.items():
+            if old_value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_value
+
+
+def _add_api_spec_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--openapi-spec",
+        type=Path,
+        help="path to an OpenAPI 3.x / Swagger 2.0 specification (JSON or YAML) to seed routes",
+    )
+    parser.add_argument(
+        "--graphql-schema",
+        type=Path,
+        help="path to a GraphQL SDL schema or introspection JSON to seed operations",
+    )
+
+
+def _validate_api_spec_args(
+    parser: argparse.ArgumentParser,
+    parsed: argparse.Namespace,
+) -> None:
+    openapi_spec = getattr(parsed, "openapi_spec", None)
+    if openapi_spec is not None and not Path(openapi_spec).is_file():
+        parser.error(f"--openapi-spec file does not exist: {openapi_spec}")
+    graphql_schema = getattr(parsed, "graphql_schema", None)
+    if graphql_schema is not None and not Path(graphql_schema).is_file():
+        parser.error(f"--graphql-schema file does not exist: {graphql_schema}")
+
+
+def _seed_attack_api_specs(
+    *,
+    openapi_spec: Path | None,
+    graphql_schema: Path | None,
+    target_url: str,
+    workspace_dir: Path,
+    resume_from: Path | None,
+    identity: str | None,
+) -> tuple[Path | None, Path | None, ApiSpecIngestSummary | None]:
+    if openapi_spec is None and graphql_schema is None:
+        return resume_from, None, None
+    if resume_from is not None:
+        source_path = resolve_agent_state_path(
+            resume_from, workspace_state_path=workspace_dir / "working_state.json"
+        )
+        state = load_agent_state(source_path) or AgentState()
+    else:
+        state = AgentState()
+    summary = load_api_spec_into_surface(
+        state,
+        openapi_path=openapi_spec,
+        graphql_schema_path=graphql_schema,
+        target_url=target_url,
+        identity_alias=identity or "anonymous",
+    )
+    if identity and not state.surface.get("authenticated_identity"):
+        state.surface["authenticated_identity"] = identity
+    if resume_from is not None:
+        merged_resume_path = workspace_dir / "api-spec-seed" / "working_state.json"
+        save_agent_state(merged_resume_path, target_url=target_url, state=state)
+        return merged_resume_path, None, summary
+    seed_state_path = workspace_dir / "api-spec-seed.json"
+    save_agent_state(seed_state_path, target_url=target_url, state=state)
+    return None, seed_state_path, summary
 
 
 def main(argv: list[str] | None = None) -> None:  # noqa: C901, PLR0911, PLR0912, PLR0915
@@ -427,8 +614,9 @@ def main(argv: list[str] | None = None) -> None:  # noqa: C901, PLR0911, PLR0912
     parser.add_argument("--agent", choices=["ai-web"], default="ai-web")
     parser.add_argument(
         "--agent-mode",
-        choices=["ctf-free-roam", "hybrid"],
+        choices=list(_AGENT_MODE_CHOICES),
         default="ctf-free-roam",
+        help="agent operating mode: assessment (free-roam pentest), ctf-free-roam (alias), or hybrid",
     )
     parser.add_argument("--model-config", type=Path)
     parser.add_argument(
@@ -536,8 +724,24 @@ def main(argv: list[str] | None = None) -> None:  # noqa: C901, PLR0911, PLR0912
     parser.add_argument(
         "--report-path",
         type=Path,
-        help="report output path; core supports .md/.json; .pdf/.docx require Ravage Pro",
+        help="core report output (.md, .json, .sarif), or .pdf/.docx with Ravage Pro",
     )
+    parser.add_argument(
+        "--memory",
+        choices=list(_MEMORY_MODE_CHOICES),
+        default="off",
+        help=(
+            "cross-run agent memory mode: off (default), on (read verified hints and learn), "
+            "or auto (read verified hints when the memory store exists)"
+        ),
+    )
+    parser.add_argument(
+        "--memory-db",
+        type=Path,
+        help="path to SQLite memory database used with --memory on|auto (env: RAVAGE_MEMORY_DB)",
+    )
+    _add_api_spec_arguments(parser)
+    _add_enterprise_network_arguments(parser)
     parser.add_argument(
         "--benchmark-proof-recognition",
         dest="proof_recognition_enabled",
@@ -547,6 +751,8 @@ def main(argv: list[str] | None = None) -> None:  # noqa: C901, PLR0911, PLR0912
     args = parser.parse_args(args_list)
 
     _pin_parsed_knowledge_pack(parser, args)
+    _validate_enterprise_network_args(parser, args)
+    _validate_api_spec_args(parser, args)
     if args.agent != "ai-web":
         parser.error("only --agent ai-web is supported")
     if args.autonomous_route and args.recovery_profile != "off":
@@ -628,7 +834,7 @@ def main(argv: list[str] | None = None) -> None:  # noqa: C901, PLR0911, PLR0912
         default_mode="low-noise" if remote_target else "observe",
         roe_max_rps=brief.roe.max_rps,
     )
-    if args.traffic_policy == "low-noise":
+    if args.traffic_policy == "low-noise" or brief.roe.no_destructive_actions:
         args.tool_recon = False
         args.tool_recon_tool = []
         args.tool_recon_ports = ""
@@ -661,7 +867,12 @@ def main(argv: list[str] | None = None) -> None:  # noqa: C901, PLR0911, PLR0912
         traffic_policy = TrafficPolicyController.open(
             traffic_workspace / "traffic-policy.json",
             target_url=args.target_url,
-            config=_traffic_policy_config(args),
+            config=_traffic_policy_config(
+                args, no_destructive_actions=brief.roe.no_destructive_actions
+            ),
+            unknown_prior_traffic=bool(
+                getattr(args, "legacy_resume_without_traffic_ledger", False)
+            ),
             require_existing=(
                 (
                     args.resume_from is not None
@@ -670,98 +881,122 @@ def main(argv: list[str] | None = None) -> None:  # noqa: C901, PLR0911, PLR0912
                 and not bool(getattr(args, "legacy_resume_without_traffic_ledger", False))
             ),
         )
-        if bool(getattr(args, "legacy_resume_without_traffic_ledger", False)):
-            traffic_policy.record_unmetered_action()
     except (OSError, TrafficPolicyError, ValueError) as exc:
         parser.error(f"cannot initialize traffic policy: {_concise_cli_error(exc)}")
     try:
-        if args.identity is not None:
-            auth_env_file = args.auth_env_file or discover_env_file(brief_path=args.brief)
-            try:
-                auth_resolver = environment_secret_resolver(env_file=auth_env_file)
-                if brief.authentication is None:
-                    raise ConfiguredAuthenticationError(
-                        "the engagement brief has no authentication"
-                    )
-                attack_authentication = build_authenticated_attack_runtime(
-                    config=brief.authentication,
-                    target_url=args.target_url,
-                    identity=args.identity,
-                    timeout_seconds=10,
-                    allow_remote_target=args.authorized_remote_target,
-                    in_scope=brief.scope.in_scope,
-                    out_of_scope=brief.scope.out_of_scope,
-                    max_rps=brief.roe.max_rps,
-                    secret_resolver=auth_resolver,
-                    traffic_policy=traffic_policy,
-                )
-            except (
-                ConfiguredAuthenticationError,
-                EnvironmentFileError,
-                SecretResolutionError,
-                SessionError,
-                ValueError,
-            ) as exc:
-                parser.error(
-                    f"cannot authenticate identity {args.identity!r}: {_concise_cli_error(exc)}"
-                )
-        run_display = _attack_event_sink(
-            mode=args.display,
-            show_agent_actions=args.show_agent_actions,
-        )
-        settings = AIWebAgentSettings(
-            db_path=args.db_path,
-            report_path=args.report_path,
-            report_agent=args.report,
+        effective_resume_from, api_spec_seed_path, _api_spec_summary = _seed_attack_api_specs(
+            openapi_spec=args.openapi_spec,
+            graphql_schema=args.graphql_schema,
+            target_url=args.target_url,
+            workspace_dir=traffic_workspace,
             resume_from=args.resume_from,
-            workspace_dir=args.workspace_dir,
-            source_root=args.source_root,
-            allow_source_to_model=args.allow_source_to_model,
-            model_config=args.model_config,
-            model_profile=args.model_profile,
-            model_tier=args.model_tier,
-            agent_mode=args.agent_mode,
-            max_turns=args.max_turns,
-            recovery_profile=args.recovery_profile,
-            autonomous_route=args.autonomous_route,
-            knowledge_pack_path=args.knowledge_pack,
-            knowledge_pack_sha256=args.knowledge_pack_sha256,
-            knowledge_pack_limit=args.knowledge_pack_limit,
-            knowledge_pack_max_chars=args.knowledge_pack_max_chars,
-            tool_runtime_mode=args.tool_runtime,
-            tool_image=args.tool_image,
-            allow_remote_target=args.authorized_remote_target,
-            allow_degraded=args.allow_degraded,
-            tool_recon=args.tool_recon,
-            tool_recon_tools=tuple(args.tool_recon_tool),
-            tool_recon_ports=args.tool_recon_ports,
-            proof_recognition_enabled=(
-                args.proof_recognition_enabled or "capture_flag" in brief.objectives
-            ),
-            event_sink=run_display,
-            authentication=attack_authentication,
-            traffic_policy_mode=args.traffic_policy,
-            traffic_policy_max_physical_requests=args.max_physical_requests,
-            traffic_policy_max_rps=args.traffic_max_rps,
-            traffic_policy_config=traffic_policy.config,
-            traffic_policy_reference=traffic_policy.to_reference(),
+            identity=args.identity,
         )
-        if args.autonomous_route:
-            _run_autonomous_route_with_final_report(
-                brief_path=args.brief,
-                target_url=args.target_url,
-                settings=settings,
-                engine=args.autonomous_route_engine,
-                max_model_requests=args.autonomous_route_max_requests,
-                operational_profile=GraphOperationalProfileName(args.operational_profile),
-                planner_mode=planner_mode,
+    except (OSError, SurfaceGraphError, ValueError) as exc:
+        parser.error(f"cannot load API specification: {_concise_cli_error(exc)}")
+    memory_settings, memory_explicit = _resolve_memory_settings(
+        mode=args.memory,
+        db_path=args.memory_db,
+    )
+    try:
+        with _enterprise_network_env(
+            ca_bundle=args.ca_bundle,
+            upstream_proxy=args.upstream_proxy,
+            client_cert=args.client_cert,
+            client_key=args.client_key,
+        ):
+            if args.identity is not None:
+                auth_env_file = args.auth_env_file or discover_env_file(brief_path=args.brief)
+                try:
+                    auth_resolver = environment_secret_resolver(env_file=auth_env_file)
+                    if brief.authentication is None:
+                        raise ConfiguredAuthenticationError(
+                            "the engagement brief has no authentication"
+                        )
+                    attack_authentication = build_authenticated_attack_runtime(
+                        config=brief.authentication,
+                        target_url=args.target_url,
+                        identity=args.identity,
+                        timeout_seconds=10,
+                        allow_remote_target=args.authorized_remote_target,
+                        in_scope=brief.scope.in_scope,
+                        out_of_scope=brief.scope.out_of_scope,
+                        max_rps=brief.roe.max_rps,
+                        secret_resolver=auth_resolver,
+                        traffic_policy=traffic_policy,
+                    )
+                except (
+                    ConfiguredAuthenticationError,
+                    EnvironmentFileError,
+                    SecretResolutionError,
+                    SessionError,
+                    ValueError,
+                ) as exc:
+                    parser.error(
+                        f"cannot authenticate identity {args.identity!r}: {_concise_cli_error(exc)}"
+                    )
+            run_display = _attack_event_sink(
+                mode=args.display,
+                show_agent_actions=args.show_agent_actions,
             )
-        else:
-            run_ai_web_agent(
-                brief_path=args.brief,
-                target_url=args.target_url,
-                settings=settings,
+            settings = AIWebAgentSettings(
+                db_path=args.db_path,
+                report_path=args.report_path,
+                report_agent=args.report,
+                resume_from=effective_resume_from,
+                seed_state_path=api_spec_seed_path,
+                workspace_dir=args.workspace_dir,
+                source_root=args.source_root,
+                allow_source_to_model=args.allow_source_to_model,
+                model_config=args.model_config,
+                model_profile=args.model_profile,
+                model_tier=args.model_tier,
+                agent_mode=_normalize_agent_mode(args.agent_mode),
+                max_turns=args.max_turns,
+                recovery_profile=args.recovery_profile,
+                autonomous_route=args.autonomous_route,
+                knowledge_pack_path=args.knowledge_pack,
+                knowledge_pack_sha256=args.knowledge_pack_sha256,
+                knowledge_pack_limit=args.knowledge_pack_limit,
+                knowledge_pack_max_chars=args.knowledge_pack_max_chars,
+                tool_runtime_mode=args.tool_runtime,
+                tool_image=args.tool_image,
+                allow_remote_target=args.authorized_remote_target,
+                allow_degraded=args.allow_degraded,
+                tool_recon=args.tool_recon,
+                tool_recon_tools=tuple(args.tool_recon_tool),
+                tool_recon_ports=args.tool_recon_ports,
+                proof_recognition_enabled=(
+                    args.proof_recognition_enabled or "capture_flag" in brief.objectives
+                ),
+                memory=memory_settings,
+                memory_explicit=memory_explicit,
+                event_sink=run_display,
+                authentication=attack_authentication,
+                traffic_policy_mode=args.traffic_policy,
+                traffic_policy_max_physical_requests=args.max_physical_requests,
+                traffic_policy_max_rps=args.traffic_max_rps,
+                traffic_policy_config=traffic_policy.config,
+                traffic_policy_reference=traffic_policy.to_reference(),
             )
+            if args.autonomous_route:
+                _run_autonomous_route_with_final_report(
+                    brief=brief,
+                    traffic_policy=traffic_policy,
+                    brief_path=args.brief,
+                    target_url=args.target_url,
+                    settings=settings,
+                    engine=args.autonomous_route_engine,
+                    max_model_requests=args.autonomous_route_max_requests,
+                    operational_profile=GraphOperationalProfileName(args.operational_profile),
+                    planner_mode=planner_mode,
+                )
+            else:
+                run_ai_web_agent(
+                    brief_path=args.brief,
+                    target_url=args.target_url,
+                    settings=settings,
+                )
     except ScopedNetworkError as exc:
         message = redacted_artifact_path(exc) or "Docker runtime setup failed"
         sys.stderr.write(f"{badge('fail', 'fail', stream=sys.stderr)} {message}\n")
@@ -784,6 +1019,8 @@ def _run_autonomous_route_with_final_report(  # noqa: PLR0913
     max_model_requests: int,
     operational_profile: GraphOperationalProfileName,
     planner_mode: InvestigationPlannerMode = InvestigationPlannerMode.LEGACY,
+    brief: EngagementBrief | None = None,
+    traffic_policy: TrafficPolicyController | None = None,
 ) -> object:
     """Run every autonomous phase before producing the one authoritative report."""
     report_requested = settings.report_path is not None or settings.report_agent
@@ -812,6 +1049,16 @@ def _run_autonomous_route_with_final_report(  # noqa: PLR0913
         if report_requested:
             workspace_dir = settings.workspace_dir or Path("runs/ravage-agent/workspace")
             report_path = settings.report_path or workspace_dir.parent / "report.md"
+            if brief is not None and traffic_policy is not None:
+                collect_live_report_hosting(
+                    brief=brief,
+                    target_url=target_url,
+                    workspace_dir=workspace_dir,
+                    traffic_policy=traffic_policy,
+                    report_path=report_path,
+                    allow_remote_target=settings.allow_remote_target,
+                    managed_identity=settings.authentication is not None,
+                )
             status = _autonomous_route_report_status(result=result, error=error)
             error_detail = f"{type(error).__name__}: {error}" if error else None
             if error_detail is not None and settings.authentication is not None:
@@ -1122,6 +1369,12 @@ def _auth(args: list[str]) -> None:
         dest="allow_remote_target",
         action="store_true",
         help="confirm explicit authorization to test a remote target",
+    )
+    matrix.add_argument(
+        "--allow-state-changing",
+        action="store_true",
+        default=False,
+        help="explicitly opt in to non-read-only HTTP methods such as POST, PUT, PATCH, or DELETE",
     )
     matrix.add_argument("--json", action="store_true", help="print the sanitized receipt")
 
@@ -1467,7 +1720,9 @@ def _auth_map(parser: argparse.ArgumentParser, parsed: argparse.Namespace) -> No
         traffic_policy = TrafficPolicyController.open(
             run_dir / "traffic-policy.json",
             target_url=target_url,
-            config=_traffic_policy_config(parsed),
+            config=_traffic_policy_config(
+                parsed, no_destructive_actions=brief.roe.no_destructive_actions
+            ),
         )
     except (OSError, TrafficPolicyError, ValueError) as exc:
         parser.error(f"cannot initialize authorization surface map: {_concise_cli_error(exc)}")
@@ -1572,6 +1827,7 @@ def _auth_matrix(parser: argparse.ArgumentParser, parsed: argparse.Namespace) ->
         plan = load_authorization_matrix_plan(
             parsed.plan,
             known_identities=configured_identities,
+            allow_state_changing=parsed.allow_state_changing,
         )
     except AuthorizationMatrixPlanError as exc:
         parser.error(f"invalid authorization matrix plan: {_concise_cli_error(exc)}")
@@ -1626,7 +1882,9 @@ def _auth_matrix(parser: argparse.ArgumentParser, parsed: argparse.Namespace) ->
         traffic_policy = TrafficPolicyController.open(
             run_dir / "traffic-policy.json",
             target_url=target_url,
-            config=_traffic_policy_config(parsed),
+            config=_traffic_policy_config(
+                parsed, no_destructive_actions=brief.roe.no_destructive_actions
+            ),
         )
     except (OSError, TrafficPolicyError, ValueError) as exc:
         parser.error(f"cannot initialize authorization matrix: {_concise_cli_error(exc)}")
@@ -1643,6 +1901,7 @@ def _auth_matrix(parser: argparse.ArgumentParser, parsed: argparse.Namespace) ->
             max_rps=float(parsed.traffic_max_rps),
             secret_resolver=secret_resolver,
             traffic_policy=traffic_policy,
+            allow_state_changing=parsed.allow_state_changing,
         ) as runtime:
             result = run_authorization_matrix(
                 plan,
@@ -1964,7 +2223,9 @@ def _resolve_traffic_policy_args(  # noqa: C901, PLR0912 - fail-closed profile c
     parsed.traffic_max_rps = effective_rps
 
 
-def _traffic_policy_config(parsed: argparse.Namespace) -> TrafficPolicyConfig:
+def _traffic_policy_config(
+    parsed: argparse.Namespace, *, no_destructive_actions: bool = False
+) -> TrafficPolicyConfig:
     if parsed.traffic_policy == "low-noise":
         config = TrafficPolicyConfig.low_noise(
             max_physical_requests=int(parsed.max_physical_requests),
@@ -1973,6 +2234,7 @@ def _traffic_policy_config(parsed: argparse.Namespace) -> TrafficPolicyConfig:
         if getattr(parsed, "traffic_request_profile", None) == _TESTFIRE_REQUEST_PROFILE:
             return replace(
                 config,
+                no_destructive_actions=no_destructive_actions,
                 allowed_request_routes=(
                     "GET /bank/main.jsp",
                     "GET /login.jsp",
@@ -1992,8 +2254,8 @@ def _traffic_policy_config(parsed: argparse.Namespace) -> TrafficPolicyConfig:
                 request_value_profile=_TESTFIRE_REQUEST_PROFILE,
                 require_public_addresses=True,
             )
-        return config
-    return TrafficPolicyConfig()
+        return replace(config, no_destructive_actions=no_destructive_actions)
+    return TrafficPolicyConfig(no_destructive_actions=no_destructive_actions)
 
 
 def _resume_traffic_policy_workspace(parsed: argparse.Namespace) -> Path | None:
@@ -2128,8 +2390,9 @@ def _attack(  # noqa: C901, PLR0912, PLR0915 - CLI options are intentionally exp
     )
     parser.add_argument(
         "--agent-mode",
-        choices=["ctf-free-roam", "hybrid"],
+        choices=list(_AGENT_MODE_CHOICES),
         default="ctf-free-roam",
+        help="agent operating mode: assessment (free-roam pentest), ctf-free-roam (alias), or hybrid",
     )
     parser.add_argument("--model-config", type=Path)
     parser.add_argument(
@@ -2250,13 +2513,20 @@ def _attack(  # noqa: C901, PLR0912, PLR0915 - CLI options are intentionally exp
     )
     parser.add_argument(
         "--memory",
-        choices=["off"],
+        choices=list(_MEMORY_MODE_CHOICES),
         default="off",
         help=(
-            "accepted for benchmark/reproducibility parity; active ai-web "
-            "memory is not wired in this CLI"
+            "cross-run agent memory mode: off (default), on (read verified hints and learn), "
+            "or auto (read verified hints when the memory store exists)"
         ),
     )
+    parser.add_argument(
+        "--memory-db",
+        type=Path,
+        help="path to SQLite memory database used with --memory on|auto (env: RAVAGE_MEMORY_DB)",
+    )
+    _add_api_spec_arguments(parser)
+    _add_enterprise_network_arguments(parser)
     parser.add_argument(
         "--report",
         action="store_true",
@@ -2270,6 +2540,7 @@ def _attack(  # noqa: C901, PLR0912, PLR0915 - CLI options are intentionally exp
     )
     parsed = parser.parse_args(args)
     _pin_parsed_knowledge_pack(parser, parsed)
+    _validate_api_spec_args(parser, parsed)
     if parsed.autonomous_route and parsed.recovery_profile != "off":
         parser.error("--autonomous-route requires --recovery-profile off")
     planner_mode = _resolve_attack_graph_planner_mode(
@@ -2311,6 +2582,7 @@ def _attack(  # noqa: C901, PLR0912, PLR0915 - CLI options are intentionally exp
             )
         except (EnvironmentFileError, OSError, UnicodeError) as exc:
             parser.error(f"cannot load environment file {env_file}: {_concise_cli_error(exc)}")
+    _validate_enterprise_network_args(parser, parsed)
     parsed.model_profile = parsed.model_profile or (
         _preferred_model_profile() if env_file is not None else "local-ollama"
     )
@@ -2352,7 +2624,7 @@ def _attack(  # noqa: C901, PLR0912, PLR0915 - CLI options are intentionally exp
         default_mode="low-noise" if remote_target else "observe",
         roe_max_rps=brief.roe.max_rps,
     )
-    if parsed.traffic_policy == "low-noise":
+    if parsed.traffic_policy == "low-noise" or brief.roe.no_destructive_actions:
         parsed.tool_recon = False
         parsed.tool_recon_tool = []
         parsed.tool_recon_ports = ""
@@ -2457,7 +2729,7 @@ def _attack(  # noqa: C901, PLR0912, PLR0915 - CLI options are intentionally exp
         )
     if remote_target and parsed.identity:
         _write_line("scope      remote target traffic uses the managed HTTP identity lane")
-    elif remote_target and parsed.traffic_policy == "low-noise":
+    elif remote_target and (parsed.traffic_policy == "low-noise" or brief.roe.no_destructive_actions):
         _write_line("scope      remote target traffic uses the native metered HTTP lane")
     elif remote_target:
         _write_line("scope      remote tools are forced through the target-scoped Docker network")
@@ -2598,7 +2870,7 @@ def _write_attack_result(  # noqa: C901, PLR0912, PLR0913, PLR0915
         termination_reason = "setup_or_runtime_failure"
     canonical_report_path = run_dir / "report.json"
     if brief is not None:
-        report_status, report_completed = _canonical_attack_report_status(status)
+        report_status, report_completed = canonical_report_status(status)
         markdown_report_path, professional_report_path = _existing_attack_report_artifacts(
             report_path
         )
@@ -2771,16 +3043,6 @@ def _attack_result_status_label(status: str, termination_reason: str) -> str:
     return value.replace("_", " ")
 
 
-def _canonical_attack_report_status(status: str) -> tuple[str, bool]:
-    if status in {"completed", "solved"}:
-        return "completed", True
-    if status in {"failed", "error"}:
-        return "error", False
-    if status in {"cancelled", "interrupted"}:
-        return "interrupted", False
-    return "incomplete", False
-
-
 def _existing_attack_report_artifacts(
     report_path: Path | None,
 ) -> tuple[Path | None, Path | None]:
@@ -2941,6 +3203,22 @@ def _local_attack_command(  # noqa: C901, PLR0912, PLR0913
         )
         if parsed.autonomous_route_engine == "agent-graph":
             command.extend(["--graph-planner-mode", planner_mode.value])
+    if getattr(parsed, "memory", "off") != "off":
+        command.extend(["--memory", str(parsed.memory)])
+    if getattr(parsed, "memory_db", None) is not None:
+        command.extend(["--memory-db", str(parsed.memory_db)])
+    if getattr(parsed, "openapi_spec", None) is not None:
+        command.extend(["--openapi-spec", str(parsed.openapi_spec)])
+    if getattr(parsed, "graphql_schema", None) is not None:
+        command.extend(["--graphql-schema", str(parsed.graphql_schema)])
+    if getattr(parsed, "ca_bundle", None) is not None:
+        command.extend(["--ca-bundle", str(parsed.ca_bundle)])
+    if getattr(parsed, "upstream_proxy", None) is not None:
+        command.extend(["--upstream-proxy", str(parsed.upstream_proxy)])
+    if getattr(parsed, "client_cert", None) is not None:
+        command.extend(["--client-cert", str(parsed.client_cert)])
+    if getattr(parsed, "client_key", None) is not None:
+        command.extend(["--client-key", str(parsed.client_key)])
     if parsed.knowledge_pack is not None:
         command.extend(["--knowledge-pack", str(parsed.knowledge_pack)])
         command.extend(["--knowledge-pack-sha256", str(parsed.knowledge_pack_sha256)])
@@ -3218,6 +3496,8 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
         action="store_true",
         help="confirm explicit authorization to scan a remote target listed in the brief",
     )
+    _add_api_spec_arguments(parser)
+    _add_enterprise_network_arguments(parser)
     parser.add_argument(
         "--report",
         action="store_true",
@@ -3230,6 +3510,8 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
         help="print the final scan summary as JSON",
     )
     parsed = parser.parse_args(args)
+    _validate_enterprise_network_args(parser, parsed)
+    _validate_api_spec_args(parser, parsed)
 
     if parsed.list_probes:
         _write_line(banner("SCAN PROBES"))
@@ -3318,7 +3600,9 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
         traffic_policy = TrafficPolicyController.open(
             workspace_dir / "traffic-policy.json",
             target_url=target_url,
-            config=_traffic_policy_config(parsed),
+            config=_traffic_policy_config(
+                parsed, no_destructive_actions=brief.roe.no_destructive_actions
+            ),
         )
     except (OSError, TrafficPolicyError, ValueError) as exc:
         parser.error(f"cannot initialize scan traffic policy: {_concise_cli_error(exc)}")
@@ -3361,6 +3645,19 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
     state.surface["scope_max_rps"] = brief.roe.max_rps
     state.surface["allow_remote_target"] = parsed.allow_remote_target
     state.surface["scan_planner_mode"] = "adaptive" if adaptive_scan else "fixed"
+    api_spec_summary: ApiSpecIngestSummary | None = None
+    if parsed.openapi_spec is not None or parsed.graphql_schema is not None:
+        try:
+            api_spec_summary = seed_scan_state_from_api_specs(
+                state,
+                openapi_path=parsed.openapi_spec,
+                graphql_schema_path=parsed.graphql_schema,
+                target_url=target_url,
+                identity_alias=parsed.identity or "anonymous",
+            )
+        except (OSError, SurfaceGraphError, ValueError) as exc:
+            audit.close()
+            parser.error(f"cannot load API specification: {_concise_cli_error(exc)}")
     adaptive_plan: ScanPlan | None = None
     if adaptive_scan:
         adaptive_plan = build_adaptive_scan_plan(state, catalog=adaptive_catalog)
@@ -3382,6 +3679,8 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
         "planner_mode": "adaptive" if adaptive_scan else "fixed",
         "traffic_accounting": _scan_traffic_accounting(traffic_policy),
     }
+    if api_spec_summary is not None:
+        start_payload["api_specs"] = api_spec_summary.to_json()
     if parsed.identity:
         start_payload["identity"] = parsed.identity
         start_payload["skipped_authenticated_probes"] = skipped_authenticated_probes
@@ -3392,6 +3691,16 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
         payload=start_payload,
     )
     workspace.record_event(kind="scan_started", payload=start_payload)
+    if api_spec_summary is not None:
+        spec_payload = api_spec_summary.to_json()
+        audit.record(
+            engagement_id=brief.engagement_id,
+            actor="scan",
+            action="api_spec_ingested",
+            payload=spec_payload,
+        )
+        workspace.record_event(kind="api_spec_ingested", payload=spec_payload)
+        save_agent_state(workspace.state_path, target_url=target_url, state=state)
     if adaptive_plan is not None:
         _record_adaptive_scan_plan(
             adaptive_plan,
@@ -3414,13 +3723,24 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
     )
     auth_owner: ManagedAttackAuthentication | None = None
     artifact_redactor = AuthArtifactRedactor()
+    network_env = _enterprise_network_env(
+        ca_bundle=parsed.ca_bundle,
+        upstream_proxy=parsed.upstream_proxy,
+        client_cert=parsed.client_cert,
+        client_key=parsed.client_key,
+    )
+    network_env.__enter__()
     try:
         if parsed.identity:
             try:
                 _validate_configured_scan_identity(brief, parsed.identity)
                 if not parsed.json and env_file is not None:
                     _write_line(f"{badge('auth:env', 'info')} {env_file}")
-                if any(not probe_requires_anonymous_session(probe) for probe in selected_probes):
+                if any(
+                    not probe_requires_anonymous_session(probe)
+                    and (not brief.roe.no_destructive_actions or probe_is_passive(probe))
+                    for probe in selected_probes
+                ):
                     if not parsed.json:
                         _write_line(
                             f"{badge('auth:check', 'info')} identity={parsed.identity} · "
@@ -3513,8 +3833,12 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
                 probe = fixed_probes[fixed_cursor]
                 fixed_cursor += 1
             probe_index += 1
+            blocked_before = traffic_policy.snapshot().blocked_count
+            blocked_reason = _guard_scan_probe_traffic(probe, traffic_policy=traffic_policy)
             use_authenticated_session = (
-                auth_owner is not None and not probe_requires_anonymous_session(probe)
+                not blocked_reason
+                and auth_owner is not None
+                and not probe_requires_anonymous_session(probe)
             )
             probe_session = None
             if use_authenticated_session and auth_owner is not None:
@@ -3528,11 +3852,6 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
                     ) from None
             try:
                 try:
-                    blocked_before = traffic_policy.snapshot().blocked_count
-                    blocked_reason = _guard_scan_probe_traffic(
-                        probe,
-                        traffic_policy=traffic_policy,
-                    )
                     if blocked_reason:
                         result = ProbeRunResult(
                             ok=False,
@@ -3574,6 +3893,7 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
                     probe=probe,
                     result=result,
                     policy_blocked=policy_blocked,
+                    started=not blocked_reason,
                     opaque_unmetered=(probe in _SCAN_UNMETERED_PROBES and not blocked_reason),
                 )
             )
@@ -3673,8 +3993,12 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
             )
             save_agent_state(workspace.state_path, target_url=target_url, state=state)
             if not parsed.json:
-                marker = "ok" if result.ok else "no-hit"
-                style = "ok" if result.ok else "muted"
+                if policy_blocked:
+                    marker, style = "blocked", "warn"
+                elif result.ok:
+                    marker, style = "ok", "ok"
+                else:
+                    marker, style = "no-hit", "muted"
                 session_label = parsed.identity if use_authenticated_session else "anonymous"
                 _write_line(
                     f"{badge(f'scan:{marker}', style)} "
@@ -3703,6 +4027,15 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
             status="confirmed",
             engagement_id=brief.engagement_id,
         )
+        collect_live_report_hosting(
+            brief=brief,
+            target_url=target_url,
+            workspace_dir=workspace_dir,
+            traffic_policy=traffic_policy,
+            report_path=report_path,
+            allow_remote_target=parsed.allow_remote_target,
+            managed_identity=auth_owner is not None,
+        )
         coverage_certificate = _build_scan_coverage_certificate(
             target_url=target_url,
             planner_mode=planner_mode,
@@ -3716,8 +4049,9 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
             run_dir / "scan-coverage.json",
             coverage_certificate,
         )
+        probes_executed = [execution.probe for execution in executions if execution.started]
         completed_payload = {
-            "probes_run": len(executions),
+            "probes_run": len(probes_executed),
             "confirmed_findings_count": confirmed_findings_count,
             "flags_count": len(state.flags),
             "planner_mode": planner_mode,
@@ -3764,16 +4098,19 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
             )
         raise
     finally:
-        if auth_owner is not None:
-            auth_owner.close()
-        if traffic_manifest is not None:
-            try:
-                write_traffic_manifest(workspace_dir, traffic_manifest.complete())
-            except (OSError, TrafficRunError):
-                traffic_recorder_errors.append(
-                    "traffic history was recorded but its completion metadata could not be saved"
-                )
-        audit.close()
+        try:
+            if auth_owner is not None:
+                auth_owner.close()
+            if traffic_manifest is not None:
+                try:
+                    write_traffic_manifest(workspace_dir, traffic_manifest.complete())
+                except (OSError, TrafficRunError):
+                    traffic_recorder_errors.append(
+                        "traffic history was recorded but its completion metadata could not be saved"
+                    )
+            audit.close()
+        finally:
+            network_env.__exit__(None, None, None)
 
     report_output = ""
     if report_path is not None:
@@ -3788,7 +4125,11 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
         )
         artifacts = report.get("artifacts")
         if isinstance(artifacts, dict):
-            report_output = str(artifacts.get("markdown_report_path") or report_path)
+            report_output = str(
+                artifacts.get("sarif_report_path")
+                or artifacts.get("markdown_report_path")
+                or report_path
+            )
 
     traffic_requests = 0
     traffic_contracts = 0
@@ -3811,8 +4152,8 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
         "target_url": target_url,
         "identity": parsed.identity or "",
         "planner_mode": planner_mode,
-        "probes_run": len(executions),
-        "probes_executed": [execution.probe for execution in executions],
+        "probes_run": len(probes_executed),
+        "probes_executed": probes_executed,
         "skipped_authenticated_probes": skipped_authenticated_probes,
         "probe_observations_count": probe_observations_count,
         "confirmed_findings_count": confirmed_findings_count,
@@ -3830,9 +4171,11 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
             if coverage_certificate is not None
             else {}
         ),
-        "flags": list(state.flags),
+        "flags": [artifact_redactor.redact_text(flag) for flag in state.flags],
         "report": report_output,
     }
+    if api_spec_summary is not None:
+        summary["api_specs"] = api_spec_summary.to_json()
     (run_dir / "scan-summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -3892,10 +4235,12 @@ def _guard_scan_probe_traffic(
     traffic_policy: TrafficPolicyController,
 ) -> str:
     """Account for opaque target transports and fail closed in enforced mode."""
-    if probe not in _SCAN_UNMETERED_PROBES:
-        return ""
     try:
-        traffic_policy.record_unmetered_action()
+        if traffic_policy.config.no_destructive_actions and not probe_is_passive(probe):
+            traffic_policy.record_blocked_action()
+            return "no_destructive_actions permits only passive probes"
+        if probe in _SCAN_UNMETERED_PROBES:
+            traffic_policy.record_unmetered_action()
     except TrafficPolicyBlocked as exc:
         return str(exc)
     return ""
@@ -4137,7 +4482,14 @@ def _scan_probe_coverage_outcome(
 ) -> ProbeCoverageOutcome:
     result = execution.result
     if execution.policy_blocked:
-        disposition = ProbeDisposition.BLOCKED_BUDGET
+        cap_reached = PHYSICAL_REQUEST_LIMIT_REACHED in result.errors or any(
+            request.get("error") == PHYSICAL_REQUEST_LIMIT_REACHED
+            for request in result.requests
+            if isinstance(request, Mapping)
+        )
+        disposition = (
+            ProbeDisposition.BLOCKED_BUDGET if cap_reached else ProbeDisposition.BLOCKED_POLICY
+        )
         reason_codes = ("traffic_policy_blocked",)
     elif result.findings:
         disposition = ProbeDisposition.COMPLETED_FINDING
@@ -4683,8 +5035,10 @@ def _run_setup_check(  # noqa: C901, PLR0912, PLR0915
         action="store_true",
         help="allow one bounded reachability request to an in-scope remote target",
     )
+    _add_enterprise_network_arguments(parser)
     parser.add_argument("--json", action="store_true")
     parsed = parser.parse_args(args)
+    _validate_enterprise_network_args(parser, parsed)
 
     workflow = parsed.workflow or ("attack" if parsed.brief is not None else "core")
     brief_path = parsed.brief
@@ -4789,6 +5143,7 @@ def _run_setup_check(  # noqa: C901, PLR0912, PLR0915
     attack_traffic_policy = str(
         parsed.traffic_policy or ("low-noise" if remote_target else "observe")
     )
+    restricted_attack = bool(brief and brief.roe.no_destructive_actions)
     if target_url and brief is not None:
         if not is_local_url(target_url) and not parsed.authorized_remote_target:
             remote_requirement = (
@@ -4796,7 +5151,7 @@ def _run_setup_check(  # noqa: C901, PLR0912, PLR0915
                 if workflow == "attack" and brief.authentication is not None
                 else (
                     "the default attack uses native metered HTTP and does not require Docker"
-                    if attack_traffic_policy == "low-noise"
+                    if attack_traffic_policy == "low-noise" or restricted_attack
                     else "the selected process-capable attack requires the Docker tool runtime"
                 )
                 if workflow == "attack"
@@ -4811,16 +5166,23 @@ def _run_setup_check(  # noqa: C901, PLR0912, PLR0915
                 }
             )
         else:
-            checks.append(
-                target_reachability_diagnostic(
-                    target_url,
-                    in_scope=tuple(str(item) for item in brief.scope.in_scope),
-                    out_of_scope=tuple(str(item) for item in brief.scope.out_of_scope),
-                    max_rps=brief.roe.max_rps,
-                    allow_remote_target=parsed.authorized_remote_target,
-                    required=True,
-                ).to_dict()
-            )
+            with _enterprise_network_env(
+                ca_bundle=parsed.ca_bundle,
+                upstream_proxy=parsed.upstream_proxy,
+                client_cert=parsed.client_cert,
+                client_key=parsed.client_key,
+            ):
+                checks.append(
+                    target_reachability_diagnostic(
+                        target_url,
+                        in_scope=tuple(str(item) for item in brief.scope.in_scope),
+                        out_of_scope=tuple(str(item) for item in brief.scope.out_of_scope),
+                        max_rps=brief.roe.max_rps,
+                        allow_remote_target=parsed.authorized_remote_target,
+                        no_destructive_actions=brief.roe.no_destructive_actions,
+                        required=True,
+                    ).to_dict()
+                )
     elif workflow == "traffic":
         if not target_url:
             checks.append(
@@ -4832,16 +5194,22 @@ def _run_setup_check(  # noqa: C901, PLR0912, PLR0915
                 }
             )
         else:
-            checks.append(
-                target_reachability_diagnostic(
-                    target_url,
-                    in_scope=(target_url,),
-                    out_of_scope=(),
-                    max_rps=None,
-                    allow_remote_target=parsed.authorized_remote_target,
-                    required=True,
-                ).to_dict()
-            )
+            with _enterprise_network_env(
+                ca_bundle=parsed.ca_bundle,
+                upstream_proxy=parsed.upstream_proxy,
+                client_cert=parsed.client_cert,
+                client_key=parsed.client_key,
+            ):
+                checks.append(
+                    target_reachability_diagnostic(
+                        target_url,
+                        in_scope=(target_url,),
+                        out_of_scope=(),
+                        max_rps=None,
+                        allow_remote_target=parsed.authorized_remote_target,
+                        required=True,
+                    ).to_dict()
+                )
 
     parsed.model_profile = parsed.model_profile or _preferred_model_profile()
     parsed.model_tier = parsed.model_tier or (
@@ -4904,6 +5272,14 @@ def _run_setup_check(  # noqa: C901, PLR0912, PLR0915
                 ),
             }
         )
+    elif workflow == "attack" and restricted_attack:
+        checks.append(
+            {
+                "name": "tools",
+                "status": "ok",
+                "detail": "no_destructive_actions uses scoped native HTTP and requires no Docker",
+            }
+        )
     elif parsed.skip_tools:
         checks.append({"name": "tools", "status": "ok", "detail": "skipped by --skip-tools"})
     else:
@@ -4942,7 +5318,7 @@ def _run_setup_check(  # noqa: C901, PLR0912, PLR0915
                 model_profile=parsed.model_profile,
                 model_tier=parsed.model_tier,
                 traffic_policy=attack_traffic_policy,
-                managed_http=bool(brief is not None and brief.authentication is not None),
+                managed_http=restricted_attack or bool(brief and brief.authentication is not None),
                 tool_runtime=parsed.tool_runtime,
             )
     if not payload["ok"]:
@@ -5183,6 +5559,12 @@ def _competitors(args: list[str]) -> None:
     run.add_argument("--config", type=Path, required=True)
     run.add_argument("--output-dir", type=Path, default=Path("runs/competitors/head-to-head"))
     run.add_argument("--min-free-gib", type=int)
+    run.add_argument(
+        "--resume",
+        action="store_true",
+        default=False,
+        help="resume from completed competitor checkpoint rows",
+    )
 
     report = subparsers.add_parser("report", help="regenerate leaderboard files from a run")
     report.add_argument("run_dir", type=Path)
@@ -5222,7 +5604,11 @@ def _competitors(args: list[str]) -> None:
             for reason in preflight_result.block_reasons:
                 _write_line(f"- {reason}")
             raise SystemExit(2)
-        result = run_competitor_harness(config_path=parsed.config, output_dir=parsed.output_dir)
+        result = run_competitor_harness(
+            config_path=parsed.config,
+            output_dir=parsed.output_dir,
+            resume=parsed.resume,
+        )
         summary = result.get("summary", {})
         _write_line(
             "competitors run "
@@ -5778,6 +6164,8 @@ def _preferred_model_profile() -> str:
         return "hosted-openai"
     if os.environ.get("ANTHROPIC_API_KEY", "").strip():
         return "hosted-anthropic"
+    if os.environ.get("XAI_API_KEY", "").strip():
+        return "hosted-xai"
     if os.environ.get("ABLIT_KEY", "").strip():
         return "hosted-abliteration"
     return "local-ollama"
@@ -5811,11 +6199,11 @@ def _concise_cli_error(exc: BaseException) -> str:
 
 def _setup_check_python() -> dict[str, object]:
     version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    ok = sys.version_info >= (3, 12) and sys.version_info < (3, 13)
+    ok = sys.version_info >= (3, 12) and sys.version_info < (3, 14)
     return {
         "name": "python",
         "status": "ok" if ok else "fail",
-        "detail": f"Python {version}; Ravage expects >=3.12,<3.13",
+        "detail": f"Python {version}; Ravage expects >=3.12,<3.14",
     }
 
 
@@ -6117,9 +6505,9 @@ def _report(args: list[str]) -> None:
         "--report-path",
         dest="output",
         type=Path,
-        help="report output path; core supports .md/.json; .pdf/.docx require Ravage Pro",
+        help="core report output (.md, .json, .sarif), or .pdf/.docx with Ravage Pro",
     )
-    parser.add_argument("--status", default="completed")
+    parser.add_argument("--status", help="override the run status recorded in saved events")
     parsed = parser.parse_args(args)
 
     _require_ravage_run(parser, parsed.run_dir)
@@ -6129,14 +6517,18 @@ def _report(args: list[str]) -> None:
     manifest = read_manifest(run_dir)
     output_path = parsed.output or run_dir / "report.md"
     _validate_report_output(parser, output_path)
+    report_status: str | None = None
+    report_completed = False
+    if parsed.status is not None:
+        report_status, report_completed = canonical_report_status(parsed.status)
     try:
         report = write_pentest_report(
             brief_path=parsed.brief,
             target_url=parsed.target_url or (manifest.target_url if manifest else ""),
             workspace_dir=workspace_dir,
             output_path=output_path,
-            status=parsed.status,
-            completed=parsed.status == "completed",
+            status=report_status,
+            completed=report_completed,
             audit_db_path=_report_audit_path(
                 run_dir=run_dir, workspace_dir=workspace_dir, manifest=manifest
             ),
@@ -6145,7 +6537,8 @@ def _report(args: list[str]) -> None:
         parser.error(f"could not generate report: {_concise_cli_error(exc)}")
     raw_artifacts = report.get("artifacts")
     artifacts = raw_artifacts if isinstance(raw_artifacts, dict) else {}
-    _write_line(f"report written {artifacts.get('markdown_report_path') or output_path}")
+    written = artifacts.get("sarif_report_path") or artifacts.get("markdown_report_path")
+    _write_line(f"report written {written or output_path}")
 
 
 def _report_audit_path(

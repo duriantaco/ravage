@@ -72,7 +72,7 @@ def hidden_route_target() -> Iterator[tuple[str, list[str]]]:
         thread.join(timeout=2)
 
 
-def _write_brief(path: Path, target_url: str) -> None:
+def _write_brief(path: Path, target_url: str, *, passive_only: bool = True) -> None:
     path.write_text(
         (
             'engagement_id: "98989898-9898-4989-8989-989898989898"\n'
@@ -82,7 +82,7 @@ def _write_brief(path: Path, target_url: str) -> None:
             "  out_of_scope: []\n"
             "roe:\n"
             "  max_rps: 100\n"
-            "  no_destructive_actions: true\n"
+            f"  no_destructive_actions: {str(passive_only).lower()}\n"
             '  data_handling: "placeholders_only"\n'
             "objectives:\n"
             '  - "web_application_assessment"\n'
@@ -242,7 +242,14 @@ def test_cross_file_mounted_route_can_drive_one_live_request(
     brief_path = tmp_path / "brief.yaml"
     source_root = tmp_path / "source"
     workspace = tmp_path / "workspace"
-    _write_brief(brief_path, target_url)
+    _write_brief(brief_path, target_url, passive_only=False)
+    brief_path.write_text(
+        brief_path.read_text(encoding="utf-8").replace(
+            "Inspect the authorized local application.",
+            "Inspect the authorized local service healthcheck application.",
+        ),
+        encoding="utf-8",
+    )
     source_root.joinpath("service").mkdir(parents=True)
     source_root.joinpath("service", "__init__.py").write_text("", encoding="utf-8")
     source_root.joinpath("service", "routes.py").write_text(
@@ -510,7 +517,7 @@ def test_source_navigation_is_transient_and_can_drive_a_live_route(  # noqa: PLR
     source_root = tmp_path / "source"
     workspace = tmp_path / "workspace"
     audit_path = tmp_path / "audit.db"
-    _write_brief(brief_path, target_url)
+    _write_brief(brief_path, target_url, passive_only=False)
     _write_source(source_root)
     model = ScriptedModelClient(
         [
@@ -784,7 +791,7 @@ def test_final_harness_rewrite_cannot_bypass_source_navigation_policy(
     brief_path = tmp_path / "brief.yaml"
     source_root = tmp_path / "source"
     workspace = tmp_path / "workspace"
-    _write_brief(brief_path, target_url)
+    _write_brief(brief_path, target_url, passive_only=False)
     _write_source(source_root)
     model = ScriptedModelClient(
         [

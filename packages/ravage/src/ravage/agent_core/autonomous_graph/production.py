@@ -757,6 +757,11 @@ async def _run_graph_route(  # noqa: PLR0913, PLR0915 - integration boundary.
                 target_url=target_url,
                 authenticated=_graph_authentication(settings) is not None,
             )
+            if brief.roe.no_destructive_actions and (
+                route_traffic_policy is None
+                or not route_traffic_policy.config.no_destructive_actions
+            ):
+                raise GraphProductionError("no_destructive_actions requires a restricted traffic ledger")
             traffic_policy_enforced = _traffic_policy_enforced(route_traffic_policy)
             tool_runtime = await asyncio.to_thread(
                 _route_tool_runtime,
@@ -997,6 +1002,15 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
     graph_finished_payload: dict[str, object] | None = None
     traffic_terminal: GraphTrafficTerminal | None = None
     try:
+        execution_tools = tuple(
+            sorted(
+                _graph_execution_tools(
+                    flag_objective,
+                    authenticated=authentication is not None,
+                    traffic_policy_enforced=traffic_policy_enforced,
+                )
+            )
+        )
         model_policies = accounted_graph_role_model_policies(
             endpoints=model_endpoints,
             audit=audit,
@@ -1018,6 +1032,9 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
                 if authentication is not None
                 else None
             ),
+            enable_native_tools=bool(getattr(settings, "use_native_tools", True)),
+            flag_objective=flag_objective,
+            allowed_tools=execution_tools,
         )
         allowed_action_tools = _allowed_graph_action_tools(
             flag_objective=flag_objective,
@@ -1041,6 +1058,7 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
         closure_router = GraphClosureRouter(
             blackboard=context.blackboard,
             objective_for_node=lambda node_id: context.coordinator.state.nodes[node_id].objective,
+            flag_objective=flag_objective,
         )
         execute = EvidenceGraphExecutor(
             blackboard=context.blackboard,
@@ -1105,29 +1123,18 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
             "provider_continuity_retries_per_node": 1,
         }
         if authentication is not None:
-            graph_started_payload.update(
-                {
-                    "authentication_identity": str(authentication.identity).strip(),
-                    "execution_capabilities": sorted(
-                        _graph_execution_tools(
-                            flag_objective,
-                            authenticated=True,
-                        )
-                    ),
-                }
-            )
+            graph_started_payload["authentication_identity"] = str(authentication.identity).strip()
         if traffic_policy_enforced:
-            graph_started_payload.update(
-                {
-                    "execution_capabilities": sorted(
-                        _graph_execution_tools(
-                            flag_objective,
-                            authenticated=False,
-                            traffic_policy_enforced=True,
-                        )
-                    ),
-                    "traffic_policy_mode": TrafficPolicyMode.ENFORCE.value,
-                }
+            graph_started_payload["traffic_policy_mode"] = (
+                traffic_policy.config.mode.value if traffic_policy else ""
+            )
+        if authentication is not None or traffic_policy_enforced:
+            graph_started_payload["execution_capabilities"] = sorted(
+                _graph_execution_tools(
+                    flag_objective,
+                    authenticated=authentication is not None,
+                    traffic_policy_enforced=traffic_policy_enforced,
+                )
             )
         await asyncio.to_thread(
             audit.record,
@@ -1191,6 +1198,8 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
                     "managed_authentication_http_only"
                     if authentication is not None
                     else "whole_run_low_noise_enforced"
+                    if traffic_policy and traffic_policy.config.mode is TrafficPolicyMode.ENFORCE
+                    else "no_destructive_actions"
                 )
             )
         else:
@@ -1518,9 +1527,8 @@ def _traffic_policy_manifest_binding(
 
 
 def _traffic_policy_enforced(controller: TrafficPolicyController | None) -> bool:
-    return (
-        controller is not None
-        and controller.config.mode is TrafficPolicyMode.ENFORCE
+    return controller is not None and (
+        controller.config.mode is TrafficPolicyMode.ENFORCE or controller.config.no_destructive_actions
     )
 
 

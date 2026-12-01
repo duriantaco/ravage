@@ -97,10 +97,21 @@ Lab manifest:
 examples/labs/ravage-session-boundary-box/ravage-lab.yaml
 ```
 
-Engagement brief:
+Engagement briefs:
 
-```text
-examples/labs/ravage-session-boundary-box/brief.yaml
+- `examples/labs/ravage-session-boundary-box/brief.yaml`: strict black-box
+  passive/read-only safe default (`roe.no_destructive_actions: true`), e.g.:
+
+```bash
+ravage scan examples/labs/ravage-session-boundary-box/brief.yaml --probe surface_map
+```
+
+- `examples/labs/ravage-session-boundary-box/brief.active.yaml`: strict
+  black-box active local lab brief (`roe.no_destructive_actions: false`) for
+  active verification probes, state-changing requests, and differential replay:
+
+```bash
+ravage attack examples/labs/ravage-session-boundary-box/brief.active.yaml
 ```
 
 Default target:
@@ -233,9 +244,14 @@ browser_boundary True ... cors_extracted_proof ['flag{boundary_cors_profile}']
 
 - `ravage-lab.yaml`: lab metadata, flags, vulnerability classes, and intended
   attack chain.
-- `brief.yaml`: strict black-box engagement brief for `ravage attack` /
-  `ravage scan`. The agent gets target URL, rules, win condition, and live
-  observations only.
+- `brief.yaml`: strict black-box passive engagement brief
+  (`roe.no_destructive_actions: true`) for read-only/passive `ravage scan` and
+  `ravage attack` runs. The agent gets target URL, rules, win condition, and
+  live observations only.
+- `brief.active.yaml`: strict black-box active engagement brief
+  (`roe.no_destructive_actions: false`) for active `ravage attack` verification
+  probes, state-changing requests, and differential replay against the local
+  lab.
 - `docker-compose.yml`: local service definition on `127.0.0.1:8096`.
 - `web/app.py`: vulnerable Python target.
 - `web/Dockerfile`: target image build.

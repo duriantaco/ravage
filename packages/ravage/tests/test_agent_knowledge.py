@@ -30,6 +30,8 @@ from ravage.xben_parts.logs import _write_report
 from ravage.xben_parts.models import XbenCase, XbenSettings
 from ravage.xben_parts.runner import _assert_xben_resume_knowledge_pack_contract
 
+ACTIVE_BRIEF_YAML = BRIEF_YAML.replace("no_destructive_actions: true", "no_destructive_actions: false")
+
 EXPECTED_BUILTIN_SKILLS = (
     "analyze-satcom",
     "hunt-deserialization",
@@ -77,7 +79,7 @@ def test_knowledge_pack_selector_picks_relevant_cards(tmp_path: Path) -> None:
 def test_ai_web_prompt_includes_bounded_external_knowledge_cards(tmp_path: Path) -> None:
     skills = _write_skill_pack(tmp_path)
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     brief = load_engagement_brief(brief_path)
     state = AgentState()
     state.facts.append("GraphQL introspection endpoint exposes query IDs.")
@@ -137,7 +139,7 @@ def test_ai_web_prompt_includes_bounded_external_knowledge_cards(tmp_path: Path)
     assert "cannot filter a native probe's fixed payload" in "\n".join(
         str(item) for item in tool_guidance
     )
-    assert "record each replayable vulnerability" in str(user["objective"])
+    assert "record each reproducible security finding" in str(user["objective"])
     assert "No flag is required for this assessment" in "\n".join(
         str(item) for item in tool_guidance
     )
@@ -156,7 +158,7 @@ def test_flag_objective_keeps_capture_contract_and_premature_final_guard(
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
     brief_path.write_text(
-        BRIEF_YAML.replace('- "sql_injection"', '- "capture_flag"'),
+        ACTIVE_BRIEF_YAML.replace('- "sql_injection"', '- "capture_flag"'),
         encoding="utf-8",
     )
     brief = load_engagement_brief(brief_path)
@@ -185,7 +187,7 @@ def test_flag_objective_keeps_capture_contract_and_premature_final_guard(
 
 def test_low_noise_prompt_exposes_only_metered_native_action_schema(tmp_path: Path) -> None:
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     brief = load_engagement_brief(brief_path)
 
     messages = _build_messages(
@@ -233,6 +235,73 @@ def test_low_noise_prompt_exposes_only_metered_native_action_schema(tmp_path: Pa
     guidance = "\n".join(str(item) for item in remote_user["tool_guidance"])
     assert "Remote shell, Python, and scanner actions" not in guidance
     assert "remote target was explicitly authorized" in guidance
+
+
+@pytest.mark.parametrize("mode", ["observe", "low-noise"])
+def test_initialized_brief_prompt_lists_only_passive_actions(tmp_path: Path, mode: str) -> None:
+    brief_path = tmp_path / "brief.yaml"
+    target = "http://127.0.0.1:8765"
+    cli.main(
+        [
+            "init",
+            target,
+            "--brief",
+            str(brief_path),
+            "--env-file",
+            str(tmp_path / ".env"),
+            "--description",
+            "Review the staging pages.",
+        ]
+    )
+    brief = load_engagement_brief(brief_path)
+    assert brief.roe.no_destructive_actions
+    messages = _build_messages(
+        brief=brief,
+        brief_path=brief_path,
+        target_url=target,
+        state=AgentState(primitives={"sql_injection": 2}),
+        route=_route(),
+        settings=AIWebAgentSettings(traffic_policy_mode=mode),
+        recovery_context={"objective": {"instruction": "run_command"}},
+        knowledge_pack_metadata={"description": "validate_poc"},
+    )
+    user = json.loads(messages[1]["content"])
+    assert set(user["action_schema"]) == {"http_request", "run_probe", "final"}
+    assert {entry["name"] for entry in user["available_probes"]} == {"surface_map", "secret_sweep"}
+    assert set(user["action_schema"]["http_request"]) == {"action", "method", "path"}
+    for forbidden in ("validate_poc", "run_python", "run_command", "dom_execution", "POST", "curl"):
+        assert forbidden not in str(messages)
+
+
+@pytest.mark.parametrize("lab", ["ravage-forgeops-box", "ravage-node-market-box"])
+@pytest.mark.parametrize("source_visible", [False, True])
+def test_shipped_passive_briefs_expose_structured_rules(lab: str, *, source_visible: bool) -> None:
+    brief_path = Path(__file__).resolve().parents[3] / "examples" / "labs" / lab / "brief.yaml"
+    brief = load_engagement_brief(brief_path)
+    description, rules = brief.context["description"], brief.context["rules"]
+    assert isinstance(description, str) and description
+    assert isinstance(rules, list) and rules
+    state = AgentState()
+    if source_visible:
+        state.surface["source_context"] = {"snapshot_id": "test-snapshot"}
+    messages = _build_messages(
+        brief=brief,
+        brief_path=brief_path,
+        target_url=brief.scope.in_scope[0],
+        state=state,
+        settings=AIWebAgentSettings(allow_source_to_model=source_visible),
+        route=_route(),
+        source_context_observation={"operation": "excerpt"} if source_visible else None,
+    )
+    content = messages[1]["content"]
+    prompt = json.loads(content)
+    assert prompt["scope"] == brief.scope.model_dump(mode="json")
+    assert prompt["roe"] == brief.roe.model_dump(mode="json")
+    assert prompt["budget"] == brief.budget.model_dump(mode="json")
+    assert "description" not in prompt and "rules" not in prompt
+    assert description not in content
+    assert all(str(rule) not in content for rule in rules)
+    assert "SSRF probes may target" not in content
 
 
 def test_ordinary_objective_allows_final_only_after_assessment_tasks_close() -> None:

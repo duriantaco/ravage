@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+from pentest_schemas import Scope
 from ravage.agent_core.ai_agent import (
     AIWebAgentSettings,
     ChatMessage,
@@ -21,6 +22,7 @@ from ravage.agent_core.autonomous_graph.model_bridge import GraphModelEndpoint
 from ravage.agent_core.autonomous_graph.models import GraphObjective
 from ravage.agent_core.autonomous_graph.operational_profile import (
     GraphOperationalProfileName,
+    graph_operational_profile,
 )
 from ravage.agent_core.autonomous_graph.remote_production import (
     RemoteGraphProductionError,
@@ -28,6 +30,8 @@ from ravage.agent_core.autonomous_graph.remote_production import (
 )
 from ravage.agent_core.autonomous_graph.run_store import ActionLifecycle, RunStore
 from ravage.agent_core.autonomous_graph.scoped_http import (
+    ScopedGraphHttpExecutor,
+    ScopedHttpError,
     ScopedHttpTransportRequest,
     ScopedHttpTransportResponse,
 )
@@ -163,7 +167,7 @@ def _route() -> ResolvedModelRoute:
     )
 
 
-def _write_brief(path: Path) -> None:
+def _write_brief(path: Path, *, no_destructive_actions: bool = True) -> None:
     path.write_text(
         f"""
 engagement_id: "{ENGAGEMENT_ID}"
@@ -173,7 +177,7 @@ scope:
   out_of_scope: []
 roe:
   max_rps: 5
-  no_destructive_actions: true
+  no_destructive_actions: {str(no_destructive_actions).lower()}
   data_handling: "placeholders_only"
 objectives:
   - "web_application_assessment"
@@ -195,13 +199,33 @@ def _settings(tmp_path: Path, client: RemoteFixtureClient) -> AIWebAgentSettings
     )
 
 
+def test_restricted_graph_rejects_custom_transport_before_dispatch(tmp_path: Path) -> None:
+    policy = TrafficPolicyController.open(
+        tmp_path / "traffic-policy.json",
+        target_url=TARGET_URL,
+        config=TrafficPolicyConfig(no_destructive_actions=True),
+    )
+    transport = RecordingTransport()
+    with pytest.raises(ScopedHttpError, match="no_destructive_actions"):
+        ScopedGraphHttpExecutor(
+            target_url=TARGET_URL,
+            scope=Scope(in_scope=[TARGET_URL], out_of_scope=[]),
+            allow_remote_target=True,
+            profile=graph_operational_profile("low-noise", roe_max_rps=1, max_total_requests=1),
+            traffic_policy=policy,
+            transport=transport,
+        )
+    assert transport.calls == []
+    assert policy.snapshot().physical_request_count == 0
+
+
 def test_remote_route_executes_only_scoped_http_and_persists_receipts(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
     workspace = tmp_path / "workspace"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     client = RemoteFixtureClient()
     monkeypatch.setattr(
         remote_production,
@@ -272,7 +296,7 @@ def test_remote_success_receipt_failure_emits_epoch_scoped_error_receipt(
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
     workspace = tmp_path / "workspace"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     client = RemoteFixtureClient()
     monkeypatch.setattr(
         remote_production,
@@ -317,7 +341,7 @@ def test_terminal_remote_graph_resumes_without_replaying_target_request(
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
     workspace = tmp_path / "workspace"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     client = RemoteFixtureClient()
     monkeypatch.setattr(
         remote_production,
@@ -368,7 +392,7 @@ def test_remote_resume_rejects_changed_declared_transport_identity(
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
     workspace = tmp_path / "workspace"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     client = RemoteFixtureClient()
     monkeypatch.setattr(
         remote_production,
@@ -598,7 +622,7 @@ def test_remote_graph_defaults_to_one_specialist_without_cost_reservations(
     tmp_path: Path,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     coordinator_client = RemoteFixtureClient()
     specialist_client = RemoteFixtureClient()
     monkeypatch.setattr(

@@ -17,13 +17,29 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+ACTIVE_BRIEF_YAML = BRIEF_YAML.replace(
+    "no_destructive_actions: true", "no_destructive_actions: false"
+)
+
+
 class _SqlDocumentationClient:
     def get(self, _url: str) -> object:
         return SimpleNamespace(body="SQL documentation and query examples")
 
 
+def test_restricted_brief_blocks_dast_before_recon(tmp_path: Path) -> None:
+    runtime = FakeToolRuntime({})
+    with pytest.raises(ValueError, match="no_destructive_actions"):
+        run_dast_scan(
+            brief_path=_write_brief(tmp_path),
+            target_url="http://127.0.0.1:8765",
+            settings=DastScanSettings(tool_runtime=runtime, tool_recon=True),
+        )
+    assert runtime.calls == []
+
+
 def test_dast_scan_confirms_sqli_and_writes_report(tmp_path: Path) -> None:
-    brief_path = _write_brief(tmp_path)
+    brief_path = _write_brief(tmp_path, ACTIVE_BRIEF_YAML)
     db_path = tmp_path / "audit.db"
     report_path = tmp_path / "report.json"
     stdout = StringIO()
@@ -100,7 +116,7 @@ def test_dast_scan_refuses_remote_targets_by_default(tmp_path: Path) -> None:
 def test_dast_scan_does_not_confirm_generic_sql_text_without_a_differential(
     tmp_path: Path,
 ) -> None:
-    brief_path = _write_brief(tmp_path)
+    brief_path = _write_brief(tmp_path, ACTIVE_BRIEF_YAML)
     report_path = tmp_path / "report.json"
 
     run_dast_scan(
@@ -132,7 +148,7 @@ def test_dast_scan_blocks_missing_required_capability(
     monkeypatch.setattr("ravage.tool_capabilities.shutil.which", lambda _binary: None)
     brief_path = _write_brief(
         tmp_path,
-        BRIEF_YAML.replace(
+        ACTIVE_BRIEF_YAML.replace(
             "budget:",
             "context:\n  required_capabilities:\n    - port_scan\nbudget:",
         ),
@@ -170,7 +186,7 @@ def test_dast_scan_allow_degraded_continues_with_missing_required_capability(
     monkeypatch.setattr("ravage.tool_capabilities.shutil.which", lambda _binary: None)
     brief_path = _write_brief(
         tmp_path,
-        BRIEF_YAML.replace(
+        ACTIVE_BRIEF_YAML.replace(
             "budget:",
             "context:\n  required_capabilities:\n    - port_scan\nbudget:",
         ),
@@ -209,7 +225,7 @@ def test_dast_scan_runs_optional_local_tool_recon(
         "ravage.tool_capabilities.shutil.which",
         lambda binary: f"/usr/bin/{binary}",
     )
-    brief_path = _write_brief(tmp_path)
+    brief_path = _write_brief(tmp_path, ACTIVE_BRIEF_YAML)
     fake_tools = FakeToolRuntime(_tool_results(("nmap", "whatweb", "katana", "ffuf")))
 
     run_dast_scan(
@@ -238,7 +254,7 @@ def test_dast_scan_runs_optional_local_tool_recon(
 def test_dast_scan_resume_uses_prior_run_to_avoid_repeating_tested_probe(
     tmp_path: Path,
 ) -> None:
-    brief_path = _write_brief(tmp_path)
+    brief_path = _write_brief(tmp_path, ACTIVE_BRIEF_YAML)
     run_dir = tmp_path / "run"
     workspace_dir = run_dir / "workspace"
     first_settings = DastScanSettings(

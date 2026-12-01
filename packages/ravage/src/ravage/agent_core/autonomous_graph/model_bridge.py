@@ -27,6 +27,14 @@ from ravage.agent_core.autonomous_graph.provider_continuity import (
     classify_provider_failure,
 )
 from ravage.agent_core.autonomous_graph.worker import GraphModelReply
+from ravage.agent_core.tool_schemas import (
+    graph_worker_tool_schemas,
+    tool_call_to_graph_action_dict,
+)
+from ravage.model_core.client import (
+    callable_accepts_kwarg,
+    client_supports_native_tools,
+)
 from ravage.model_core.providers import (
     ResolvedModelRoute,
     load_model_registry,
@@ -36,7 +44,7 @@ from ravage.model_core.providers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
     from typing import Any
     from uuid import UUID
 
@@ -163,6 +171,11 @@ class AccountedGraphModel:
         record_event: GraphEventRecorder | None = None,
         redact_reply: Callable[[str], str] | None = None,
         sanitize_reply: Callable[[str], str] | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | Mapping[str, Any] | None = "auto",
+        enable_native_tools: bool = True,
+        flag_objective: bool = True,
+        allowed_tools: Sequence[str] | None = None,
     ) -> None:
         self.client = client
         self.route = route
@@ -172,6 +185,23 @@ class AccountedGraphModel:
         self.record_event = record_event
         self.redact_reply = redact_reply
         self.sanitize_reply = sanitize_reply
+        self.enable_native_tools = enable_native_tools
+        self.flag_objective = flag_objective
+        self.allowed_tools = tuple(allowed_tools) if allowed_tools is not None else None
+        self.tools: Sequence[Mapping[str, Any]] | None = (
+            tools
+            if tools is not None
+            else (
+                graph_worker_tool_schemas(
+                    flag_objective=flag_objective,
+                    authenticated=redact_reply is not None,
+                    allowed_tools=self.allowed_tools,
+                )
+                if enable_native_tools
+                else None
+            )
+        )
+        self.tool_choice = tool_choice if self.tools else None
 
     async def __call__(
         self,
@@ -202,6 +232,8 @@ class AccountedGraphModel:
                     route_instructions=self.route_instructions,
                 ),
                 route=self.route,
+                tools=self.tools if self.enable_native_tools else None,
+                tool_choice=self.tool_choice if self.enable_native_tools else None,
             )
             _require_accountable_reply(
                 route=self.route,
@@ -249,11 +281,12 @@ class AccountedGraphModel:
             cost_usd=reply.cost_usd,
         )
         self._record_event("autonomous_graph_model_reply_received", reply_payload)
-        artifact_content = self.redact_reply(reply.content) if self.redact_reply else reply.content
-        protocol_content = reply.content
+        raw_content = _reply_protocol_content(reply)
+        artifact_content = self.redact_reply(raw_content) if self.redact_reply else raw_content
+        protocol_content = raw_content
         if self.sanitize_reply is not None:
             try:
-                protocol_content = self.sanitize_reply(reply.content)
+                protocol_content = self.sanitize_reply(raw_content)
             except Exception:  # noqa: BLE001 - worker owns invalid-action handling.
                 protocol_content = artifact_content
         return GraphModelReply(
@@ -271,7 +304,7 @@ class AccountedGraphModel:
 class AccountedGraphModelPortfolio:
     """Use one route at a time and request at most one accounted continuity hop."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - route dependencies are explicit.
         self,
         *,
         endpoints: tuple[GraphModelEndpoint, ...],
@@ -281,6 +314,9 @@ class AccountedGraphModelPortfolio:
         record_event: GraphEventRecorder | None = None,
         redact_reply: Callable[[str], str] | None = None,
         sanitize_reply: Callable[[str], str] | None = None,
+        enable_native_tools: bool = True,
+        flag_objective: bool = True,
+        allowed_tools: Sequence[str] | None = None,
     ) -> None:
         if not endpoints:
             raise ValueError("graph model portfolio requires at least one endpoint")
@@ -288,6 +324,9 @@ class AccountedGraphModelPortfolio:
         self.audit = audit
         self.engagement_id = engagement_id
         self.route_instructions = route_instructions
+        self.enable_native_tools = enable_native_tools
+        self.flag_objective = flag_objective
+        self.allowed_tools = tuple(allowed_tools) if allowed_tools is not None else None
         self._active_index = 0
         self._continuity_hops = 0
         self._lock = asyncio.Lock()
@@ -302,6 +341,9 @@ class AccountedGraphModelPortfolio:
                 record_event=record_event,
                 redact_reply=redact_reply,
                 sanitize_reply=sanitize_reply,
+                enable_native_tools=enable_native_tools,
+                flag_objective=flag_objective,
+                allowed_tools=self.allowed_tools,
             )
             for endpoint in endpoints
         )
@@ -364,7 +406,7 @@ def graph_role_model_policy_key(role: GraphAgentRole) -> str:
     return f"role-model:{role.value}"
 
 
-def accounted_graph_role_model_policies(
+def accounted_graph_role_model_policies(  # noqa: PLR0913 - route dependencies are explicit.
     *,
     endpoints: tuple[GraphModelEndpoint, ...],
     audit: GraphModelAudit,
@@ -373,6 +415,9 @@ def accounted_graph_role_model_policies(
     record_event: GraphEventRecorder | None = None,
     redact_reply: Callable[[str], str] | None = None,
     sanitize_reply: Callable[[str], str] | None = None,
+    enable_native_tools: bool = True,
+    flag_objective: bool = True,
+    allowed_tools: Sequence[str] | None = None,
 ) -> dict[str, AccountedGraphModelPortfolio]:
     """Build independent, role-addressable portfolios outside graph state."""
     if not endpoints:
@@ -387,6 +432,9 @@ def accounted_graph_role_model_policies(
             record_event=record_event,
             redact_reply=redact_reply,
             sanitize_reply=sanitize_reply,
+            enable_native_tools=enable_native_tools,
+            flag_objective=flag_objective,
+            allowed_tools=allowed_tools,
         )
     return policies
 
@@ -579,7 +627,10 @@ def _complete_model(
     *,
     messages: list[dict[str, str]],
     route: ResolvedModelRoute,
+    tools: Sequence[Mapping[str, Any]] | None = None,
+    tool_choice: str | Mapping[str, Any] | None = None,
 ) -> ModelReply:
+    allow_tools = bool(tools) and client_supports_native_tools(client)
     complete = getattr(client, "complete", None)
     if callable(complete):
         chat_messages = [
@@ -589,15 +640,33 @@ def _complete_model(
             )
             for message in messages
         ]
-        reply = complete(messages=chat_messages, route=route)
+        kwargs: dict[str, Any] = {"messages": chat_messages, "route": route}
+        if allow_tools and callable_accepts_kwarg(complete, "tools"):
+            kwargs["tools"] = tools
+            if tool_choice is not None and callable_accepts_kwarg(complete, "tool_choice"):
+                kwargs["tool_choice"] = tool_choice
+        reply = complete(**kwargs)
     else:
         chat = getattr(client, "chat", None)
         if not callable(chat):
             raise TypeError("model client must define complete(...) or chat(...)")
-        reply = chat(messages)
+        chat_kwargs: dict[str, Any] = {}
+        if allow_tools and callable_accepts_kwarg(chat, "tools"):
+            chat_kwargs["tools"] = tools
+            if tool_choice is not None and callable_accepts_kwarg(chat, "tool_choice"):
+                chat_kwargs["tool_choice"] = tool_choice
+        reply = chat(messages, **chat_kwargs)
     if not isinstance(reply, ModelReply):
         raise TypeError("model client must return ModelReply")
     return reply
+
+
+def _reply_protocol_content(reply: ModelReply) -> str:
+    """Prefer native ``reply.tool_calls[0]`` and fall back to ``reply.content``."""
+    if reply.tool_calls:
+        normalized = tool_call_to_graph_action_dict(reply.tool_calls[0])
+        return json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+    return reply.content
 
 
 def _require_accountable_reply(

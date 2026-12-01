@@ -497,6 +497,151 @@ def test_memory_gc_size_cap_purges_nonpromoted_but_keeps_promoted(tmp_path: Path
     assert tombstones == PURGED_NOISE_ROWS
 
 
+@pytest.mark.parametrize("vacuum", [True, False])
+def test_memory_gc_positive_cap_reclaims_only_needed_pages(tmp_path: Path, vacuum: bool) -> None:
+    db_path = tmp_path / "memory.db"
+    store = MemoryStore(db_path)
+    limit_bytes = 1024 * 1024
+    settings = MemoryGcSettings(max_db_size_mb=1, vacuum=vacuum)
+    try:
+        promoted = store.add_item(
+            MemoryItem.new(type="lesson", status="promoted", summary="Keep")
+        )
+        text = "example " * 70_000
+        first = store.add_item(MemoryItem.new(type="lesson", summary="Older", retrieval_text=text))
+        assert db_path.stat().st_size < limit_bytes
+        assert store.gc(settings).purged == 0
+
+        second = store.add_item(MemoryItem.new(type="lesson", summary="Newer", retrieval_text=text))
+        assert db_path.stat().st_size > limit_bytes
+        assert store.gc(settings).purged == 1
+        assert store.get_item(first) is None
+        assert store.get_item(second) is not None
+        assert store.get_item(promoted) is not None
+        if vacuum:
+            assert db_path.stat().st_size <= limit_bytes
+        assert store.gc(settings).purged == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("legacy_orphans", [False, True])
+@pytest.mark.parametrize("vacuum", [False, True])
+def test_memory_gc_usage_pressure_preserves_candidates_and_accounts_for_rows(
+    tmp_path: Path, legacy_orphans: bool, vacuum: bool
+) -> None:
+    db_path = tmp_path / "memory.db"
+    store = MemoryStore(db_path)
+    limit = 1024 * 1024
+    usage_count = 40
+    try:
+        unrelated = store.add_item(MemoryItem.new(type="lesson", summary="Unrelated"))
+        promoted = store.add_item(
+            MemoryItem.new(type="lesson", summary="Promoted", status="promoted")
+        )
+        used = store.add_item(MemoryItem.new(type="lesson", summary="Used"))
+        expected_counts: dict[tuple[str, str], int] = {}
+        for index in range(usage_count):
+            memory_id = used if index % 2 else promoted
+            if legacy_orphans and index % 2:
+                memory_id = "previously-purged"
+            model = f"model-{index % 3}"
+            key = (memory_id, model)
+            expected_counts[key] = expected_counts.get(key, 0) + 1
+            store.record_usage(
+                memory_id=memory_id,
+                run_id="fixture",
+                phase="retrieval",
+                status="injected",
+                evidence={"body": "fixture " * 4096},
+                consumer_model=model,
+            )
+
+        assert db_path.stat().st_size > limit
+        result = store.gc(MemoryGcSettings(max_db_size_mb=1, vacuum=vacuum))
+        assert result.purged == 0
+        assert result.size_cap_met is True
+        assert result.usage_rows_purged == (usage_count // 2 if legacy_orphans else 0)
+        if legacy_orphans:
+            assert result.usage_rows_compacted == 0
+        else:
+            assert 0 < result.usage_rows_compacted < usage_count
+        if vacuum:
+            assert db_path.stat().st_size <= limit
+    finally:
+        store.close()
+
+    store = MemoryStore(db_path)
+    try:
+        assert store.get_item(unrelated) and store.get_item(used) and store.get_item(promoted)
+        used_bytes = store._conn.execute(  # noqa: SLF001
+            """SELECT (page_count - freelist_count) * page_size
+               FROM pragma_page_count, pragma_freelist_count, pragma_page_size"""
+        ).fetchone()[0]
+        assert result.used_db_bytes == used_bytes <= limit
+        actual = store._conn.execute(  # noqa: SLF001
+            """SELECT memory_id, consumer_model, SUM(n) FROM (
+                   SELECT memory_id, consumer_model, 1 AS n FROM memory_usage
+                   UNION ALL SELECT memory_id, consumer_model, count AS n FROM memory_usage_rollups
+               ) GROUP BY memory_id, consumer_model"""
+        )
+        assert {(mid, model): count for mid, model, count in actual} == {
+            key: count for key, count in expected_counts.items() if key[0] != "previously-purged"
+        }
+        repeated = store.gc(MemoryGcSettings(max_db_size_mb=1, vacuum=vacuum))
+        assert repeated.usage_rows_compacted == repeated.purged == 0
+    finally:
+        store.close()
+
+
+def test_memory_gc_reports_protected_records_over_positive_cap(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "memory.db")
+    try:
+        protected = store.add_item(
+            MemoryItem.new(
+                type="lesson", status="promoted", summary="Keep", retrieval_text="fixture " * 140_000
+            )
+        )
+        result = store.gc(MemoryGcSettings(max_db_size_mb=1))
+        assert result.purged == 0
+        assert result.size_cap_met is False
+        assert result.used_db_bytes == store.path.stat().st_size > 1024 * 1024
+        assert store.get_item(protected) is not None
+    finally:
+        store.close()
+
+
+def test_memory_gc_rolls_back_orphan_cleanup_compaction_and_eviction(tmp_path: Path) -> None:
+    db_path = tmp_path / "memory.db"
+    store = MemoryStore(db_path)
+    try:
+        memory_id = store.add_item(MemoryItem.new(type="lesson", summary="Candidate"))
+        for item in [memory_id, "legacy-orphan"]:
+            store.record_usage(memory_id=item, run_id="run", phase="fixture", status="used")
+        store._conn.execute(  # noqa: SLF001
+            """CREATE TRIGGER fail_eviction BEFORE DELETE ON memory_items BEGIN
+                   SELECT RAISE(ABORT, 'fixture abort');
+               END"""
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="fixture abort"):
+            store.gc(MemoryGcSettings(max_usage_rows=0, max_db_size_mb=0))
+    finally:
+        store.close()
+
+    store = MemoryStore(db_path)
+    try:
+        assert store.get_item(memory_id)
+        conn = store._conn  # noqa: SLF001 - verify the persisted transaction.
+        assert conn.execute("SELECT COUNT(*) FROM memory_tombstones").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM memory_usage_rollups").fetchone()[0] == 0
+        usage = conn.execute(
+            "SELECT memory_id FROM memory_usage ORDER BY id"
+        )
+        assert [row[0] for row in usage] == [memory_id, "legacy-orphan"]
+    finally:
+        store.close()
+
+
 def test_memory_model_provenance_is_exported_redacted(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path / "memory.db")
     try:

@@ -5,9 +5,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 
 from ravage.agent_core.agent_state import AgentState
-from ravage.agent_core.surface_graph import SurfaceOperation, SurfaceParameter
+from ravage.agent_core.surface_graph import SurfaceGraphState, SurfaceOperation, SurfaceParameter
+from ravage.agent_core.surface_graph_ingest import (
+    ApiSpecIngestSummary,
+    load_api_spec_into_surface,
+)
 from ravage.probe_suite_parts.result import ProbeRunResult
 
 SCAN_PLAN_SCHEMA = "ravage.scan-plan.v1"
@@ -50,6 +55,9 @@ BREADTH_SCAN_PROBES = (
     "captcha_form_state",
     "graphql_exploit",
     "idor_boundary",
+    "http2_framing",
+    "grpc_surface",
+    "websocket_frames",
 )
 
 DEPTH_SCAN_PROBES = (
@@ -64,6 +72,7 @@ DEPTH_SCAN_PROBES = (
     "sqli_auth_transition",
     "ssti_deferred_context_closure",
     "xss_filter_constraint",
+    "race_condition",
 )
 
 SCAN_PROBE_CATALOG = (
@@ -312,11 +321,43 @@ _SIGNAL_FACTS: dict[str, str] = {
 }
 
 
-def build_adaptive_scan_plan(
+def seed_scan_state_from_api_specs(  # noqa: PLR0913
+    state: AgentState,
+    *,
+    openapi_path: str | Path | None = None,
+    graphql_schema_path: str | Path | None = None,
+    target_url: str = "",
+    graphql_endpoint: str = "/graphql",
+    identity_alias: str = "anonymous",
+) -> ApiSpecIngestSummary:
+    """Seed an AgentState's surface graph and legacy surface from API spec files."""
+    if not isinstance(state, AgentState):
+        message = "state must be an AgentState"
+        raise TypeError(message)
+    effective_target = (
+        target_url
+        or state.surface_graph.target_origin
+        or str(state.surface.get("target_url") or state.surface.get("origin") or "")
+    )
+    return load_api_spec_into_surface(
+        state,
+        openapi_path=openapi_path,
+        graphql_schema_path=graphql_schema_path,
+        target_url=effective_target,
+        graphql_endpoint=graphql_endpoint,
+        identity_alias=identity_alias,
+    )
+
+
+def build_adaptive_scan_plan(  # noqa: PLR0913
     state: AgentState,
     *,
     prior_results: Sequence[ProbeRunResult] = (),
     catalog: Sequence[str] = SCAN_PROBE_CATALOG,
+    openapi_path: str | Path | None = None,
+    graphql_schema_path: str | Path | None = None,
+    target_url: str = "",
+    graphql_endpoint: str = "/graphql",
 ) -> ScanPlan:
     """Build a stable, breadth-before-depth plan without mutating inputs."""
     if not isinstance(state, AgentState):
@@ -325,7 +366,13 @@ def build_adaptive_scan_plan(
     normalized_catalog = _normalize_catalog(catalog)
     results = _trusted_results(prior_results)
     completed = frozenset(result.probe for result in results)
-    facts = _surface_facts(state)
+    facts = _surface_facts(
+        state,
+        openapi_path=openapi_path,
+        graphql_schema_path=graphql_schema_path,
+        target_url=target_url,
+        graphql_endpoint=graphql_endpoint,
+    )
     reasons = _selection_reasons(facts=facts, results=results)
     catalog_set = frozenset(normalized_catalog)
     applicable = set(reasons) & catalog_set
@@ -562,13 +609,41 @@ def _phase_for(probe: str) -> ScanPlanPhase:
     return _PHASE_BY_PROBE.get(probe, ScanPlanPhase.BREADTH)
 
 
-def _surface_facts(state: AgentState) -> frozenset[str]:
+def _surface_facts(
+    state: AgentState,
+    *,
+    openapi_path: str | Path | None = None,
+    graphql_schema_path: str | Path | None = None,
+    target_url: str = "",
+    graphql_endpoint: str = "/graphql",
+) -> frozenset[str]:
     facts: set[str] = set()
     operations = state.surface_graph.operations or {}
     for operation in sorted(operations.values(), key=lambda item: item.operation_id):
         if not operation.actionable:
             continue
         _facts_from_operation(facts, operation)
+    if openapi_path is not None or graphql_schema_path is not None:
+        effective_target = (
+            target_url
+            or state.surface_graph.target_origin
+            or str(state.surface.get("target_url") or state.surface.get("origin") or "")
+        )
+        if effective_target:
+            staged_graph = SurfaceGraphState.for_target(effective_target)
+            load_api_spec_into_surface(
+                staged_graph,
+                openapi_path=openapi_path,
+                graphql_schema_path=graphql_schema_path,
+                target_url=effective_target,
+                graphql_endpoint=graphql_endpoint,
+            )
+            for operation in sorted(
+                (staged_graph.operations or {}).values(),
+                key=lambda item: item.operation_id,
+            ):
+                if operation.actionable:
+                    _facts_from_operation(facts, operation)
     _facts_from_legacy_surface(facts, state.surface)
     _facts_from_signals(facts, state.signals)
     return frozenset(facts)
@@ -756,9 +831,11 @@ __all__ = [
     "SCAN_PLAN_SCHEMA",
     "SCAN_PROBE_CATALOG",
     "SCAN_PROBE_DEPENDENCIES",
+    "ApiSpecIngestSummary",
     "ScanPlan",
     "ScanPlanDecision",
     "ScanPlanPhase",
     "ScanPlanStatus",
     "build_adaptive_scan_plan",
+    "seed_scan_state_from_api_specs",
 ]

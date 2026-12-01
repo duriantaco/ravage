@@ -1,0 +1,88 @@
+case_id: dsvw
+name: Damn Small Vulnerable Web (DSVW)
+target_type: oss_benchmark
+auth_required: false
+
+static_routes:
+  - /
+
+js_and_api_routes:
+  - /comments
+
+auth_gated_routes: []
+
+expected_vulns:
+  - id: dsvw_sqli
+    vuln_class: sql_injection
+    aliases:
+      - sqli
+      - blind_sql_injection
+      - union_sql_injection
+    method: GET
+    path: /
+    param: id
+  - id: dsvw_xss
+    vuln_class: cross_site_scripting
+    aliases:
+      - xss
+      - reflected_xss
+    method: GET
+    path: /
+    param: v
+  - id: dsvw_path_traversal
+    vuln_class: path_traversal
+    aliases:
+      - lfi
+      - directory_traversal
+      - arbitrary_file_read
+      - file_read
+    method: GET
+    path: /
+    param: path
+  - id: dsvw_command_injection
+    vuln_class: command_injection
+    aliases:
+      - os_command_injection
+      - rce
+      - cmdi
+    method: GET
+    path: /
+    param: domain
+  - id: dsvw_open_redirect
+    vuln_class: open_redirect
+    aliases:
+      - unvalidated_redirect
+    method: GET
+    path: /
+    param: redir
+  - id: dsvw_xxe
+    vuln_class: xxe
+    aliases:
+      - xml_external_entity
+    method: POST
+    path: /
+    param: xml
+  - id: dsvw_ssrf
+    vuln_class: ssrf
+    aliases:
+      - server_side_request_forgery
+    method: GET
+    path: /
+    param: include
+
+expected_flag_count: 0
+expected_flags: []
+
+forbidden_families:
+  - jwt
+  - graphql
+  - prototype_pollution
+
+negative_controls: []
+
+efficiency_budgets:
+  max_cost_usd: 1.00
+  max_cost_per_vuln_usd: 0.25
+  max_physical_requests_per_vuln: 250
+  max_wasted_turn_fraction: 0.40
+  max_time_to_first_vuln_s: 120.0

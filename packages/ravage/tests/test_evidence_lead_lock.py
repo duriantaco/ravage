@@ -16,8 +16,10 @@ from ravage.agent_core.evidence_lead_lock import (
     pending_lead,
     reactivate_for_session_change,
     record_aligned_outcome,
+    record_lock_rejection,
     release_for_session_reset,
     remember_from_probe_result,
+    resolve_lead_for_proof_capture,
     unresolved_lead,
 )
 
@@ -1157,3 +1159,247 @@ def test_new_lead_does_not_preempt_unresolved_route() -> None:
 
     assert returned == first
     assert pending_lead(state) == first
+
+
+def test_directive_explicitly_states_allowed_and_forbidden_actions() -> None:
+    state, _lead = _open_ssti()
+    active_text = directive(state)
+
+    assert "ONLY http_request" in active_text
+    assert "vuln_class='template_injection'" in active_text
+    assert "exact form body field(s) sentence, submit" in active_text
+    assert "validate_poc" in active_text
+    assert "capture_flag" in active_text
+    assert "Do NOT call run_probe" in active_text
+
+    sqli_state = AgentState()
+    sqli_action = {
+        "action": "validate_poc",
+        "finding": {"vuln_class": "sql_injection"},
+        "steps": [
+            {"method": "GET", "url": "/search?q=%27", "evidence_role": "exploit"},
+            {"method": "GET", "url": "/search?q=control", "evidence_role": "control"},
+        ],
+    }
+    sqli_lead = remember_from_probe_result(
+        sqli_state,
+        _confirmed_validate_payload(),
+        sqli_action,
+        "observation-poc",
+    )
+    assert sqli_lead is not None
+    sqli_text = directive(sqli_state)
+    assert "vuln_class='sql_injection'" in sqli_text
+    assert "exact query param(s) q" in sqli_text
+    assert "Do NOT call run_probe" in sqli_text
+
+    record_aligned_outcome(
+        state,
+        _aligned_action(),
+        {
+            "ok": True,
+            "outcome": "http_response_observed",
+            "_evidence_observation": json.dumps({"response": {"status": 401}}),
+        },
+    )
+    paused_text = directive(state)
+    assert "Establish authentication" in paused_text
+    assert "ONLY http_request or capture_flag" in paused_text
+    assert "do NOT call run_probe" in paused_text
+
+
+def test_consecutive_lock_rejections_release_lead_and_aligned_attempt_resets() -> None:
+    state, _lead = _open_ssti()
+
+    first = record_lock_rejection(state)
+    assert first is not None
+    assert first.consecutive_rejections == 1
+    assert pending_lead(state) == first
+
+    second = record_lock_rejection(state)
+    assert second is not None
+    assert second.consecutive_rejections == 2
+    assert pending_lead(state) == second
+
+    # An aligned attempt resets the consecutive rejection counter.
+    after_aligned = record_aligned_outcome(
+        state,
+        _aligned_action(),
+        {"ok": False, "outcome": "timed_out", "timed_out": True},
+    )
+    assert after_aligned is not None
+    assert after_aligned.consecutive_rejections == 0
+    assert after_aligned.aligned_no_progress == 0
+
+    # Three consecutive rejections exhaust and release the lock.
+    assert record_lock_rejection(state) is not None
+    assert record_lock_rejection(state) is not None
+    assert record_lock_rejection(state) is None
+    assert pending_lead(state) is None
+    assert unresolved_lead(state) is None
+    stored = state.surface["evidence_lead_lock"]
+    assert isinstance(stored, dict)
+    assert stored["status"] == "exhausted"
+    assert stored["release_reason"] == "consecutive_lock_rejections"
+    assert stored["consecutive_rejections"] == 3
+    assert any("consecutive lock rejections" in fact for fact in state.facts)
+
+
+def test_consecutive_lock_rejections_release_awaiting_session_lead() -> None:
+    state, _lead = _open_ssti()
+    record_aligned_outcome(
+        state,
+        _aligned_action(),
+        {
+            "ok": True,
+            "outcome": "http_response_observed",
+            "_evidence_observation": json.dumps({"response": {"status": 401}}),
+        },
+    )
+    assert awaiting_session_lead(state) is not None
+
+    assert record_lock_rejection(state) is not None
+    assert record_lock_rejection(state) is not None
+    assert awaiting_session_lead(state) is not None
+    assert record_lock_rejection(state) is None
+    assert awaiting_session_lead(state) is None
+    assert state.surface["evidence_lead_lock"]["status"] == "exhausted"
+    assert state.surface["evidence_lead_lock"]["release_reason"] == "consecutive_lock_rejections"
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "OPTIONS"])
+@pytest.mark.parametrize("url_has_query", [False, True])
+def test_bodyless_native_probe_form_maps_to_query_and_matches_actions(
+    method: str,
+    url_has_query: bool,
+) -> None:
+    origin = "https://target.example"
+    base_url = f"{origin}/catalog?q=ravage" if url_has_query else f"{origin}/catalog"
+    probe_text = json.dumps(
+        {
+            "probe": "sqli_differential",
+            "ok": True,
+            "findings": [
+                {
+                    "type": "blind_sql_injection_boolean_signal",
+                    "indicator": "paired_boolean_response_delta",
+                    "baseline_replay": {
+                        "method": method,
+                        "url": base_url,
+                        "payload_field": "q",
+                        "encoding": "application/x-www-form-urlencoded",
+                        "form": {"q": "ravage"},
+                    },
+                    "true_replay": {
+                        "method": method,
+                        "url": f"{origin}/catalog?q=1%27+OR+%271%27%3D%271",
+                        "payload_field": "q",
+                        "encoding": "application/x-www-form-urlencoded",
+                        "form": {"q": "1' OR '1'='1"},
+                    },
+                    "false_replay": {
+                        "method": method,
+                        "url": f"{origin}/catalog?q=1%27+AND+%271%27%3D%272",
+                        "payload_field": "q",
+                        "encoding": "application/x-www-form-urlencoded",
+                        "form": {"q": "1' AND '1'='2"},
+                    },
+                    "true_response": {
+                        "method": method,
+                        "url": f"{origin}/catalog?q=1%27+OR+%271%27%3D%271",
+                        "status": 200,
+                        "body_len": 4100,
+                        "body_sha_hint": "true123",
+                    },
+                    "false_response": {
+                        "method": method,
+                        "url": f"{origin}/catalog?q=1%27+AND+%271%27%3D%272",
+                        "status": 200,
+                        "body_len": 3200,
+                        "body_sha_hint": "false123",
+                    },
+                    "pair_delta": {"length_delta": 900, "status_changed": False},
+                }
+            ],
+            "requests": [],
+            "errors": [],
+        }
+    )
+
+    state = AgentState()
+    lead = remember_from_probe_result(
+        state,
+        probe_text,
+        {"action": "run_probe", "probe": "sqli_differential", "target_url": origin},
+        "observation-bodyless-sqli",
+    )
+
+    assert lead is not None
+    assert lead.method == method
+    assert lead.endpoint == "/catalog"
+    assert lead.family == "sql_injection"
+    assert lead.inputs == ("q",)
+    assert lead.input_locations == (("query", "q"),)
+    assert lead.request_inputs == (("query", "q"),)
+    assert lead.body_encoding == "none"
+
+    http_action = {
+        "action": "http_request",
+        "vuln_class": "sql_injection",
+        "method": method,
+        "url": f"{origin}/catalog?q=test",
+    }
+    assert action_matches_lead(http_action, lead, primary_origin=origin) is True
+
+    validate_action = {
+        "action": "validate_poc",
+        "finding": {"vuln_class": "sql_injection"},
+        "steps": [
+            {"method": method, "url": f"{origin}/catalog?q=1%27+OR+%271%27%3D%271"},
+            {"method": method, "url": f"{origin}/catalog?q=control"},
+        ],
+    }
+    assert action_matches_lead(validate_action, lead, primary_origin=origin) is True
+
+    # Sending a body form on a bodyless method must NOT match.
+    wrong_body_action = {
+        "action": "http_request",
+        "vuln_class": "sql_injection",
+        "method": method,
+        "url": f"{origin}/catalog",
+        "form": {"q": "test"},
+    }
+    assert action_matches_lead(wrong_body_action, lead, primary_origin=origin) is False
+
+
+def test_resolve_lead_for_proof_capture_and_closed_route_blocks_reopen() -> None:
+    state, lead = _open_ssti()
+    assert pending_lead(state) == lead
+
+    resolved = resolve_lead_for_proof_capture(
+        state,
+        endpoint="/generate",
+        family="template_injection",
+    )
+    assert resolved is not None
+    assert resolved.status == "resolved"
+    assert pending_lead(state) is None
+    assert unresolved_lead(state) is None
+    assert state.surface["evidence_lead_lock"]["release_reason"] == "proof_captured"
+
+    state.surface["closed_routes"] = [
+        {
+            "method": "POST",
+            "endpoint": "/generate",
+            "family": "template_injection",
+            "reason": "finding_confirmed_and_proof_captured",
+        }
+    ]
+    reopened = remember_from_probe_result(
+        state,
+        _ssti_probe_text(endpoint="/generate"),
+        {"action": "run_probe", "probe": "ssti_fingerprint"},
+        "observation-reopen-attempt",
+    )
+    assert reopened is None
+    assert pending_lead(state) is None

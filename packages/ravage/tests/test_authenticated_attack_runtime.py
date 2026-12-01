@@ -1018,8 +1018,8 @@ def test_authenticated_runtime_does_not_construct_a_process_or_docker_lane(
         tool_runtime_mode="docker",
     )
     try:
-        runtime = _make_tool_runtime(settings, _brief(), target_url="https://target.example/")
-        shared = make_shared_tool_runtime(settings, _brief())
+        runtime = _make_tool_runtime(settings, _brief(no_destructive_actions=False), target_url="https://target.example/")
+        shared = make_shared_tool_runtime(settings, _brief(no_destructive_actions=False))
     finally:
         owner.close()
 
@@ -1052,7 +1052,7 @@ def test_default_and_auto_process_runtime_never_fall_back_to_host(
     )
     settings = AIWebAgentSettings(tool_runtime_mode=runtime_mode)
 
-    runtime = _make_tool_runtime(settings, _brief(), target_url=_TARGET)
+    runtime = _make_tool_runtime(settings, _brief(no_destructive_actions=False), target_url=_TARGET)
 
     assert runtime is sentinel
     assert observed
@@ -1242,7 +1242,8 @@ def test_authenticated_model_reply_never_persists_contextual_identity_proof(
     brief = EngagementBrief(
         engagement_id=uuid4(),
         scope=Scope(in_scope=[_TARGET]),
-        roe=RulesOfEngagement(max_rps=5),
+        # This fixture submits credentials to a separate, discovered form action.
+        roe=RulesOfEngagement(max_rps=5, no_destructive_actions=False),
         objectives=["capture_flag"],
         budget=Budget(max_cost_usd=1.0, max_runtime_min=5),
         authentication=_form_config(),
@@ -1341,7 +1342,8 @@ def test_authenticated_run_error_report_never_persists_secret_details(
     brief = EngagementBrief(
         engagement_id=uuid4(),
         scope=Scope(in_scope=[_TARGET]),
-        roe=RulesOfEngagement(max_rps=5),
+        # This fixture submits credentials to a separate, discovered form action.
+        roe=RulesOfEngagement(max_rps=5, no_destructive_actions=False),
         objectives=["web_application_assessment"],
         budget=Budget(max_cost_usd=1.0, max_runtime_min=5),
         authentication=_form_config(),
@@ -1786,7 +1788,7 @@ def test_authenticated_prompt_exposes_only_managed_http_lanes(
     state = AgentState(tasks=[{"id": "surface-map", "status": "pending"}])
     try:
         messages = _build_messages(
-            brief=_brief(),
+            brief=_brief(no_destructive_actions=False),
             brief_path=brief_path,
             target_url=_TARGET,
             state=state,
@@ -1798,7 +1800,7 @@ def test_authenticated_prompt_exposes_only_managed_http_lanes(
 
     system = messages[0]["content"]
     user = json.loads(messages[1]["content"])
-    assert "managed HTTP probe or managed PoC replay" in system
+    assert "managed HTTP probe or managed verification replay" in system
     assert "run_command" not in user["action_schema"]
     assert "run_python" not in user["action_schema"]
     assert user["managed_http_identity"] == {
@@ -1847,7 +1849,21 @@ def test_authenticated_prompt_exposes_only_managed_http_lanes(
         },
         {
             "name": "dom_execution",
-            "reason": ("requires an external process that cannot receive managed credentials"),
+            "reason": "requires Playwright browser backend for scoped credential forwarding",
+        },
+        {
+            "name": "http2_framing",
+            "reason": (
+                "raw TLS/HTTP/2 socket transport cannot traverse the managed identity owner or "
+                "preserve its credentials and refresh semantics"
+            ),
+        },
+        {
+            "name": "websocket_frames",
+            "reason": (
+                "raw WebSocket transport cannot traverse the managed identity owner or "
+                "preserve its credentials and refresh semantics"
+            ),
         },
     ]
 
@@ -1886,11 +1902,105 @@ def test_base_and_frontier_resume_reject_identity_mixing(
         owner.close()
 
 
-def _brief() -> EngagementBrief:
+def test_build_authenticated_attack_runtime_unifies_custom_interactive_redactor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ravage.auth.interactive_flows import InteractiveAuthOptions
+
+    custom_redactor = AuthArtifactRedactor()
+    refresh_config = AuthenticationConfig(
+        identities=[
+            AuthIdentity(
+                alias="svc",
+                roles=["api"],
+                flow=AuthFlow(
+                    kind="bearer",
+                    refresh_endpoint=AuthEndpoint(url=f"{_TARGET}oauth/token", scope="target"),
+                    secret_refs={"refresh_token": SecretReference(key="INIT_REFRESH")},
+                ),
+                health_check=_health_check(),
+            )
+        ]
+    )
+
+    class _RefreshRuntimeSession(_RuntimeSession):
+        def fork(
+            self,
+            *,
+            timeout_seconds: int | None = None,
+            inherit_identity: bool | None = None,
+            max_body_bytes: int | None = None,
+        ) -> ProbeSession:
+            del inherit_identity
+            forked = _RefreshRuntimeSession(
+                self.target_url,
+                timeout_seconds=self.timeout_seconds if timeout_seconds is None else timeout_seconds,
+                traffic_policy=self.traffic_policy,
+                max_body_bytes=self.max_body_bytes if max_body_bytes is None else max_body_bytes,
+            )
+            forked.default_headers.update(self.default_headers)
+            return forked
+
+        def post_form(
+            self,
+            url: str,
+            fields: dict[str, str],
+            *,
+            headers: dict[str, str] | None = None,
+        ) -> ProbeResponse:
+            del fields, headers
+            absolute = self.absolute(url)
+            if absolute.endswith("/oauth/token"):
+                return self._response(
+                    "POST",
+                    absolute,
+                    status=200,
+                    body=json.dumps(
+                        {
+                            "access_token": _TOKEN,
+                            "refresh_token": "rotated-refresh-token-99999",
+                        }
+                    ),
+                )
+            return super().post_form(url, {}, headers=None)
+
+    _RefreshRuntimeSession.backend = _Backend()
+    monkeypatch.setattr(auth_runtime, "ProbeSession", _RefreshRuntimeSession)
+
+    owner = build_authenticated_attack_runtime(
+        config=refresh_config,
+        target_url=_TARGET,
+        identity="svc",
+        timeout_seconds=5,
+        allow_remote_target=False,
+        in_scope=(_TARGET,),
+        out_of_scope=(),
+        max_rps=5,
+        secret_resolver=MappingSecretResolver(
+            {"INIT_REFRESH": "initial-refresh-secret-11111"},
+            provider="environment",
+        ),
+        interactive_options=InteractiveAuthOptions(redactor=custom_redactor),
+    )
+    try:
+        # Both owner and custom_redactor share one unified redaction registry:
+        # configured secrets, session tokens, and rotated refresh tokens are all redacted.
+        assert owner.contains_secret("initial-refresh-secret-11111")
+        assert owner.contains_secret("rotated-refresh-token-99999")
+        assert owner.contains_secret(_TOKEN)
+        assert custom_redactor.contains_secret("initial-refresh-secret-11111")
+        assert custom_redactor.contains_secret("rotated-refresh-token-99999")
+        assert custom_redactor.contains_secret(_TOKEN)
+        assert owner.redact_text("ref=rotated-refresh-token-99999") == "ref=[REDACTED]"
+    finally:
+        owner.close()
+
+
+def _brief(*, no_destructive_actions: bool = True) -> EngagementBrief:
     return EngagementBrief(
         engagement_id=UUID("00000000-0000-4000-8000-000000000001"),
         scope=Scope(in_scope=[_TARGET]),
-        roe=RulesOfEngagement(max_rps=5),
+        roe=RulesOfEngagement(max_rps=5, no_destructive_actions=no_destructive_actions),
         objectives=["web_application_assessment"],
         budget=Budget(max_cost_usd=1.0, max_runtime_min=5),
         authentication=_bearer_config(),

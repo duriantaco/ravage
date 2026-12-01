@@ -121,6 +121,7 @@ def test_exact_finite_plan_produces_versioned_complete_certificate() -> None:
         "completed_probe_count": 2,
         "disposition_counts": {
             "blocked_budget": 0,
+            "blocked_policy": 0,
             "completed_finding": 1,
             "completed_no_finding": 1,
             "not_applicable": 1,
@@ -140,6 +141,7 @@ def test_exact_finite_plan_produces_versioned_complete_certificate() -> None:
     [
         (ProbeDisposition.UNSUPPORTED, "unsupported_probe"),
         (ProbeDisposition.BLOCKED_BUDGET, "budget_blocked"),
+        (ProbeDisposition.BLOCKED_POLICY, "traffic_policy_blocked"),
         (ProbeDisposition.TRANSPORT_INCOMPLETE, "transport_incomplete"),
     ],
 )

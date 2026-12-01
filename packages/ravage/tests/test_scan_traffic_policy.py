@@ -187,6 +187,38 @@ def test_scan_opaque_transport_is_accounted_or_blocked(tmp_path: Path) -> None:
     assert blocked["accounting_status"] == "exact"
 
 
+def test_scan_display_distinguishes_policy_denial_from_executed_no_hit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    brief = tmp_path / "brief.yaml"
+    _write_brief(brief, "http://127.0.0.1:4321/")
+    executed = []
+
+    def no_hit(probe: str, **_kwargs: object) -> ProbeRunResult:
+        executed.append(probe)
+        return ProbeRunResult(ok=False, probe=probe, summary="No observations")
+
+    monkeypatch.setattr(cli, "run_builtin_probe", no_hit)
+    cli.main(
+        [
+            "scan",
+            str(brief),
+            "--probe",
+            "dom_execution",
+            "--probe",
+            "surface_map",
+            "--run-dir",
+            str(tmp_path / "run"),
+        ]
+    )
+    output = capsys.readouterr().out
+    assert executed == ["surface_map"]
+    assert "[scan:blocked] [anonymous] dom_execution" in output
+    assert "[scan:no-hit] [anonymous] surface_map" in output
+
+
 def test_scan_requires_a_fresh_run_directory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

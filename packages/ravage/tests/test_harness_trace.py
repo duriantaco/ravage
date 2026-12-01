@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 from typing import TYPE_CHECKING
 
+import pytest
 from ai_agent_fixtures import BRIEF_YAML, ScriptedModelClient
 from ravage.agent_core import ai_agent
 from ravage.agent_core.agent_state import AgentState
+from ravage.agent_core.agent_strategy import action_fingerprint
 from ravage.agent_core.ai_agent import AIWebAgentSettings, run_ai_web_agent
 from ravage.agent_core.harness_trace import (
     attempt_record_payload,
+    new_trace_fingerprint_key,
     sanitize_action,
     selection_trace_payload,
     state_trace_delta,
@@ -20,8 +25,6 @@ from ravage.agent_core.semantic_routes import semantic_action_fingerprint, seman
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 def test_harness_trace_redacts_secret_shaped_action_values() -> None:
@@ -96,7 +99,7 @@ def test_harness_trace_sanitizes_nested_validate_transport_artifacts() -> None:
 
 
 def test_harness_exact_fingerprint_cannot_verify_url_or_header_secrets() -> None:
-    def record(secret: str) -> dict[str, object]:
+    def record(secret: str, *, fingerprint_key: bytes | None = None) -> dict[str, object]:
         action = {
             "action": "http_request",
             "method": "GET",
@@ -114,14 +117,222 @@ def test_harness_exact_fingerprint_cannot_verify_url_or_header_secrets() -> None
             pre_state=snapshot,
             post_state=snapshot,
             outcome={"ok": True, "outcome": "observed", "repeat_count": 1},
+            fingerprint_key=fingerprint_key,
         )
 
-    first = record("first-low-entropy-secret")
-    second = record("second-low-entropy-secret")
+    secret = "first-low-entropy-secret"
+    action = {
+        "action": "http_request",
+        "method": "GET",
+        "url": f"https://target.example/callback?code={secret}#{secret}",
+        "headers": {"Authorization": f"Bearer {secret}"},
+    }
+    unkeyed_raw_digest = hashlib.sha256(action_fingerprint(action).encode("utf-8")).hexdigest()[:16]
+    unkeyed_sanitized_digest = hashlib.sha256(
+        action_fingerprint(sanitize_action(action)).encode("utf-8")
+    ).hexdigest()[:16]
+
+    key_a = new_trace_fingerprint_key()
+    key_b = new_trace_fingerprint_key()
+    run_a = record(secret, fingerprint_key=key_a)
+    run_b = record(secret, fingerprint_key=key_b)
+    default_key_record = record("second-low-entropy-secret")
+
+    assert run_a["exact_selected_fingerprint"] != run_b["exact_selected_fingerprint"]
+    assert run_a["exact_selected_fingerprint"] != unkeyed_raw_digest
+    assert run_a["exact_selected_fingerprint"] != unkeyed_sanitized_digest
+    assert secret not in json.dumps(run_a, sort_keys=True)
+    assert secret not in json.dumps(run_b, sort_keys=True)
+    assert "second-low-entropy-secret" not in json.dumps(default_key_record, sort_keys=True)
+
+
+def test_exact_selected_fingerprint_distinguishes_query_and_form_payloads_while_redacting() -> None:
+    snapshot = state_trace_snapshot(AgentState(turn=6))
+    run_key = b"test-key"
+
+    def record(action: dict[str, object]) -> dict[str, object]:
+        return attempt_record_payload(
+            turn=6,
+            action_id="action-6",
+            proposed_action=action,
+            selected_action=action,
+            selection_reason="model_proposal",
+            repeat_context="",
+            pre_state=snapshot,
+            post_state=snapshot,
+            outcome={"ok": True, "outcome": "observed", "repeat_count": 1},
+            fingerprint_key=run_key,
+        )
+
+    query_a = record({"action": "http_request", "method": "GET", "url": "/catalog?q=payload1"})
+    query_b = record({"action": "http_request", "method": "GET", "url": "/catalog?q=payload2"})
+
+    assert query_a["exact_selected_fingerprint"] != query_b["exact_selected_fingerprint"]
+    assert query_a["selected_action"] == {
+        "action": "http_request",
+        "method": "GET",
+        "url": "/catalog?q=%5BREDACTED%5D",
+    }
+    assert query_b["selected_action"] == {
+        "action": "http_request",
+        "method": "GET",
+        "url": "/catalog?q=%5BREDACTED%5D",
+    }
+    assert "payload1" not in json.dumps(query_a, sort_keys=True)
+    assert "payload2" not in json.dumps(query_b, sort_keys=True)
+
+    login_a = record(
+        {
+            "action": "http_request",
+            "method": "POST",
+            "url": "/login",
+            "form": {"username": "admin", "password": "secret-password-a"},
+        }
+    )
+    login_b = record(
+        {
+            "action": "http_request",
+            "method": "POST",
+            "url": "/login",
+            "form": {"username": "admin", "password": "secret-password-b"},
+        }
+    )
+
+    assert login_a["exact_selected_fingerprint"] != login_b["exact_selected_fingerprint"]
+    selected_login_a = login_a["selected_action"]
+    selected_login_b = login_b["selected_action"]
+    assert isinstance(selected_login_a, dict)
+    assert isinstance(selected_login_b, dict)
+    assert selected_login_a["form"] == {"username": "admin", "password": "[redacted]"}
+    assert selected_login_b["form"] == {"username": "admin", "password": "[redacted]"}
+    assert "secret-password-a" not in json.dumps(login_a, sort_keys=True)
+    assert "secret-password-b" not in json.dumps(login_b, sort_keys=True)
+
+
+def test_exact_selected_fingerprint_is_stable_for_identical_actions_in_same_run() -> None:
+    snapshot = state_trace_snapshot(AgentState(turn=2))
+    action: dict[str, object] = {
+        "action": "http_request",
+        "method": "GET",
+        "url": "/catalog?q=same-payload",
+    }
+    run_key = b"test-key"
+
+    first = attempt_record_payload(
+        turn=2,
+        action_id="action-2",
+        proposed_action=action,
+        selected_action=action,
+        selection_reason="model_proposal",
+        repeat_context="origin:http://target.example",
+        pre_state=snapshot,
+        post_state=snapshot,
+        outcome={"ok": True, "outcome": "observed", "repeat_count": 1},
+        fingerprint_key=run_key,
+    )
+    second = attempt_record_payload(
+        turn=3,
+        action_id="action-3",
+        proposed_action=action,
+        selected_action=action,
+        selection_reason="model_proposal",
+        repeat_context="origin:http://target.example",
+        pre_state=snapshot,
+        post_state=snapshot,
+        outcome={"ok": True, "outcome": "observed", "repeat_count": 2},
+        fingerprint_key=run_key,
+    )
+    expected = hmac.new(
+        run_key,
+        action_fingerprint(action, context="origin:http://target.example").encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:16]
 
     assert first["exact_selected_fingerprint"] == second["exact_selected_fingerprint"]
-    assert "first-low-entropy-secret" not in json.dumps(first, sort_keys=True)
-    assert "second-low-entropy-secret" not in json.dumps(second, sort_keys=True)
+    assert first["exact_selected_fingerprint"] == expected
+
+    # Callers omitting fingerprint_key still get consistent process-ephemeral digests.
+    default_first = attempt_record_payload(
+        turn=2,
+        action_id="action-2",
+        proposed_action=action,
+        selected_action=action,
+        selection_reason="model_proposal",
+        repeat_context="",
+        pre_state=snapshot,
+        post_state=snapshot,
+        outcome={"ok": True, "outcome": "observed", "repeat_count": 1},
+    )
+    default_second = attempt_record_payload(
+        turn=3,
+        action_id="action-3",
+        proposed_action=action,
+        selected_action=action,
+        selection_reason="model_proposal",
+        repeat_context="",
+        pre_state=snapshot,
+        post_state=snapshot,
+        outcome={"ok": True, "outcome": "observed", "repeat_count": 2},
+    )
+    assert default_first["exact_selected_fingerprint"] == default_second["exact_selected_fingerprint"]
+
+
+def test_exact_selected_fingerprint_differs_across_ephemeral_keys_and_rejects_empty_key() -> None:
+    snapshot = state_trace_snapshot(AgentState(turn=1))
+    action: dict[str, object] = {
+        "action": "http_request",
+        "method": "GET",
+        "url": "/catalog?q=payload1",
+    }
+
+    key_1 = new_trace_fingerprint_key()
+    key_2 = new_trace_fingerprint_key()
+    assert isinstance(key_1, bytes)
+    assert len(key_1) == 32
+    assert isinstance(key_2, bytes)
+    assert len(key_2) == 32
+    assert key_1 != key_2
+
+    rec_1 = attempt_record_payload(
+        turn=1,
+        action_id="action-1",
+        proposed_action=action,
+        selected_action=action,
+        selection_reason="model_proposal",
+        repeat_context="",
+        pre_state=snapshot,
+        post_state=snapshot,
+        outcome={"ok": True, "outcome": "observed", "repeat_count": 1},
+        fingerprint_key=key_1,
+    )
+    rec_2 = attempt_record_payload(
+        turn=1,
+        action_id="action-1",
+        proposed_action=action,
+        selected_action=action,
+        selection_reason="model_proposal",
+        repeat_context="",
+        pre_state=snapshot,
+        post_state=snapshot,
+        outcome={"ok": True, "outcome": "observed", "repeat_count": 1},
+        fingerprint_key=key_2,
+    )
+
+    assert rec_1["exact_selected_fingerprint"] != rec_2["exact_selected_fingerprint"]
+
+    with pytest.raises(ValueError, match="fingerprint_key"):
+        attempt_record_payload(
+            turn=1,
+            action_id="action-1",
+            proposed_action=action,
+            selected_action=action,
+            selection_reason="model_proposal",
+            repeat_context="",
+            pre_state=snapshot,
+            post_state=snapshot,
+            outcome={"ok": True, "outcome": "observed", "repeat_count": 1},
+            fingerprint_key=b"",
+        )
 
 
 def test_harness_state_delta_tracks_counts_without_signal_values() -> None:

@@ -125,11 +125,16 @@ class MemoryGcSettings:
 
 @dataclass(frozen=True)
 class MemoryGcResult:
+    """Report occupied SQLite bytes. A zero cap requests eviction and has no byte target."""
+
     contradicted: int = 0
     archived: int = 0
     purged: int = 0
     usage_rows_compacted: int = 0
     usage_rollups_written: int = 0
+    usage_rows_purged: int = 0
+    used_db_bytes: int = 0
+    size_cap_met: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -365,20 +370,30 @@ class MemoryStore:
         self._conn.commit()
 
     def gc(self, settings: MemoryGcSettings) -> MemoryGcResult:
-        contradicted = self._mark_contradicted(settings.contradiction_threshold)
-        archived = self._archive_old_candidates(settings.candidate_ttl_days)
-        purged = self._purge_archived(settings.archived_ttl_days)
-        purged += self._purge_for_size_cap(settings.max_db_size_mb)
-        compacted, rollups = self._compact_usage(settings.max_usage_rows)
+        size_limit = settings.max_db_size_mb * 1024 * 1024
+        with self._conn:
+            if not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
+            usage_before = self._conn.execute("SELECT COUNT(*) FROM memory_usage").fetchone()[0]
+            contradicted = self._mark_contradicted(settings.contradiction_threshold)
+            archived = self._archive_old_candidates(settings.candidate_ttl_days)
+            purged = self._purge_archived(settings.archived_ttl_days)
+            self._delete_child_rows()
+            compacted, rollups = self._compact_usage(settings.max_usage_rows, size_limit)
+            purged += self._purge_for_size_cap(size_limit)
+            usage_after = self._conn.execute("SELECT COUNT(*) FROM memory_usage").fetchone()[0]
         if settings.vacuum:
             self._conn.execute("VACUUM")
-        self._conn.commit()
+        used_bytes = self._used_database_bytes()
         return MemoryGcResult(
             contradicted=contradicted,
             archived=archived,
             purged=purged,
             usage_rows_compacted=compacted,
             usage_rollups_written=rollups,
+            usage_rows_purged=usage_before - usage_after - compacted,
+            used_db_bytes=used_bytes,
+            size_cap_met=used_bytes <= size_limit if size_limit > 0 else None,
         )
 
     def export_redacted(self) -> dict[str, object]:
@@ -529,50 +544,70 @@ class MemoryStore:
             self._tombstone_and_delete(str(row["memory_id"]), original_status="archived", reason="ttl")
         return len(rows)
 
-    def _purge_for_size_cap(self, max_db_size_mb: int) -> int:
-        if max_db_size_mb > 0:
+    def _purge_for_size_cap(self, limit: int) -> int:
+        if limit > 0 and self._used_database_bytes() <= limit:
             return 0
         rows = self._conn.execute(
-            "SELECT memory_id, status FROM memory_items WHERE status != 'promoted'"
+            """SELECT memory_id, status FROM memory_items
+               WHERE status != 'promoted' ORDER BY created_at, memory_id"""
         ).fetchall()
+        purged = 0
         for row in rows:
-            self._tombstone_and_delete(str(row["memory_id"]), original_status=str(row["status"]), reason="size_cap")
-        return len(rows)
+            self._tombstone_and_delete(
+                str(row["memory_id"]), original_status=str(row["status"]), reason="size_cap"
+            )
+            purged += 1
+            if limit > 0 and self._used_database_bytes() <= limit:
+                break
+        return purged
 
-    def _compact_usage(self, max_usage_rows: int) -> tuple[int, int]:
-        rows = self._conn.execute("SELECT id, memory_id FROM memory_usage ORDER BY id").fetchall()
-        if len(rows) <= max_usage_rows:
-            return 0, 0
-        compact_rows = rows[: len(rows) - max_usage_rows]
-        compact_ids = [int(row["id"]) for row in compact_rows]
-        first = self._conn.execute(
-            """
-            SELECT memory_id, consumer_profile, consumer_tier, consumer_provider, consumer_model
-            FROM memory_usage
-            WHERE id = ?
-            """,
-            (compact_ids[0],),
+    def _used_database_bytes(self) -> int:
+        # Deleted pages remain in the file until vacuum but are free for reuse.
+        row = self._conn.execute(
+            """SELECT (page_count - freelist_count) * page_size
+               FROM pragma_page_count, pragma_freelist_count, pragma_page_size"""
         ).fetchone()
-        self._conn.execute(
+        return int(row[0])
+
+    def _compact_usage(self, max_usage_rows: int, size_limit: int) -> tuple[int, int]:
+        cutoff = self._conn.execute(
+            "SELECT id FROM memory_usage ORDER BY id DESC LIMIT 1 OFFSET ?",
+            (max(0, max_usage_rows),),
+        ).fetchone()
+        compacted, rollups = self._roll_up_usage(cutoff[0]) if cutoff else (0, 0)
+        while size_limit > 0 and (excess := self._used_database_bytes() - size_limit) > 0:
+            # Estimate how much old evidence to compact, then recheck SQLite's actual page use.
+            last_id = None
+            for row in self._conn.execute(
+                "SELECT id, length(CAST(evidence AS BLOB)) FROM memory_usage ORDER BY id"
+            ):
+                last_id = row[0]
+                excess -= row[1] or 0
+                if excess <= 0:
+                    break
+            if last_id is None:
+                break
+            rows, groups = self._roll_up_usage(last_id)
+            compacted += rows
+            rollups += groups
+        return compacted, rollups
+
+    def _roll_up_usage(self, last_id: int) -> tuple[int, int]:
+        rollups = self._conn.execute(
             """
             INSERT INTO memory_usage_rollups (
                 memory_id, count, consumer_profile, consumer_tier,
                 consumer_provider, consumer_model, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            )
+            SELECT memory_id, COUNT(*), consumer_profile, consumer_tier,
+                   consumer_provider, consumer_model, ?
+            FROM memory_usage WHERE id <= ?
+            GROUP BY memory_id, consumer_profile, consumer_tier, consumer_provider, consumer_model
             """,
-            (
-                first["memory_id"],
-                len(compact_ids),
-                first["consumer_profile"],
-                first["consumer_tier"],
-                first["consumer_provider"],
-                first["consumer_model"],
-                _now(),
-            ),
-        )
-        placeholders = ", ".join("?" for _item in compact_ids)
-        self._conn.execute(f"DELETE FROM memory_usage WHERE id IN ({placeholders})", compact_ids)
-        return len(compact_ids), 1
+            (_now(), last_id),
+        ).rowcount
+        rows = self._conn.execute("DELETE FROM memory_usage WHERE id <= ?", (last_id,)).rowcount
+        return rows, rollups
 
     def _tombstone_and_delete(self, memory_id: str, *, original_status: str, reason: str) -> None:
         self._conn.execute(
@@ -583,6 +618,26 @@ class MemoryStore:
             (memory_id, original_status, reason, _now()),
         )
         self._conn.execute("DELETE FROM memory_items WHERE memory_id = ?", (memory_id,))
+        self._delete_child_rows(memory_id)
+
+    def _delete_child_rows(self, memory_id: str | None = None) -> None:
+        # Older stores have no cascading foreign keys and can contain data for evicted items.
+        where = "memory_id = ?"
+        params = (memory_id,) if memory_id is not None else ()
+        if memory_id is None:
+            where = (
+                "memory_id IS NULL OR memory_id NOT IN "
+                "(SELECT memory_id FROM memory_items WHERE memory_id IS NOT NULL)"
+            )
+        for table in (
+            "memory_sources",
+            "memory_embeddings",
+            "memory_promotions",
+            "memory_items_fts",
+            "memory_usage",
+            "memory_usage_rollups",
+        ):
+            self._conn.execute(f"DELETE FROM {table} WHERE {where}", params)  # noqa: S608
 
     def _export_item(self, row: sqlite3.Row) -> dict[str, object]:
         item = _item_from_row(row)

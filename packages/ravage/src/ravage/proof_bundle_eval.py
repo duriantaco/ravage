@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Literal
 
 from pentest_schemas.proof_bundle import ProofBundle, ProofVerifierVerdict
 
+from ravage.proof_bundle import bundle_acceptance_errors, bundle_reference_errors
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
@@ -118,7 +120,9 @@ def evaluate_proof_bundle_cases(
             if selected_verifier is not None
             else bundle.verifier
         )
-        gate_failures = _gate_failures(bundle, verdict)
+        gate_failures = (
+            bundle_acceptance_errors(bundle, verdict) if verdict.verdict == "accepted" else ()
+        )
         results.append(
             ProofBundleEvalResult(
                 case.case_id,
@@ -190,45 +194,9 @@ def _validate_cases(cases: list[ProofBundleEvalCase]) -> list[ProofBundle]:
         except ValueError as exc:
             message = f"case {case.case_id!r}: invalid proof_bundle: {exc}"
             raise ProofBundleEvalInputError(message) from exc
-        reference_errors = _bundle_reference_errors(bundle)
+        reference_errors = bundle_reference_errors(bundle)
         if reference_errors:
             message = f"case {case.case_id!r}: " + "; ".join(reference_errors)
             raise ProofBundleEvalInputError(message)
         bundles.append(bundle)
     return bundles
-
-
-def _bundle_reference_errors(bundle: ProofBundle) -> list[str]:
-    errors: list[str] = []
-    step_ids = [step.step_id for step in bundle.steps]
-    if any(not step_id.strip() for step_id in step_ids) or len(set(step_ids)) != len(step_ids):
-        errors.append("proof step IDs must be nonempty and unique")
-    control_ids = [control.control_id for control in bundle.controls]
-    if any(not item.strip() for item in control_ids) or len(set(control_ids)) != len(control_ids):
-        errors.append("proof control IDs must be nonempty and unique")
-    known_steps = set(step_ids)
-    errors.extend(
-        f"control {control.control_id!r} refers to an unknown proof step"
-        for control in bundle.controls
-        if any(step_id not in known_steps for step_id in control.step_ids)
-    )
-    if any(
-        link.source_step_id not in known_steps or link.observed_step_id not in known_steps
-        for link in bundle.provenance
-    ):
-        errors.append("provenance refers to an unknown proof step")
-    return errors
-
-
-def _gate_failures(bundle: ProofBundle, verdict: ProofVerifierVerdict) -> tuple[str, ...]:
-    failures: list[str] = []
-    if verdict.verdict != "accepted":
-        return ()
-    if not (verdict.impact or "").strip():
-        failures.append("missing proof_bundle.verifier.impact")
-    failures.extend(
-        f"proof control {control.control_id!r} did not pass"
-        for control in bundle.controls
-        if not control.passed
-    )
-    return tuple(failures)

@@ -24,6 +24,12 @@ if TYPE_CHECKING:
     from ravage.model_core.providers import ResolvedModelRoute
 
 
+ACTIVE_BRIEF_YAML = BRIEF_YAML.replace(
+    "no_destructive_actions: true",
+    "no_destructive_actions: false",
+)
+
+
 class _CostlyScriptedModelClient(ScriptedModelClient):
     def complete(
         self,
@@ -65,7 +71,7 @@ def test_ai_web_memory_read_injects_only_verified_or_promoted_memories(
         store.close()
 
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     model = ScriptedModelClient(
         [{"action": "final", "args": {"summary": "done"}, "rationale": "done"}]
     )
@@ -279,7 +285,7 @@ def test_ai_web_memory_records_model_provenance(tmp_path: Path) -> None:
         store.close()
 
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     model = ScriptedModelClient(
         [
             {"action": "discover_attack_surface", "args": {}, "rationale": "map routes"},

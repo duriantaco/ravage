@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -22,6 +23,7 @@ _TYPED_STATE_VERSION = 3
 
 MIN_RACE_LANES = 2
 MAX_RACE_LANES = 3
+MAX_RECENT_STEP_SUMMARIES = 16
 
 
 class GraphStateError(ValueError):
@@ -749,6 +751,45 @@ class GraphMessage:
         )
 
 
+@dataclass(frozen=True)
+class GraphStepSummary:
+    """Bounded persisted step summary enabling stall review across resume."""
+
+    node_id: str
+    kind: str
+    reason: str
+    loop_decision: dict[str, object] | None = None
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "node_id": self.node_id,
+            "kind": self.kind,
+            "reason": self.reason,
+            "loop_decision": (
+                _json_mapping(self.loop_decision) if self.loop_decision is not None else None
+            ),
+        }
+
+    @classmethod
+    def from_json(cls, payload: Mapping[str, object]) -> GraphStepSummary:
+        node_id = str(payload.get("node_id") or "").strip()
+        if not node_id:
+            raise GraphStateError("graph step summary node_id is required")
+        raw_decision = payload.get("loop_decision")
+        if raw_decision is None:
+            loop_decision = None
+        elif isinstance(raw_decision, Mapping):
+            loop_decision = _json_mapping(raw_decision)
+        else:
+            raise GraphStateError("graph step summary loop_decision must be an object or null")
+        return cls(
+            node_id=node_id,
+            kind=str(payload.get("kind") or "").strip() or "unknown",
+            reason=str(payload.get("reason") or ""),
+            loop_decision=loop_decision,
+        )
+
+
 @dataclass
 class GraphState:
     graph_id: str
@@ -777,6 +818,43 @@ class GraphState:
     semantic_action_counts: dict[str, int] = field(default_factory=dict)
     last_reason: str = "graph_started"
     proof_evidence_refs: tuple[str, ...] = ()
+    active_wall_seconds: float = 0.0
+    last_resumed_at_epoch: float | None = None
+    recent_steps: tuple[GraphStepSummary, ...] = ()
+
+    def elapsed_wall_seconds(self, *, now_epoch: float | None = None) -> float:
+        """Return active elapsed wall-clock seconds across pause/resume cycles."""
+        now = time.time() if now_epoch is None else now_epoch
+        if self.last_resumed_at_epoch is not None:
+            return max(
+                self.active_wall_seconds + max(now - self.last_resumed_at_epoch, 0.0),
+                0.0,
+            )
+        if self.active_wall_seconds > 0.0:
+            return max(self.active_wall_seconds, 0.0)
+        return max(now - self.created_at_epoch, 0.0)
+
+    def mark_resumed(self, now_epoch: float) -> None:
+        """Start or resume active wall-clock tracking without charging idle downtime."""
+        if not math.isfinite(now_epoch) or now_epoch < 0:
+            raise GraphStateError("last_resumed_at_epoch must be a non-negative finite number")
+        self.last_resumed_at_epoch = float(now_epoch)
+
+    def flush_active_wall_time(self, now_epoch: float, *, keep_running: bool = True) -> float:
+        """Accumulate elapsed active wall-clock time since the last resume checkpoint."""
+        if not math.isfinite(now_epoch) or now_epoch < 0:
+            raise GraphStateError("wall clock epoch must be a non-negative finite number")
+        if self.last_resumed_at_epoch is not None:
+            delta = max(float(now_epoch) - self.last_resumed_at_epoch, 0.0)
+            self.active_wall_seconds += delta
+        self.last_resumed_at_epoch = float(now_epoch) if keep_running else None
+        return self.active_wall_seconds
+
+    def record_step_summary(self, summary: GraphStepSummary) -> None:
+        """Persist a bounded rolling window of recent worker step summaries."""
+        if not isinstance(summary, GraphStepSummary):
+            raise GraphStateError("recent step summary must be a GraphStepSummary")
+        self.recent_steps = (*self.recent_steps, summary)[-MAX_RECENT_STEP_SUMMARIES:]
 
     @property
     def running_nodes(self) -> tuple[GraphNode, ...]:
@@ -852,6 +930,9 @@ class GraphState:
             },
             "last_reason": self.last_reason,
             "proof_evidence_refs": list(self.proof_evidence_refs),
+            "active_wall_seconds": self.active_wall_seconds,
+            "last_resumed_at_epoch": self.last_resumed_at_epoch,
+            "recent_steps": [step.to_json() for step in self.recent_steps],
         }
 
     @classmethod
@@ -949,6 +1030,12 @@ class GraphState:
             ),
             last_reason=str(payload.get("last_reason") or ""),
             proof_evidence_refs=_string_tuple(payload.get("proof_evidence_refs")),
+            active_wall_seconds=_optional_non_negative_float(payload, "active_wall_seconds"),
+            last_resumed_at_epoch=_optional_non_negative_float_or_none(
+                payload,
+                "last_resumed_at_epoch",
+            ),
+            recent_steps=_recent_step_summaries(payload.get("recent_steps")),
         )
         state.validate()
         return state
@@ -978,6 +1065,17 @@ class GraphState:
             raise GraphStateError("graph_id is required")
         if not math.isfinite(self.created_at_epoch) or self.created_at_epoch < 0:
             raise GraphStateError("created_at_epoch must be a non-negative finite number")
+        if not math.isfinite(self.active_wall_seconds) or self.active_wall_seconds < 0:
+            raise GraphStateError("active_wall_seconds must be a non-negative finite number")
+        if self.last_resumed_at_epoch is not None and (
+            not math.isfinite(self.last_resumed_at_epoch) or self.last_resumed_at_epoch < 0
+        ):
+            raise GraphStateError("last_resumed_at_epoch must be a non-negative finite number")
+        if len(self.recent_steps) > MAX_RECENT_STEP_SUMMARIES:
+            raise GraphStateError("recent_steps exceeds maximum bounded history length")
+        for step in self.recent_steps:
+            if not isinstance(step, GraphStepSummary) or not step.node_id.strip():
+                raise GraphStateError("recent_steps entries must be valid GraphStepSummary values")
         if self.root_node_id not in self.nodes:
             raise GraphStateError("root_node_id does not reference a graph node")
         root = self.nodes[self.root_node_id]
@@ -1336,6 +1434,45 @@ def _float(value: object) -> float:
     return result
 
 
+def _optional_non_negative_float(
+    payload: Mapping[str, object],
+    name: str,
+) -> float:
+    raw = payload.get(name)
+    if raw is None:
+        return 0.0
+    value = _float(raw)
+    if value < 0:
+        raise GraphStateError(f"{name} must be a non-negative finite number")
+    return value
+
+
+def _optional_non_negative_float_or_none(
+    payload: Mapping[str, object],
+    name: str,
+) -> float | None:
+    raw = payload.get(name)
+    if raw is None:
+        return None
+    value = _float(raw)
+    if value < 0:
+        raise GraphStateError(f"{name} must be a non-negative finite number")
+    return value
+
+
+def _recent_step_summaries(value: object) -> tuple[GraphStepSummary, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise GraphStateError("recent_steps must be a list")
+    summaries: list[GraphStepSummary] = []
+    for raw in value:
+        if not isinstance(raw, Mapping):
+            raise GraphStateError("recent_steps entry must be an object")
+        summaries.append(GraphStepSummary.from_json(raw))
+    return tuple(summaries[-MAX_RECENT_STEP_SUMMARIES:])
+
+
 def _optional_string(value: object) -> str | None:
     if value is None:
         return None
@@ -1357,6 +1494,7 @@ def _json_mapping(value: Mapping[str, object]) -> dict[str, object]:
 __all__ = [
     "ACTIVE_NODE_STATUSES",
     "MAX_RACE_LANES",
+    "MAX_RECENT_STEP_SUMMARIES",
     "MIN_RACE_LANES",
     "TERMINAL_GRAPH_STATUSES",
     "TERMINAL_NODE_STATUSES",
@@ -1373,6 +1511,7 @@ __all__ = [
     "GraphState",
     "GraphStateError",
     "GraphStatus",
+    "GraphStepSummary",
     "Hypothesis",
     "RaceClaimDecision",
     "RaceClaimStatus",
