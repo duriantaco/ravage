@@ -4,9 +4,12 @@ from typing import TYPE_CHECKING
 
 import pytest
 from ravage.model_core.providers import (
+    DIRECT_CHAT_PROVIDERS,
     ModelTier,
     ProviderKind,
+    TokenPrices,
     load_model_registry,
+    provider_standard_token_prices,
     ready_model_routes,
     render_model_routes,
     resolve_model_routes,
@@ -29,16 +32,85 @@ ABLITERATION_STANDARD_ROUTES = (
     ("low", "abliterated-model", (3.0, 0.3, 3.0)),
 )
 UNSUPPORTED_DIRECT_PROVIDERS: tuple[ProviderKind, ...] = (
-    "gemini",
-    "openrouter",
     "azure",
     "bedrock",
     "vertex",
-    "groq",
-    "together",
-    "fireworks",
-    "mistral",
-    "deepseek",
+)
+NEW_DIRECT_PROVIDER_PROFILES: tuple[
+    tuple[str, ProviderKind, str, str, str, str, tuple[float, float, float]], ...
+] = (
+    (
+        "hosted-gemini",
+        "gemini",
+        "mid",
+        "gemini-2.5-flash",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "GOOGLE_API_KEY",
+        (0.15, 0.0375, 0.60),
+    ),
+    (
+        "hosted-openrouter",
+        "openrouter",
+        "mid",
+        "anthropic/claude-sonnet-4-6",
+        "https://openrouter.ai/api/v1",
+        "OPENROUTER_API_KEY",
+        (3.0, 0.3, 15.0),
+    ),
+    (
+        "hosted-groq",
+        "groq",
+        "mid",
+        "llama-3.3-70b-versatile",
+        "https://api.groq.com/openai/v1",
+        "GROQ_API_KEY",
+        (0.59, 0.59, 0.79),
+    ),
+    (
+        "hosted-together",
+        "together",
+        "mid",
+        "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        "https://api.together.xyz/v1",
+        "TOGETHER_API_KEY",
+        (0.88, 0.88, 0.88),
+    ),
+    (
+        "hosted-fireworks",
+        "fireworks",
+        "mid",
+        "accounts/fireworks/models/deepseek-v3",
+        "https://api.fireworks.ai/inference/v1",
+        "FIREWORKS_API_KEY",
+        (0.90, 0.90, 0.90),
+    ),
+    (
+        "hosted-mistral",
+        "mistral",
+        "high",
+        "mistral-large-latest",
+        "https://api.mistral.ai/v1",
+        "MISTRAL_API_KEY",
+        (2.0, 2.0, 6.0),
+    ),
+    (
+        "hosted-deepseek",
+        "deepseek",
+        "mid",
+        "deepseek-chat",
+        "https://api.deepseek.com/v1",
+        "DEEPSEEK_API_KEY",
+        (0.27, 0.07, 1.10),
+    ),
+    (
+        "hosted-xai",
+        "xai",
+        "mid",
+        "grok-4.3",
+        "https://api.x.ai/v1",
+        "XAI_API_KEY",
+        (1.0, 0.25, 3.0),
+    ),
 )
 
 
@@ -639,3 +711,210 @@ def test_unknown_model_profile_lists_available_profiles() -> None:
             tier="mid",
             env={},
         )
+
+
+@pytest.mark.parametrize(
+    ("profile_name", "provider", "tier", "model", "base_url", "api_key_env", "prices"),
+    NEW_DIRECT_PROVIDER_PROFILES,
+)
+def test_expanded_direct_provider_profiles_are_ready_with_pricing(  # noqa: PLR0913
+    profile_name: str,
+    provider: ProviderKind,
+    tier: ModelTier,
+    model: str,
+    base_url: str,
+    api_key_env: str,
+    prices: tuple[float, float, float],
+) -> None:
+    env = {api_key_env: "test-provider-key"}
+    registry = load_model_registry(env=env)
+
+    route = resolve_model_routes(
+        registry,
+        profile_name=profile_name,
+        tier=tier,
+        env=env,
+    )[0]
+
+    assert route.ready
+    assert route.transport_issue is None
+    assert route.provider == provider
+    assert route.model == model
+    assert route.base_url == base_url
+    assert route.api_key_env == api_key_env
+    assert (
+        route.input_cost_per_1m_tokens,
+        route.cached_input_cost_per_1m_tokens,
+        route.output_cost_per_1m_tokens,
+    ) == prices
+
+
+@pytest.mark.parametrize(
+    ("profile_name", "api_key_env"),
+    [(row[0], row[5]) for row in NEW_DIRECT_PROVIDER_PROFILES],
+)
+def test_expanded_direct_provider_reports_missing_api_key(
+    profile_name: str,
+    api_key_env: str,
+) -> None:
+    registry = load_model_registry(env={})
+
+    route = resolve_model_routes(
+        registry,
+        profile_name=profile_name,
+        tier="mid",
+        env={},
+    )[0]
+
+    assert not route.ready
+    assert route.missing_env == (api_key_env,)
+    assert route.transport_issue is None
+
+
+def test_gemini_direct_route_dispatches_to_google_openai_compat_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from typing import Self
+    from ravage.agent_core.ai_agent import ChatMessage, ProviderChatClient
+
+    env = {"GOOGLE_API_KEY": "google-test-key"}
+    monkeypatch.setenv("GOOGLE_API_KEY", "google-test-key")
+    registry = load_model_registry(env=env)
+    route = resolve_model_routes(
+        registry,
+        profile_name="hosted-gemini",
+        tier="mid",
+        env=env,
+    )[0]
+    seen_urls: list[str] = []
+
+    class _StubResponse:
+        def __init__(self, body: dict[str, object]) -> None:
+            self._body = json.dumps(body).encode("utf-8")
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return self._body
+
+    def fake_urlopen(request: object, *, timeout: float) -> _StubResponse:
+        assert timeout > 0
+        seen_urls.append(str(getattr(request, "full_url", "")))
+        return _StubResponse(
+            {
+                "id": "resp-gemini-1",
+                "model": "gemini-2.5-flash",
+                "choices": [{"message": {"content": '{"action":"final"}'}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        )
+
+    monkeypatch.setattr("ravage.agent_core.ai_agent.urllib.request.urlopen", fake_urlopen)
+    reply = ProviderChatClient().complete(
+        messages=[ChatMessage(role="user", content="test")],
+        route=route,
+    )
+
+    assert seen_urls == [
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    ]
+    assert reply.cost_known is True
+    assert json.loads(reply.content) == {"action": "final"}
+
+
+def test_xai_provider_direct_chat_profile_and_standard_pricing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from pathlib import Path
+    from typing import Self
+    from ravage.agent_core.ai_agent import ChatMessage, ProviderChatClient
+
+    assert "xai" in DIRECT_CHAT_PROVIDERS
+
+    expected_prices: dict[str, TokenPrices] = {
+        "grok-4.3": TokenPrices(1.0, 0.25, 3.0),
+        "grok-4": TokenPrices(3.0, 0.75, 15.0),
+        "grok-4-fast": TokenPrices(0.20, 0.05, 0.50),
+        "grok-3": TokenPrices(3.0, 0.75, 15.0),
+        "grok-3-mini": TokenPrices(0.30, 0.075, 0.50),
+    }
+    for model_name, expected in expected_prices.items():
+        assert provider_standard_token_prices("xai", model_name) == expected
+
+    env = {"XAI_API_KEY": "xai-test-key"}
+    monkeypatch.setenv("XAI_API_KEY", "xai-test-key")
+    registry = load_model_registry(env=env)
+    for tier in ("high", "mid", "low"):
+        route = resolve_model_routes(
+            registry,
+            profile_name="hosted-xai",
+            tier=tier,
+            env=env,
+        )[0]
+        assert route.ready
+        assert route.provider == "xai"
+        assert route.model == "grok-4.3"
+        assert route.base_url == "https://api.x.ai/v1"
+        assert route.api_key_env == "XAI_API_KEY"
+        assert (
+            route.input_cost_per_1m_tokens,
+            route.cached_input_cost_per_1m_tokens,
+            route.output_cost_per_1m_tokens,
+        ) == (1.0, 0.25, 3.0)
+
+    examples_path = Path(__file__).resolve().parents[3] / "examples" / "model_profiles.yaml"
+    examples_registry = load_model_registry(examples_path, env=env)
+    examples_route = resolve_model_routes(
+        examples_registry,
+        profile_name="hosted-xai",
+        tier="mid",
+        env=env,
+    )[0]
+    assert examples_route.ready
+    assert examples_route.provider == "xai"
+    assert examples_route.model == "grok-4.3"
+    assert examples_route.base_url == "https://api.x.ai/v1"
+    assert examples_route.api_key_env == "XAI_API_KEY"
+
+    seen_urls: list[str] = []
+
+    class _StubResponse:
+        def __init__(self, body: dict[str, object]) -> None:
+            self._body = json.dumps(body).encode("utf-8")
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return self._body
+
+    def fake_urlopen(request: object, *, timeout: float) -> _StubResponse:
+        assert timeout > 0
+        seen_urls.append(str(getattr(request, "full_url", "")))
+        return _StubResponse(
+            {
+                "id": "resp-xai-1",
+                "model": "grok-4.3",
+                "choices": [{"message": {"content": '{"action":"final"}'}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        )
+
+    monkeypatch.setattr("ravage.agent_core.ai_agent.urllib.request.urlopen", fake_urlopen)
+    reply = ProviderChatClient().complete(
+        messages=[ChatMessage(role="user", content="test")],
+        route=examples_route,
+    )
+
+    assert seen_urls == ["https://api.x.ai/v1/chat/completions"]
+    assert reply.cost_known is True
+    assert json.loads(reply.content) == {"action": "final"}

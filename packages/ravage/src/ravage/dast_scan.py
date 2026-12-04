@@ -74,6 +74,8 @@ def run_dast_scan(
         raise ValueError("deterministic DAST only runs against localhost targets by default")
 
     brief = load_engagement_brief(brief_path)
+    if brief.roe.no_destructive_actions:
+        raise ValueError("no_destructive_actions prohibits this active DAST runner")
     raw_brief = _read_raw_brief(brief_path)
     context = _brief_context(raw_brief)
     paths = _scan_paths(settings)
@@ -358,7 +360,7 @@ def _record_findings(
             engagement_id=engagement_id,
             vuln_class=str(finding.get("vuln_class") or "unknown"),
             status=str(finding.get("status") or "confirmed"),
-            validator_vote="confirmed",
+            validator_vote="confirm",
             payload=finding,
         )
         audit.record(

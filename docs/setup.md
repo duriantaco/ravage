@@ -242,15 +242,19 @@ For a local OpenAI-compatible route such as Ollama:
 
 ```bash
 ravage doctor --workflow attack \
-  --brief examples/labs/ravage-acme-box/brief.yaml \
+  --brief examples/labs/ravage-acme-box/brief.active.yaml \
   --model-profile local-ollama \
   --model-tier mid
 
-ravage attack examples/labs/ravage-acme-box/brief.yaml \
+ravage attack examples/labs/ravage-acme-box/brief.active.yaml \
   --model-profile local-ollama \
   --model-tier mid \
   --report
 ```
+
+Each local lab provides `brief.active.yaml` (`roe.no_destructive_actions: false`)
+for active local lab attacks and keeps `brief.yaml` as the passive
+(`roe.no_destructive_actions: true`) variant for read-only discovery and scans.
 
 The built-in Ollama route defaults to `http://localhost:11434/v1`. Put
 `OLLAMA_BASE_URL` or `RAVAGE_OLLAMA_MODEL` in `.env.ravage` when overriding
@@ -343,8 +347,8 @@ If the complete origin is authorized and the written ROE permits command or
 scanner execution, first prepare Docker, then add
 `--traffic-policy observe --tool-runtime docker` explicitly.
 
-If a local engagement also needs a separate public hosting sanity check, keep
-the active target as localhost and add the live website in brief context:
+For a separate public hosting check, list each authorized origin in
+`scope.in_scope` and set the live website in the brief.
 
 ```yaml
 context:
@@ -353,9 +357,11 @@ context:
     live_site: "https://example.com"
 ```
 
-When a Markdown report is written, Ravage runs a separate `hosting-layer` report
-agent after the localhost test and records `curl -I` results for HTTPS/HTTP apex
-and `www` variants in `report.md`.
+An unauthenticated live run can collect hosting headers when the brief permits
+external processes, the operator enables remote access, and the traffic policy
+is unrestricted observe mode. Ravage checks only the in-scope HTTP/HTTPS apex
+and `www` origins. Each external command makes the physical request total a
+lower bound. `ravage report` renders previously recorded hosting evidence offline.
 
 Use `web_application_assessment` for normal web tests and
 `api_security_assessment` for API-heavy targets. Specific classes like `xss`,

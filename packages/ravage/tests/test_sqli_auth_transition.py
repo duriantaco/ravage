@@ -468,7 +468,7 @@ scope:
   out_of_scope: []
 roe:
   max_rps: 20
-  no_destructive_actions: true
+  no_destructive_actions: false
   data_handling: "placeholders_only"
 objectives:
   - "capture_flag"

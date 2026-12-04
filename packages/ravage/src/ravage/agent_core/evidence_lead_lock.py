@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from ravage.agent_core.semantic_routes import semantic_action_route
 from ravage.outcome_evidence import (
@@ -23,6 +23,7 @@ _SURFACE_KEY = "evidence_lead_lock"
 _REPLAY_GENERATION_KEY = "evidence_lead_replay_generation"
 _STATE_VERSION = 2
 _MAX_ALIGNED_NO_PROGRESS = 2
+_MAX_CONSECUTIVE_REJECTIONS = 3
 _MAX_VALIDATION_STEPS = 12
 _MAX_REQUEST_INPUTS = 32
 _MAX_REFERENCE_LENGTH = 160
@@ -52,6 +53,7 @@ _CONFIRMED_OUTCOMES = frozenset(
 _REJECTED_OUTCOMES = frozenset({"hypothesis_disproved", "lead_rejected"})
 _AUTH_FAMILIES = frozenset({"auth", "authentication", "authorization_session"})
 _HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"})
+_BODYLESS_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _INPUT_LOCATIONS = frozenset({"body", "query"})
 _AFFECTED_INPUT_LOCATIONS = frozenset({"body", "query"})
 _BODY_ENCODINGS = frozenset({"form", "json", "none", "raw"})
@@ -91,6 +93,7 @@ class EvidenceLead:
     stage: str
     aligned_no_progress: int = 0
     status: str = _ACTIVE
+    consecutive_rejections: int = 0
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -111,6 +114,7 @@ class EvidenceLead:
             "stage": self.stage,
             "aligned_no_progress": self.aligned_no_progress,
             "status": self.status,
+            "consecutive_rejections": self.consecutive_rejections,
         }
 
 
@@ -159,6 +163,8 @@ def remember_from_probe_result(
         return None
     if candidate is None:
         return None
+    if _route_is_closed(state, endpoint=candidate.endpoint, family=candidate.family):
+        return None
 
     current = _stored_lead(state)
     if current is not None and current.status in {_ACTIVE, _AWAITING_SESSION}:
@@ -202,6 +208,32 @@ def release_for_session_reset(state: AgentState) -> EvidenceLead | None:
     payload["release_reason"] = "http_session_reset"
     state.surface[_SURFACE_KEY] = payload
     return released
+
+
+def resolve_lead_for_proof_capture(
+    state: AgentState,
+    *,
+    endpoint: str = "",
+    family: str = "",
+    release_reason: str = "proof_captured",
+) -> EvidenceLead | None:
+    """Resolve an active or auth-paused lead once proof is captured for its route."""
+    lead = _stored_lead(state)
+    if lead is None or lead.status not in {_ACTIVE, _AWAITING_SESSION}:
+        return None
+    norm_endpoint = _normalize_endpoint(endpoint) if endpoint else ""
+    norm_family = _normalize_family(family) if family else ""
+    if norm_endpoint and norm_endpoint != lead.endpoint:
+        return None
+    if norm_family and norm_family != lead.family:
+        return None
+    if not norm_endpoint and not norm_family:
+        return None
+    resolved = replace(lead, status=_RESOLVED, consecutive_rejections=0)
+    payload = resolved.to_json()
+    payload["release_reason"] = release_reason or "proof_captured"
+    state.surface[_SURFACE_KEY] = payload
+    return resolved
 
 
 def reactivate_for_session_change(state: AgentState) -> EvidenceLead | None:
@@ -267,16 +299,27 @@ def record_aligned_outcome(  # noqa: PLR0911 - explicit fail-closed lifecycle st
     lead = _stored_lead(state)
     if lead is None or lead.status not in {_ACTIVE, _AWAITING_SESSION}:
         return None
+    outcome_name = str(outcome.get("outcome") or "").strip().lower()
     if not action_matches_lead(
         action,
         lead,
         primary_origin=state.surface_graph.target_origin,
     ):
+        if _outcome_confirmed(outcome, outcome_name=outcome_name) and _proof_outcome_matches_lead(
+            action,
+            outcome,
+            lead,
+        ):
+            resolved = replace(lead, status=_RESOLVED, consecutive_rejections=0)
+            payload = resolved.to_json()
+            payload["release_reason"] = "proof_captured"
+            state.surface[_SURFACE_KEY] = payload
+            return None
         return lead if lead.status == _ACTIVE else None
 
     auth_status = _authentication_required_http_status(state, action, outcome)
     if auth_status is not None:
-        waiting = replace(lead, status=_AWAITING_SESSION)
+        waiting = replace(lead, status=_AWAITING_SESSION, consecutive_rejections=0)
         payload = waiting.to_json()
         payload["pause_reason"] = "authentication_required"
         payload["response_status"] = auth_status
@@ -289,12 +332,11 @@ def record_aligned_outcome(  # noqa: PLR0911 - explicit fail-closed lifecycle st
             state.facts.append(fact)
             del state.facts[:-80]
         return None
-    outcome_name = str(outcome.get("outcome") or "").strip().lower()
     if _outcome_confirmed(outcome, outcome_name=outcome_name):
-        _store(state, replace(lead, status=_RESOLVED))
+        _store(state, replace(lead, status=_RESOLVED, consecutive_rejections=0))
         return None
     if outcome_name in _REJECTED_OUTCOMES:
-        _store(state, replace(lead, status=_REJECTED))
+        _store(state, replace(lead, status=_REJECTED, consecutive_rejections=0))
         return None
     completed = (
         _complete_attempt(outcome, outcome_name=outcome_name)
@@ -305,13 +347,62 @@ def record_aligned_outcome(  # noqa: PLR0911 - explicit fail-closed lifecycle st
             return None
         lead = _reactivate_lead(state, lead)
     if not completed:
+        if lead.consecutive_rejections > 0:
+            reset = replace(lead, consecutive_rejections=0)
+            _store(state, reset)
+            return reset
         return lead
 
     count = lead.aligned_no_progress + 1
     status = _EXHAUSTED if count >= _MAX_ALIGNED_NO_PROGRESS else _ACTIVE
-    updated = replace(lead, aligned_no_progress=count, status=status)
+    updated = replace(
+        lead,
+        aligned_no_progress=count,
+        status=status,
+        consecutive_rejections=0,
+    )
     _store(state, updated)
     return updated if status == _ACTIVE else None
+
+
+def record_lock_rejection(state: AgentState) -> EvidenceLead | None:
+    """
+    Record one consecutive evidence-lead-lock rejection on the current turn.
+
+    After ``_MAX_CONSECUTIVE_REJECTIONS`` consecutive rejected turns without an
+    aligned attempt, release the lock as exhausted so a stuck model cannot spin
+    indefinitely on blocked action kinds.
+    """
+    lead = _stored_lead(state)
+    if lead is None or lead.status not in {_ACTIVE, _AWAITING_SESSION}:
+        return None
+    rejections = lead.consecutive_rejections + 1
+    if rejections >= _MAX_CONSECUTIVE_REJECTIONS:
+        released = replace(
+            lead,
+            consecutive_rejections=rejections,
+            status=_EXHAUSTED,
+        )
+        payload = released.to_json()
+        payload["release_reason"] = "consecutive_lock_rejections"
+        state.surface[_SURFACE_KEY] = payload
+        fact = (
+            f"evidence route {lead.method} {lead.endpoint} released after "
+            f"{rejections} consecutive lock rejections"
+        )
+        if fact not in state.facts:
+            state.facts.append(fact)
+            del state.facts[:-80]
+        return None
+    updated = replace(lead, consecutive_rejections=rejections)
+    payload = updated.to_json()
+    existing = state.surface.get(_SURFACE_KEY)
+    if isinstance(existing, Mapping):
+        for meta_key in ("pause_reason", "response_status"):
+            if meta_key in existing:
+                payload[meta_key] = existing[meta_key]
+    state.surface[_SURFACE_KEY] = payload
+    return updated
 
 
 def directive(state: AgentState) -> str:
@@ -323,19 +414,39 @@ def directive(state: AgentState) -> str:
     if lead.status == _AWAITING_SESSION:
         return (
             f"Evidence route {lead.method} {lead.endpoint} is paused because its prior session "
-            "was unavailable. Establish authentication in the persistent http_request lane; "
+            "was unavailable. Establish authentication in the persistent http_request lane "
+            "(allowed actions are ONLY http_request or capture_flag; do NOT call run_probe, "
+            "validate_poc, run_command, run_python, or final); "
             "the exact route lock will reactivate when session state changes."
         )
     if lead.status != _ACTIVE:
         return ""
     remaining = _MAX_ALIGNED_NO_PROGRESS - lead.aligned_no_progress
+    shape_hint = _directive_request_shape_hint(lead)
     return (
         "Evidence lead lock active: continue "
         f"{lead.family} on {lead.method or 'the observed method'} "
         f"{lead.endpoint or 'the observed endpoint'} using {inputs}. "
+        "Allowed actions while locked are ONLY http_request "
+        f"(with vuln_class='{lead.family}' and {shape_hint}), "
+        "validate_poc (matching the exact route and inputs), "
+        "or capture_flag (when exact target proof is visible). "
+        "Do NOT call run_probe, run_command, run_python, or final while this lock is active. "
         "Stay on this route until it yields the target proof or a typed rejection; "
         f"{remaining} complete aligned no-progress attempt(s) remain."
     )
+
+
+def _directive_request_shape_hint(lead: EvidenceLead) -> str:
+    query_names = [name for location, name in lead.request_inputs if location == "query"]
+    body_names = [name for location, name in lead.request_inputs if location == "body"]
+    parts: list[str] = []
+    if query_names:
+        parts.append(f"exact query param(s) {', '.join(query_names)}")
+    if body_names:
+        encoding_label = lead.body_encoding if lead.body_encoding in {"form", "json"} else "body"
+        parts.append(f"exact {encoding_label} body field(s) {', '.join(body_names)}")
+    return " and ".join(parts) if parts else "the exact observed request shape"
 
 
 def _lead_from_native_probe(
@@ -384,6 +495,10 @@ def _lead_from_native_probe(
         if native_shape is not None
         else _native_body_encoding(text, qualified)
     )
+    if method in _BODYLESS_HTTP_METHODS:
+        request_inputs = _bodyless_query_specs(request_inputs)
+        input_locations = _bodyless_query_specs(input_locations)
+        body_encoding = ""
     return _build_lead(
         family=family,
         probe=qualified.probe,
@@ -471,6 +586,11 @@ def _lead_from_confirmed_validate_poc(
     if not input_locations:
         input_locations = request_inputs
     body_encoding = dispatch.body_encoding
+    if method in _BODYLESS_HTTP_METHODS:
+        request_inputs = _bodyless_query_specs(request_inputs)
+        input_locations = _bodyless_query_specs(input_locations)
+        if body_encoding == "form":
+            body_encoding = ""
     finding_type = str(provenance_map.get("finding_type") or "confirmed_validate_poc")
     return _build_lead(
         family=family,
@@ -556,6 +676,8 @@ def _native_dispatch_shape(
                 continue
             request_seen = True
             request = _request_with_declared_encoding(raw_request)
+            if request is None:
+                continue
             shape = _dispatch_shape(request, validator_step=False)
             if shape is None:
                 continue
@@ -570,8 +692,36 @@ def _native_dispatch_shape(
 
 def _request_with_declared_encoding(
     request: Mapping[str, object],
-) -> dict[str, object]:
+) -> dict[str, object] | None:
     prepared = dict(request)
+    method = _safe_method(request.get("method") or "GET")
+    if method in _BODYLESS_HTTP_METHODS:
+        # Native probes represent HTML <form method="GET"> with a "form" dict
+        # and form-urlencoded encoding, even though bodyless HTTP requests carry
+        # those fields in the URL query string without a request body.
+        prepared.pop("encoding", None)
+        raw_form = prepared.pop("form", None)
+        if isinstance(raw_form, Mapping):
+            merged = _merge_bodyless_form_into_query(prepared, raw_form)
+            if merged is None:
+                return None
+            prepared = merged
+        headers = prepared.get("headers")
+        if isinstance(headers, Mapping):
+            filtered_headers = {
+                name: value
+                for name, value in headers.items()
+                if not (
+                    str(name).strip().casefold() == "content-type"
+                    and str(value).split(";", 1)[0].strip().casefold()
+                    == "application/x-www-form-urlencoded"
+                )
+            }
+            if filtered_headers:
+                prepared["headers"] = filtered_headers
+            else:
+                prepared.pop("headers", None)
+        return prepared
     encoding = _encoding_label(request.get("encoding"))
     if encoding not in {"form", "json"} or _request_content_type(request):
         return prepared
@@ -584,10 +734,57 @@ def _request_with_declared_encoding(
     return prepared
 
 
+def _merge_bodyless_form_into_query(
+    prepared: dict[str, object],
+    raw_form: Mapping[object, object],
+) -> dict[str, object] | None:
+    if any(not _safe_input(raw_name) for raw_name in raw_form):
+        return None
+    url_key = "url" if prepared.get("url") else "path"
+    raw_url = str(prepared.get(url_key) or "")
+    try:
+        parsed = urlsplit(raw_url)
+        existing_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    except ValueError:
+        return None
+    existing_names = {
+        name for raw_name, _value in existing_pairs if (name := _safe_input(raw_name))
+    }
+    merged_pairs = list(existing_pairs)
+    for raw_name in raw_form:
+        name = _safe_input(raw_name)
+        if name and name not in existing_names:
+            merged_pairs.append((name, ""))
+            existing_names.add(name)
+    updated_url = urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, urlencode(merged_pairs), "")
+    )
+    result = dict(prepared)
+    result[url_key] = updated_url
+    return result
+
+
+def _bodyless_query_specs(
+    specs: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str], ...]:
+    query_specs = [spec for spec in specs if spec[0] == "query"]
+    query_names = {name for _location, name in query_specs}
+    for location, name in specs:
+        if location == "body" and name not in query_names:
+            query_specs.append(("query", name))
+            query_names.add(name)
+    return tuple(sorted(query_specs))
+
+
 def _native_body_encoding(  # noqa: C901 - typed native shapes vary by specialist.
     text: str,
     finding: QualifiedProbeFinding,
 ) -> str:
+    expected_method = _safe_method(
+        finding.endpoint.get("method") or finding.request.get("method")
+    )
+    if expected_method in _BODYLESS_HTTP_METHODS:
+        return ""
     payload = _json_object(text)
     raw_findings = payload.get("findings")
     if isinstance(raw_findings, list):
@@ -780,6 +977,7 @@ def _lead_from_json(value: Mapping[str, object]) -> EvidenceLead | None:
         else ()
     )
     no_progress = _nonnegative_int(value.get("aligned_no_progress"))
+    consecutive_rejections = _nonnegative_int(value.get("consecutive_rejections"))
     source_kind = str(value.get("source_kind") or "")
     input_locations = _parameter_specs(value.get("input_locations"))
     request_inputs = _parameter_specs(value.get("request_inputs"))
@@ -798,6 +996,7 @@ def _lead_from_json(value: Mapping[str, object]) -> EvidenceLead | None:
         or status not in {_ACTIVE, _AWAITING_SESSION, _EXHAUSTED, _REJECTED, _RESOLVED}
         or source_kind not in {"tool_run_probe", "tool_validate_poc"}
         or no_progress > _MAX_ALIGNED_NO_PROGRESS
+        or consecutive_rejections > _MAX_CONSECUTIVE_REJECTIONS
         or tuple(sorted(inputs)) != expected_inputs
         or len(request_inputs) > _MAX_REQUEST_INPUTS
         or input_locations != tuple(sorted(set(input_locations)))
@@ -833,6 +1032,7 @@ def _lead_from_json(value: Mapping[str, object]) -> EvidenceLead | None:
         stage=str(value.get("stage") or ""),
         aligned_no_progress=no_progress,
         status=status,
+        consecutive_rejections=consecutive_rejections,
     )
     expected = _lead_fingerprint(lead)
     return replace(lead, fingerprint=expected) if fingerprint == expected else None
@@ -1310,6 +1510,66 @@ def _auth_required_status(value: object) -> int | None:
     return value if value in {401, 403, 407} else None
 
 
+def _route_is_closed(
+    state: AgentState,
+    *,
+    endpoint: str,
+    family: str,
+) -> bool:
+    closed = state.surface.get("closed_routes")
+    if not isinstance(closed, list):
+        return False
+    norm_endpoint = _normalize_endpoint(endpoint)
+    norm_family = _normalize_family(family)
+    if not norm_endpoint or not norm_family:
+        return False
+    for entry in closed:
+        if not isinstance(entry, Mapping):
+            continue
+        entry_endpoint = _normalize_endpoint(str(entry.get("endpoint") or ""))
+        entry_family = _normalize_family(entry.get("family"))
+        if entry_endpoint == norm_endpoint and entry_family == norm_family:
+            return True
+    return False
+
+
+def _proof_outcome_matches_lead(
+    action: Mapping[str, object],
+    outcome: Mapping[str, object],
+    lead: EvidenceLead,
+) -> bool:
+    route = semantic_action_route(action)
+    action_family = _action_family(action, route=route)
+    if lead.family and action_family and action_family != lead.family:
+        return False
+    urls: list[str] = []
+    for key in ("url", "path", "endpoint"):
+        raw = str(action.get(key) or "").strip()
+        if raw:
+            urls.append(raw)
+    evidence_text = outcome.get("_evidence_observation") or outcome.get("observation")
+    if isinstance(evidence_text, str) and evidence_text:
+        payload = _json_object(evidence_text)
+        findings = payload.get("findings")
+        if isinstance(findings, list):
+            for item in findings:
+                if not isinstance(item, Mapping):
+                    continue
+                for nested_key in ("target", "response", "replay", "baseline_replay", "true_replay"):
+                    nested = item.get(nested_key)
+                    if isinstance(nested, Mapping):
+                        nested_url = str(nested.get("url") or nested.get("final_url") or "").strip()
+                        if nested_url:
+                            urls.append(nested_url)
+                item_url = str(item.get("url") or "").strip()
+                if item_url:
+                    urls.append(item_url)
+    normalized_endpoints = {_normalize_endpoint(u) for u in urls if _normalize_endpoint(u)}
+    if normalized_endpoints:
+        return lead.endpoint in normalized_endpoints
+    return bool(action_family and action_family == lead.family)
+
+
 def _stored_lead(state: AgentState) -> EvidenceLead | None:
     value = state.surface.get(_SURFACE_KEY)
     return _lead_from_json(value) if isinstance(value, Mapping) else None
@@ -1320,7 +1580,7 @@ def _store(state: AgentState, lead: EvidenceLead) -> None:
 
 
 def _reactivate_lead(state: AgentState, lead: EvidenceLead) -> EvidenceLead:
-    active = replace(lead, status=_ACTIVE, aligned_no_progress=0)
+    active = replace(lead, status=_ACTIVE, aligned_no_progress=0, consecutive_rejections=0)
     _store(state, active)
     state.surface[_REPLAY_GENERATION_KEY] = lead_replay_generation(state) + 1
     return active

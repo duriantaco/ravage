@@ -40,6 +40,7 @@ class ProbeDisposition(StrEnum):
     NOT_APPLICABLE = "not_applicable"
     UNSUPPORTED = "unsupported"
     BLOCKED_BUDGET = "blocked_budget"
+    BLOCKED_POLICY = "blocked_policy"
     TRANSPORT_INCOMPLETE = "transport_incomplete"
 
 
@@ -63,6 +64,7 @@ _PLANNER_TERMINAL_DISPOSITIONS = frozenset(
         ProbeDisposition.NOT_APPLICABLE,
         ProbeDisposition.UNSUPPORTED,
         ProbeDisposition.BLOCKED_BUDGET,
+        ProbeDisposition.BLOCKED_POLICY,
     }
 )
 
@@ -538,6 +540,8 @@ def _limitations(  # noqa: C901, PLR0912
         limitations.add("unsupported_probe")
     if any(record.disposition is ProbeDisposition.BLOCKED_BUDGET for record in records):
         limitations.add("budget_blocked")
+    if any(record.disposition is ProbeDisposition.BLOCKED_POLICY for record in records):
+        limitations.add("traffic_policy_blocked")
     if any(record.disposition is ProbeDisposition.TRANSPORT_INCOMPLETE for record in records):
         limitations.add("transport_incomplete")
     if any(

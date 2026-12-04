@@ -288,6 +288,7 @@ Once an attack run starts, its canonical private machine-readable artifact is
 ravage observe RUN_DIR
 ravage audit verify RUN_DIR
 ravage report RUN_DIR --brief ravage-brief.yaml
+ravage report RUN_DIR --brief ravage-brief.yaml --output findings.sarif
 ~~~
 
 For structured HTTP captured by the agent graph:
@@ -301,6 +302,10 @@ The report includes evidence references, request-accounting quality, completion
 status, and the reason an incomplete run stopped. Missing or unreadable expected
 evidence makes the report incomplete; an empty incomplete report has `Unknown`
 risk. Never treat an unvalidated model assertion as a confirmed finding.
+
+The SARIF export reads saved findings offline. It includes redacted endpoint
+locations, report severity, evidence completeness, and CWE tags for recognized
+weakness classes.
 
 `ravage observe` prints a private, temporary access link. The observer requires
 authenticated requests for run data and actions and binds to loopback by default.

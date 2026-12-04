@@ -38,6 +38,7 @@ def test_cli_docker_runtime_setup_error_is_actionable_without_traceback(
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
     brief_path.write_text(_BRIEF_YAML, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
     runtime_error = "Docker daemon is not reachable. Start Docker Desktop and retry."
 
     def fail_runtime_setup(**_: object) -> None:

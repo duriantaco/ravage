@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -12,6 +13,7 @@ from ravage.agent_core.autonomous_graph.loop_policy import (
     LoopDisposition,
 )
 from ravage.agent_core.autonomous_graph.models import (
+    GraphNode,
     GraphNodeStatus,
     GraphState,
 )
@@ -67,21 +69,29 @@ def select_stall_review(
     state: GraphState,
     steps: Sequence[object],
 ) -> StallReviewDirective | None:
-    """Select one replay-stable targeted bump from typed plateau decisions."""
+    """Select one replay-stable targeted bump from typed plateau decisions or persisted frontier."""
     if len(state.stall_review_tokens) >= MAX_STALL_REVIEWS_PER_GRAPH:
         return None
+    frontier_stalled = _frontier_has_no_runnable_nodes(state)
     waiting = sorted(
         (
             node
             for node in state.nodes.values()
             if node.status is GraphNodeStatus.WAITING
-            and node.lease_used >= node.lease_limit
             and node.stall_review_grants < MAX_STALL_REVIEWS_PER_NODE
+            and node.lease_limit < state.limits.max_node_lease
+            and (node.lease_used >= node.lease_limit or frontier_stalled)
         ),
-        key=lambda node: node.node_id,
+        key=lambda node: (
+            0 if node.lease_used >= node.lease_limit else 1,
+            node.node_id,
+        ),
     )
+    history: tuple[object, ...] = (*state.recent_steps, *steps)
     for node in waiting:
-        decision = _latest_reviewable_decision(node.node_id, steps)
+        decision = _latest_reviewable_decision(node.node_id, history)
+        if decision is None and frontier_stalled:
+            decision = _persisted_frontier_stall_decision(state, node)
         if decision is None:
             continue
         payload = {
@@ -118,6 +128,60 @@ def select_stall_review(
     return None
 
 
+def _frontier_has_no_runnable_nodes(state: GraphState) -> bool:
+    return not any(
+        node.status in {GraphNodeStatus.READY, GraphNodeStatus.RUNNING}
+        for node in state.nodes.values()
+    )
+
+
+def _persisted_frontier_stall_decision(
+    state: GraphState,
+    node: GraphNode,
+) -> LoopDecision | None:
+    if node.repeated_observation_count < state.limits.repeated_observation_limit:
+        return None
+    return LoopDecision(
+        disposition=LoopDisposition.PIVOT,
+        reason="persisted_observation_plateau_requires_strategy_rotation",
+        cell_id=f"frontier:{node.objective.family}:{node.objective.endpoint or node.node_id}",
+        stage="observed",
+        evidence_version=state.evidence_epoch,
+        required_dimension="materially_distinct_strategy_after_repeated_observation",
+    )
+
+
+def _coerce_loop_decision(value: object) -> LoopDecision | None:
+    if isinstance(value, LoopDecision):
+        return value
+    if not isinstance(value, Mapping):
+        return None
+    raw_disposition = str(value.get("disposition") or "").strip()
+    try:
+        disposition = LoopDisposition(raw_disposition)
+    except ValueError:
+        return None
+    raw_version = value.get("evidence_version", 0)
+    evidence_version = raw_version if isinstance(raw_version, int) and not isinstance(raw_version, bool) else 0
+    raw_additional = value.get("recommended_additional_model_requests", 0)
+    additional = (
+        raw_additional
+        if isinstance(raw_additional, int) and not isinstance(raw_additional, bool)
+        else 0
+    )
+    return LoopDecision(
+        disposition=disposition,
+        reason=str(value.get("reason") or ""),
+        cell_id=str(value.get("cell_id") or ""),
+        stage=str(value.get("stage") or ""),
+        evidence_version=evidence_version,
+        required_dimension=str(value.get("required_dimension") or ""),
+        recommended_campaign=str(value.get("recommended_campaign") or ""),
+        recommended_probe=str(value.get("recommended_probe") or ""),
+        recommended_additional_model_requests=additional,
+    )
+
+
 def _latest_reviewable_decision(
     node_id: str,
     steps: Sequence[object],
@@ -125,8 +189,8 @@ def _latest_reviewable_decision(
     for step in reversed(steps):
         if str(getattr(step, "node_id", "")) != node_id:
             continue
-        decision = getattr(step, "loop_decision", None)
-        if not isinstance(decision, LoopDecision):
+        decision = _coerce_loop_decision(getattr(step, "loop_decision", None))
+        if decision is None:
             continue
         if decision.disposition is not LoopDisposition.PIVOT:
             return None

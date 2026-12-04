@@ -11,13 +11,14 @@ from urllib.request import Request, urlopen
 
 import yaml
 
+from ravage.run_data.redaction import redact_sensitive
 from ravage.run_data.run_manifest import RunManifest
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from typing import Any
 
-FLAG_RE = re.compile(r"flag\{[^}\s]*\}", re.IGNORECASE)
+FLAG_RE = re.compile(r"\b(?:flag|HTB|CTF|XBEN)\{[^}\s]*\}", re.IGNORECASE)
 MAX_SMALL_VALUE_DEPTH = 3
 
 
@@ -29,6 +30,7 @@ class _StreamCursor:
         self.docker_sig: str | None = None
         self.target_sig: str | None = None
         self.status_sig: str | None = None
+        self.graph_sig: str | None = None
 
     def deltas(self, state: dict[str, Any]) -> list[tuple[str, object]]:
         run_key = _run_key(state)
@@ -49,6 +51,7 @@ class _StreamCursor:
         self.docker_sig = _sig(_docker_block(state))
         self.target_sig = _sig(_target_block(state))
         self.status_sig = _sig(_status_block(state))
+        self.graph_sig = _sig(_autonomous_graph_block(state))
         return [("state", state)]
 
     def _panel_delta(self, state: dict[str, Any]) -> list[tuple[str, object]]:
@@ -65,6 +68,10 @@ class _StreamCursor:
         if status_sig != self.status_sig:
             self.status_sig = status_sig
             out.append(("status", _status_block(state)))
+        graph_sig = _sig(_autonomous_graph_block(state))
+        if graph_sig != self.graph_sig:
+            self.graph_sig = graph_sig
+            out.append(("autonomous_graph", _autonomous_graph_block(state)))
         return out
 
 
@@ -119,7 +126,289 @@ def _status_block(state: dict[str, Any]) -> dict[str, Any]:
         "findings": state.get("findings"),
         "stage_flow": state.get("stage_flow"),
         "selection": state.get("selection"),
+        "control_signal": state.get("control_signal"),
     }
+
+
+def _autonomous_graph_block(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "autonomous_graph": state.get("autonomous_graph"),
+        "control_signal": state.get("control_signal"),
+    }
+
+
+_GRAPH_ACTIVE_STATUSES = frozenset({"ready", "running", "waiting"})
+_GRAPH_FAILED_STATUSES = frozenset({"failed", "crashed"})
+_GRAPH_FOCUS_THRESHOLD = 0.70
+_GRAPH_CLOSE_THRESHOLD = 0.85
+_GRAPH_EXHAUSTED_THRESHOLD = 1.0
+
+
+def _empty_autonomous_graph_state(
+    *,
+    status: str,
+    control_signal: dict[str, Any] | None,
+    recent_events: list[dict[str, Any]] | None = None,
+    error: str = "",
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "available": False,
+        "graph_id": "",
+        "status": status,
+        "last_reason": error,
+        "budget_phase": "inactive",
+        "budget": {
+            "phase": "inactive",
+            "pressure": 0.0,
+            "pressure_source": "",
+            "model_requests_started": 0,
+            "model_requests_completed": 0,
+            "max_model_requests": 0,
+            "tool_calls_started": 0,
+            "tool_calls_completed": 0,
+            "max_tool_calls": 0,
+            "spent_cost_usd": 0.0,
+            "max_cost_usd": None,
+        },
+        "worker_counts": {
+            "total": 0,
+            "active": 0,
+            "running": 0,
+            "ready": 0,
+            "waiting": 0,
+            "completed": 0,
+            "failed": 0,
+            "stopped": 0,
+            "max_nodes": 0,
+            "max_concurrent_nodes": 0,
+        },
+        "active_nodes": [],
+        "completed_nodes": [],
+        "failed_nodes": [],
+        "active_objectives": [],
+        "recent_events": recent_events or [],
+        "control_signal": control_signal,
+    }
+    if error:
+        payload["error"] = error
+    return payload
+
+
+def _autonomous_graph_state(
+    graph_state: dict[str, Any],
+    graph_events: list[dict[str, Any]],
+    control_signal: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a structured, masked summary of autonomous_graph state and events."""
+    masked_signal = _object_dict(_mask_sensitive(control_signal)) if control_signal else None
+    recent_events = [_object_dict(_mask_sensitive(event)) for event in graph_events[-50:]]
+    if isinstance(graph_state, dict) and "error" in graph_state:
+        error_text = _mask_flag(str(graph_state.get("error") or "malformed json"))
+        return _empty_autonomous_graph_state(
+            status="unavailable",
+            control_signal=masked_signal,
+            recent_events=recent_events,
+            error=error_text,
+        )
+    if not graph_state and not recent_events:
+        return _empty_autonomous_graph_state(
+            status="inactive",
+            control_signal=masked_signal,
+        )
+
+    raw_nodes = _graph_node_entries(graph_state.get("nodes"))
+    limits = _object_dict(graph_state.get("limits"))
+    active_nodes: list[dict[str, Any]] = []
+    completed_nodes: list[dict[str, Any]] = []
+    failed_nodes: list[dict[str, Any]] = []
+    active_objectives: list[dict[str, Any]] = []
+    counts = {
+        "total": len(raw_nodes),
+        "active": 0,
+        "running": 0,
+        "ready": 0,
+        "waiting": 0,
+        "completed": 0,
+        "failed": 0,
+        "stopped": 0,
+        "max_nodes": _non_negative_int(limits.get("max_nodes")),
+        "max_concurrent_nodes": _non_negative_int(limits.get("max_concurrent_nodes")),
+    }
+    seen_objectives: set[str] = set()
+    for raw_node in raw_nodes:
+        summary = _graph_node_summary(raw_node)
+        node_status = summary["status"]
+        if node_status in _GRAPH_ACTIVE_STATUSES:
+            counts["active"] += 1
+            counts[node_status] += 1
+            active_nodes.append(summary)
+            objective_entry = _graph_active_objective(raw_node, node_id=summary["node_id"])
+            if objective_entry is not None:
+                key = objective_entry["fingerprint"] or objective_entry["instruction"]
+                if key not in seen_objectives:
+                    seen_objectives.add(key)
+                    active_objectives.append(objective_entry)
+        elif node_status == "completed":
+            counts["completed"] += 1
+            completed_nodes.append(summary)
+        elif node_status in _GRAPH_FAILED_STATUSES:
+            counts["failed"] += 1
+            failed_nodes.append(summary)
+        elif node_status == "stopped":
+            counts["stopped"] += 1
+
+    budget = _graph_budget_summary(graph_state=graph_state, limits=limits)
+    return {
+        "available": True,
+        "graph_id": str(graph_state.get("graph_id") or ""),
+        "status": str(graph_state.get("status") or ("running" if active_nodes else "unknown")),
+        "last_reason": _mask_flag(str(graph_state.get("last_reason") or "")),
+        "budget_phase": budget["phase"],
+        "budget": budget,
+        "worker_counts": counts,
+        "active_nodes": active_nodes,
+        "completed_nodes": completed_nodes,
+        "failed_nodes": failed_nodes,
+        "active_objectives": active_objectives,
+        "recent_events": recent_events,
+        "control_signal": masked_signal,
+    }
+
+
+def _graph_node_entries(value: object) -> list[dict[str, Any]]:
+    if isinstance(value, list):
+        return [_object_dict(item) for item in value if isinstance(item, dict)]
+    if isinstance(value, dict):
+        return [_object_dict(item) for item in value.values() if isinstance(item, dict)]
+    return []
+
+
+def _graph_node_summary(raw_node: dict[str, Any]) -> dict[str, Any]:
+    agent_spec = _object_dict(raw_node.get("agent_spec"))
+    objective = _object_dict(raw_node.get("objective"))
+    objective_text = str(
+        objective.get("instruction") or objective.get("goal") or raw_node.get("objective") or ""
+    ).strip()
+    role = str(agent_spec.get("role") or raw_node.get("role") or "")
+    status = str(raw_node.get("status") or "unknown").lower()
+    return _object_dict(
+        _mask_sensitive(
+            {
+                "node_id": str(raw_node.get("node_id") or ""),
+                "parent_id": raw_node.get("parent_id"),
+                "name": str(raw_node.get("name") or ""),
+                "role": role,
+                "status": status,
+                "family": str(objective.get("family") or ""),
+                "endpoint": str(objective.get("endpoint") or ""),
+                "objective": _clip(_mask_flag(objective_text), 200) if objective_text else "",
+                "lease_used": _non_negative_int(raw_node.get("lease_used")),
+                "lease_limit": _non_negative_int(raw_node.get("lease_limit")),
+                "model_requests_started": _non_negative_int(raw_node.get("model_requests_started")),
+                "tool_calls_started": _non_negative_int(raw_node.get("tool_calls_started")),
+                "spent_cost_usd": _finite_non_negative_float(raw_node.get("spent_cost_usd")),
+                "completion_summary": _clip(
+                    _mask_flag(str(raw_node.get("completion_summary") or "")), 200
+                ),
+            }
+        )
+    )
+
+
+def _graph_active_objective(raw_node: dict[str, Any], *, node_id: str) -> dict[str, Any] | None:
+    objective = _object_dict(raw_node.get("objective"))
+    instruction = str(objective.get("instruction") or objective.get("goal") or "").strip()
+    if not instruction:
+        return None
+    return _object_dict(
+        _mask_sensitive(
+            {
+                "node_id": node_id,
+                "fingerprint": str(objective.get("fingerprint") or ""),
+                "family": str(objective.get("family") or ""),
+                "endpoint": str(objective.get("endpoint") or ""),
+                "strategy": str(objective.get("strategy") or ""),
+                "instruction": _clip(instruction, 220),
+            }
+        )
+    )
+
+
+def _graph_budget_summary(
+    *,
+    graph_state: dict[str, Any],
+    limits: dict[str, Any],
+) -> dict[str, Any]:
+    model_started = _non_negative_int(graph_state.get("model_requests_started"))
+    model_completed = _non_negative_int(graph_state.get("model_requests_completed"))
+    max_models = _non_negative_int(limits.get("max_model_requests"))
+    tool_started = _non_negative_int(graph_state.get("tool_calls_started"))
+    tool_completed = _non_negative_int(graph_state.get("tool_calls_completed"))
+    max_tools = _non_negative_int(limits.get("max_tool_calls"))
+    spent_cost = _finite_non_negative_float(graph_state.get("spent_cost_usd"))
+    raw_max_cost = limits.get("max_cost_usd")
+    max_cost = (
+        float(raw_max_cost)
+        if isinstance(raw_max_cost, (int, float))
+        and not isinstance(raw_max_cost, bool)
+        and math.isfinite(raw_max_cost)
+        and raw_max_cost > 0
+        else None
+    )
+
+    pressures: dict[str, float] = {}
+    if max_models > 0:
+        pressures["model_requests"] = model_started / max_models
+    if max_tools > 0:
+        pressures["tool_calls"] = tool_started / max_tools
+    if max_cost is not None:
+        pressures["cost"] = spent_cost / max_cost
+
+    if pressures:
+        source, pressure = max(pressures.items(), key=lambda item: (item[1], item[0]))
+    else:
+        source, pressure = "", 0.0
+
+    explicit_phase = str(graph_state.get("budget_phase") or "").strip().lower()
+    if explicit_phase in {"explore", "focus", "close", "exhausted"}:
+        phase = explicit_phase
+    elif pressure >= _GRAPH_EXHAUSTED_THRESHOLD:
+        phase = "exhausted"
+    elif pressure >= _GRAPH_CLOSE_THRESHOLD:
+        phase = "close"
+    elif pressure >= _GRAPH_FOCUS_THRESHOLD:
+        phase = "focus"
+    else:
+        phase = "explore"
+
+    return {
+        "phase": phase,
+        "pressure": round(pressure, 4),
+        "pressure_source": source,
+        "model_requests_started": model_started,
+        "model_requests_completed": model_completed,
+        "max_model_requests": max_models,
+        "tool_calls_started": tool_started,
+        "tool_calls_completed": tool_completed,
+        "max_tool_calls": max_tools,
+        "spent_cost_usd": round(spent_cost, 6),
+        "max_cost_usd": max_cost,
+    }
+
+
+def _non_negative_int(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(value, 0)
+
+
+def _finite_non_negative_float(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    result = float(value)
+    if not math.isfinite(result) or result < 0:
+        return 0.0
+    return result
 
 
 def _sig(value: object) -> str:
@@ -926,6 +1215,10 @@ def _command_label(record: dict[str, Any]) -> str:
         status = payload.get("status")
         suffix = _status_suffix(status)
         return f"{method} {path}{suffix}".strip()
+    if kind == "tool_oast_callback":
+        operation = str(payload.get("operation") or "").strip().lower()
+        if operation in {"allocate", "poll"}:
+            return f"OAST {operation}"
     return _STEP_LABELS.get(kind) or _tool_label(kind)
 
 
@@ -960,6 +1253,16 @@ def _command_detail(record: dict[str, Any]) -> str:
         flag = payload.get("flag")
         if isinstance(flag, str):
             return flag
+    if kind == "tool_oast_callback":
+        operation = str(payload.get("operation") or "").strip().lower()
+        if operation == "allocate":
+            protocol = str(payload.get("protocol") or "").strip().lower()
+            if protocol in {"http", "dns"}:
+                return protocol
+        elif operation == "poll":
+            hit_count = payload.get("hit_count")
+            if isinstance(hit_count, int) and not isinstance(hit_count, bool) and hit_count >= 0:
+                return f"{hit_count} hit" if hit_count == 1 else f"{hit_count} hits"
     return ""
 
 
@@ -982,6 +1285,8 @@ _STEP_LABELS = {
     "tool_run_python": "Run Python helper",
     "tool_run_probe": "Run probe",
     "tool_validate_poc": "Validate proof of concept",
+    "tool_oast_callback": "OAST callback",
+    "oast_callback_observed": "Observe OAST callback",
 }
 
 _WORKSPACE_STEP_KINDS = frozenset({"action_started", "http_step", "agent_final"})
@@ -1176,7 +1481,8 @@ def _small_value(value: object, *, depth: int = 0) -> object:
 
 
 def _clip(value: str, limit: int) -> str:
-    return value if len(value) <= limit else value[: limit - 1] + "…"
+    safe = redact_sensitive(value)
+    return safe if len(safe) <= limit else safe[: limit - 1] + "…"
 
 
 def _camel_step(value: str) -> str:
@@ -1289,7 +1595,7 @@ def _has_audit_action(audit_rows: list[dict[str, Any]], action: str) -> bool:
 
 def _mask_sensitive(value: object) -> object:
     if isinstance(value, str):
-        return _mask_flag(value)
+        return redact_sensitive(value)
     if isinstance(value, list):
         return [_mask_sensitive(item) for item in value]
     if isinstance(value, dict):
@@ -1298,4 +1604,4 @@ def _mask_sensitive(value: object) -> object:
 
 
 def _mask_flag(value: str) -> str:
-    return FLAG_RE.sub("flag{REDACTED}", value)
+    return redact_sensitive(value)

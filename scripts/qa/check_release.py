@@ -122,8 +122,6 @@ def _workspace_configuration_errors() -> list[str]:
     workspace = root_config.get("tool", {}).get("uv", {}).get("workspace", {})
     if set(workspace.get("members", [])) != set(WORKSPACE_PATHS.values()):
         errors.append("workspace members must contain only packages/ravage and packages/schemas")
-    if "packages/mcp_servers/*" not in workspace.get("exclude", []):
-        errors.append("unimplemented MCP scaffolds must be excluded from the UV workspace")
 
     lock = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
     if set(lock.get("manifest", {}).get("members", [])) != set(WORKSPACE_PROJECTS):

@@ -4,7 +4,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from ravage.traffic.redaction import redact_headers, redact_text, sanitize_url
 from ravage.web_core.http_probe import ProbeResponse, ProbeSession
@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 
 _HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH"})
 _BODYLESS_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_HTTP_PATH_SAFE = "/:@-._~!$&'()*+,;=%"
+_HTTP_QUERY_SAFE = "/?:@-._~!$&'()*+,;=%"
 _MAX_STEPS = 12
 _MAX_ARTIFACT_ERROR_CHARS = 2_048
 _EMBEDDED_URL_RE = re.compile(
@@ -199,7 +201,7 @@ def _execute_step(
     timeout_seconds: int,
 ) -> ProbeResponse:
     method = str(step.get("method") or "GET").upper()
-    url = _step_location(step, fallback=target_url)
+    url = _transport_step_url(_step_location(step, fallback=target_url))
     headers = _string_dict(step.get("headers"))
     data: bytes | None
     if step.get("form") is not None:
@@ -415,6 +417,8 @@ def _step_validation_error(value: object) -> str:  # noqa: C901, PLR0911
         location = value.get(location_field)
         if location is not None and not isinstance(location, str):
             return f"{location_field} must be a string"
+        if isinstance(location, str) and ("\r" in location or "\n" in location):
+            return f"{location_field} cannot contain CR/LF control characters"
     if not _step_location(value):
         return "requires url or path"
 
@@ -444,6 +448,19 @@ def _step_location(step: dict[str, Any], *, fallback: str = "") -> str:
         if isinstance(value, str) and value.strip():
             return value
     return fallback
+
+
+def _transport_step_url(url: str) -> str:
+    parsed = urlsplit(url)
+    return urlunsplit(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            quote(parsed.path, safe=_HTTP_PATH_SAFE),
+            quote(parsed.query, safe=_HTTP_QUERY_SAFE),
+            parsed.fragment,
+        )
+    )
 
 
 def _int_or_none(value: object) -> int | None:

@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
+    from .interactive_flows import InteractiveAuthOptions
     from .sessions import HealthCheckCallback, IdentitySecrets, LoginCallback
 
 AuthPreflightStageName = Literal["configuration", "secrets", "login", "health"]
@@ -120,6 +121,7 @@ def run_auth_preflight(
     env_file: Path | None = None,
     timeout_seconds: int = 10,
     allow_remote_target: bool = False,
+    interactive_options: InteractiveAuthOptions | None = None,
 ) -> AuthPreflightResult:
     """
     Validate and establish one configured identity without creating run artifacts.
@@ -167,7 +169,11 @@ def run_auth_preflight(
     flow = selected.flow.kind
 
     try:
-        profile = identity_profile_from_config(authentication, alias)
+        profile = identity_profile_from_config(
+            authentication,
+            alias,
+            interactive_options=interactive_options,
+        )
     except UnsupportedConfiguredAuthFlowError:
         return _failed_result(
             alias,
@@ -231,6 +237,7 @@ def run_auth_preflight(
             in_scope=brief.scope.in_scope,
             out_of_scope=brief.scope.out_of_scope,
             max_rps=brief.roe.max_rps,
+            no_destructive_actions=brief.roe.no_destructive_actions,
         )
     except (TypeError, ValueError):
         return _failed_result(
@@ -242,8 +249,17 @@ def run_auth_preflight(
             "the target URL or engagement scope is invalid for this check",
         )
     configured_endpoints = [selected.health_check.endpoint.url]
-    if selected.flow.endpoint is not None:
-        configured_endpoints.append(selected.flow.endpoint.url)
+    for candidate_endpoint in (
+        selected.flow.endpoint,
+        selected.flow.refresh_endpoint,
+        selected.flow.totp.mfa_endpoint if selected.flow.totp is not None else None,
+        selected.flow.token_endpoint,
+        selected.flow.acs_endpoint,
+        selected.flow.discovery_endpoint,
+        selected.flow.idp_endpoint,
+    ):
+        if candidate_endpoint is not None and candidate_endpoint.scope == "target":
+            configured_endpoints.append(candidate_endpoint.url)
     if any(not base_session.in_scope(url) for url in configured_endpoints):
         return _failed_result(
             alias,
@@ -368,6 +384,9 @@ def _instrument_profile(profile: IdentityProfile, state: _ExecutionState) -> Ide
         login=login,
         health_check=health,
         secrets=profile.secrets,
+        health_check_ttl_seconds=profile.health_check_ttl_seconds,
+        token_header_name=profile.token_header_name,
+        token_prefix=profile.token_prefix,
     )
 
 
@@ -382,6 +401,9 @@ def _instrument_login(
         state.login_started = True
         try:
             result = callback(session, secrets)
+        except UnsupportedConfiguredAuthFlowError:
+            state.login_reason = "unsupported_flow"
+            raise
         except ConfiguredAuthenticationError:
             state.login_reason = "login_configuration_error"
             raise

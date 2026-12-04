@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import subprocess
+from pathlib import Path
 from typing import TYPE_CHECKING, Never
 from uuid import UUID, uuid4
 
@@ -30,7 +31,6 @@ from ravage.web_core.poc_validator import validate_http_poc
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-    from pathlib import Path
 
 
 def test_action_parser_accepts_probe_and_poc_actions() -> None:
@@ -2040,7 +2040,7 @@ def test_probe_event_keeps_display_summary_when_raw_result_is_artifacted(
             engagement_id=uuid4(),
             repeat_count=1,
             max_observation_chars=2_000,
-            max_transcript_chars=20_000,
+            max_transcript_chars=8_000,
             action_id="probe-display-summary",
         )
     finally:
@@ -2051,6 +2051,13 @@ def test_probe_event_keeps_display_summary_when_raw_result_is_artifacted(
     payload = event["payload"]
     assert isinstance(payload, dict)
     assert isinstance(payload["result"], dict)
+    event_text = Path(payload["result"]["artifact_path"]).read_text(encoding="utf-8")
+    transcript = json.loads(workspace.transcript_path.read_text(encoding="utf-8"))
+    transcript_text = Path(transcript["content"]["artifact_path"]).read_text(encoding="utf-8")
+    assert event_text == transcript_text
+    artifact = json.loads(event_text)
+    assert artifact["truncated"] is True
+    assert len(event_text) <= 8_000 < artifact["original_chars"]
     assert payload["display_summary"] == {
         "probe": "xss_context",
         "summary": "tested reflected contexts",

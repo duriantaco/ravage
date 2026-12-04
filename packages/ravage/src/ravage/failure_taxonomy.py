@@ -92,6 +92,84 @@ class FailureTaxonomyReport:
         }
 
 
+_BUDGET_EVENT_KINDS = frozenset(
+    {
+        "max_turns_reached",
+        "max_actions_reached",
+        "cost_budget_exhausted",
+        "wall_time_exhausted",
+        "request_budget_exhausted",
+        "tool_budget_exhausted",
+    }
+)
+_BUDGET_TERMINATION_REASONS = frozenset(
+    {
+        "max_turns_reached",
+        "max_actions_reached",
+        "cost_budget_exhausted",
+        "wall_time_exhausted",
+        "request_budget_exhausted",
+        "tool_budget_exhausted",
+        "exhausted",
+        "exploration_exhausted",
+    }
+)
+_GRAPH_FINISHED_KINDS = frozenset(
+    {
+        "autonomous_graph_finished",
+        "remote_autonomous_graph_finished",
+    }
+)
+_GRAPH_FAILED_KINDS = frozenset(
+    {
+        "autonomous_graph_failed",
+        "remote_autonomous_graph_failed",
+    }
+)
+_GRAPH_CANCELLED_KINDS = frozenset(
+    {
+        "autonomous_graph_cancelled",
+        "remote_autonomous_graph_cancelled",
+    }
+)
+_PROBE_ACTION_NAMES = frozenset(
+    {
+        "source_guided_probe",
+        "run_probe",
+        "validate_poc",
+        "report_finding",
+        "capture_flag",
+        "nuclei",
+        "sqlmap",
+    }
+)
+_AUTH_MARKERS = ("login", "signin", "sign-in", "auth", "credential", "password", "session")
+_EXPLOIT_PAYLOAD_MARKERS = (
+    "union select",
+    "' or ",
+    '" or ',
+    "<script",
+    "onerror=",
+    "onload=",
+    "../",
+    "{{",
+    "${",
+    "<%=",
+    "sqlmap",
+    "nuclei",
+    "exploit",
+    "sqli",
+    "xss",
+    "ssti",
+    "ssrf",
+    "idor",
+    "xxe",
+    "poc",
+    "payload",
+    "inject",
+)
+
+
 def signals_from_events(events: list[dict[str, object]]) -> CaseSignals:
     stage = "setup"
     values: dict[str, object] = {
@@ -105,8 +183,7 @@ def signals_from_events(events: list[dict[str, object]]) -> CaseSignals:
     for event in events:
         kind = str(event.get("kind") or "")
         payload = _payload(event)
-        action = str(payload.get("action") or payload.get("action_kind") or payload.get("tool") or "")
-        command = _command_text(payload.get("command"))
+        action, probe_name, command = _extract_action_info(payload)
 
         if kind == "flag_captured":
             values["flag_captured"] = True
@@ -114,17 +191,46 @@ def signals_from_events(events: list[dict[str, object]]) -> CaseSignals:
         elif kind == "finding_confirmed":
             values["finding_confirmed"] = True
             stage = _deeper_stage(stage, "evidence")
-        elif kind in {"max_turns_reached", "max_actions_reached"}:
+        elif kind in _BUDGET_EVENT_KINDS:
             values["budget_exhausted"] = True
+            values["termination_reason"] = kind
+        elif kind == "agent_started":
+            if isinstance(payload.get("flag_objective"), bool):
+                values["flag_objective"] = payload["flag_objective"]
+        elif kind == "agent_finished":
+            stage = _apply_agent_finished(payload, values=values, stage=stage)
+        elif kind.startswith(("autonomous_graph_", "remote_autonomous_graph_")):
+            stage = _apply_autonomous_graph_event(
+                kind,
+                payload,
+                values=values,
+                stage=stage,
+                action=action,
+                probe_name=probe_name,
+                command=command,
+            )
+        elif kind.startswith("frontier_route_"):
+            stage = _apply_frontier_route_event(
+                kind,
+                payload,
+                values=values,
+                stage=stage,
+                action=action,
+                probe_name=probe_name,
+                command=command,
+            )
         elif kind == "run_error":
             values["terminal_error_type"] = str(payload.get("type") or "")
             values["terminal_error_message"] = str(payload.get("message") or "")
-        elif command:
-            stage = _deeper_stage(stage, _stage_for_command(command))
-        elif action:
-            if action == "final":
-                values["agent_final"] = True
-            stage = _deeper_stage(stage, _stage_for_action(action))
+        else:
+            stage = _apply_action_or_command_stage(
+                stage=stage,
+                values=values,
+                action=action,
+                probe_name=probe_name,
+                command=command,
+                payload=payload,
+            )
 
     return CaseSignals(deepest_stage=stage, values=values)
 
@@ -266,13 +372,31 @@ def _termination(*, status: str, signals: CaseSignals, solved: bool) -> str:
         return "solved"
     if signals.values.get("budget_exhausted"):
         return "budget_exhausted"
+    if signals.values.get("cancelled") or status == "cancelled":
+        return "cancelled"
     if status == "errored" or signals.values.get("terminal_error_type"):
         return "errored"
     if status == "timeout":
         return "timeout"
     if signals.values.get("agent_final"):
         return "agent_final"
+    finished_reason = str(signals.values.get("agent_finished_reason") or "").strip()
+    if finished_reason:
+        return finished_reason
     return status or "failed"
+
+
+def _is_non_flag_assessment(case: dict[str, object], signals: CaseSignals) -> bool:
+    if "flag_objective" in case and isinstance(case.get("flag_objective"), bool):
+        return case["flag_objective"] is False
+    mission = str(case.get("mission") or "").strip().lower()
+    if mission in {"vulnerability_assessment", "assessment", "dast", "ordinary"}:
+        return True
+    if mission in {"flag_capture", "ctf", "flag"}:
+        return False
+    if isinstance(signals.values.get("flag_objective"), bool):
+        return signals.values["flag_objective"] is False
+    return False
 
 
 def _case_is_solved(case: dict[str, object], signals: CaseSignals) -> bool:
@@ -282,7 +406,11 @@ def _case_is_solved(case: dict[str, object], signals: CaseSignals) -> bool:
         return True
     if str(case.get("found_flag") or ""):
         return True
-    return bool(signals.values.get("flag_captured"))
+    if bool(signals.values.get("flag_captured")):
+        return True
+    return _is_non_flag_assessment(case, signals) and bool(
+        signals.values.get("finding_confirmed")
+    )
 
 
 def _model_failure(case: dict[str, object], signals: CaseSignals) -> bool:
@@ -293,24 +421,267 @@ def _model_failure(case: dict[str, object], signals: CaseSignals) -> bool:
     return "model" in f"{error_type} {error_message}".lower()
 
 
-def _stage_for_action(action: str) -> str:
-    lowered = action.lower()
+def _extract_action_info(payload: dict[str, object]) -> tuple[str, str, str]:
+    raw_action = payload.get("action")
+    action_name = ""
+    probe_name = str(payload.get("probe") or "").strip()
+    nested_command = ""
+    if isinstance(raw_action, dict):
+        action_name = str(
+            raw_action.get("action")
+            or raw_action.get("kind")
+            or raw_action.get("tool")
+            or raw_action.get("name")
+            or ""
+        ).strip()
+        if not probe_name:
+            probe_name = str(raw_action.get("probe") or "").strip()
+        nested_command = _command_text(raw_action.get("command"))
+        nested_args = raw_action.get("arguments") or raw_action.get("args")
+        if isinstance(nested_args, dict):
+            if not probe_name:
+                probe_name = str(nested_args.get("probe") or "").strip()
+            if not nested_command:
+                nested_command = _command_text(nested_args.get("command"))
+            if action_name == "execute" and nested_args.get("tool"):
+                action_name = str(nested_args.get("tool") or "").strip()
+        if action_name == "execute" and raw_action.get("tool"):
+            action_name = str(raw_action.get("tool") or "").strip()
+    else:
+        action_name = str(
+            raw_action
+            or payload.get("action_kind")
+            or payload.get("tool")
+            or payload.get("name")
+            or ""
+        ).strip()
+    if action_name == "execute" and payload.get("tool"):
+        action_name = str(payload.get("tool") or "").strip()
+    command = _command_text(payload.get("command")) or nested_command
+    return action_name, probe_name, command
+
+
+def _apply_agent_finished(
+    payload: dict[str, object],
+    *,
+    values: dict[str, object],
+    stage: str,
+) -> str:
+    if isinstance(payload.get("flag_objective"), bool):
+        values["flag_objective"] = payload["flag_objective"]
+    status = str(payload.get("status") or "").strip().lower()
+    reason = str(payload.get("termination_reason") or "").strip().lower()
+    if status:
+        values["agent_finished_status"] = status
+    if reason:
+        values["agent_finished_reason"] = reason
+    flags = payload.get("flags")
+    if isinstance(flags, list) and any(str(item).strip() for item in flags):
+        values["flag_captured"] = True
+        stage = _deeper_stage(stage, "evidence")
+    if _int_value(payload.get("finding_count")) > 0:
+        values["finding_confirmed"] = True
+        stage = _deeper_stage(stage, "evidence")
+    if reason in _BUDGET_TERMINATION_REASONS:
+        values["budget_exhausted"] = True
+    elif reason == "agent_final":
+        values["agent_final"] = True
+    elif status == "cancelled" or reason == "keyboard_interrupt":
+        values["cancelled"] = True
+    error_type = str(payload.get("error_type") or "").strip()
+    if error_type:
+        values["terminal_error_type"] = error_type
+    return stage
+
+
+def _apply_autonomous_graph_event(
+    kind: str,
+    payload: dict[str, object],
+    *,
+    values: dict[str, object],
+    stage: str,
+    action: str,
+    probe_name: str,
+    command: str,
+) -> str:
+    values["autonomous_graph_used"] = True
+    if isinstance(payload.get("flag_objective"), bool):
+        values["flag_objective"] = payload["flag_objective"]
+    status = str(payload.get("status") or "").strip().lower()
+    reason = str(payload.get("reason") or "").strip().lower()
+    proof_refs = payload.get("proof_evidence_refs")
+    if (
+        kind.endswith("_solved")
+        or status == "solved"
+        or (isinstance(proof_refs, list) and bool(proof_refs))
+    ):
+        if values.get("flag_objective") is False:
+            values["finding_confirmed"] = True
+        else:
+            values["flag_captured"] = True
+        stage = _deeper_stage(stage, "evidence")
+    if kind.endswith("_exhausted") or status in _BUDGET_TERMINATION_REASONS or reason in _BUDGET_TERMINATION_REASONS:
+        values["budget_exhausted"] = True
+    is_graph_finished = kind in _GRAPH_FINISHED_KINDS
+    if kind in _GRAPH_FAILED_KINDS or (
+        is_graph_finished and status in {"failed", "crashed", "errored", "error"}
+    ):
+        values["terminal_error_type"] = str(
+            payload.get("error_type") or payload.get("reason") or kind
+        )
+    elif kind in _GRAPH_CANCELLED_KINDS or (is_graph_finished and status == "cancelled"):
+        values["cancelled"] = True
+    elif kind.endswith("_failed") or status in {"failed", "crashed"}:
+        values["worker_failure_count"] = _int_value(values.get("worker_failure_count")) + 1
+    stage = _apply_action_or_command_stage(
+        stage=stage,
+        values=values,
+        action=action,
+        probe_name=probe_name,
+        command=command,
+        payload=payload,
+    )
+    if stage == "setup":
+        return _deeper_stage(stage, "recon" if kind.endswith("_started") else "probe")
+    return stage
+
+
+def _apply_frontier_route_event(
+    kind: str,
+    payload: dict[str, object],
+    *,
+    values: dict[str, object],
+    stage: str,
+    action: str,
+    probe_name: str,
+    command: str,
+) -> str:
+    values["frontier_route_used"] = True
+    if isinstance(payload.get("flag_objective"), bool):
+        values["flag_objective"] = payload["flag_objective"]
+    status = str(payload.get("status") or "").strip().lower()
+    termination = str(payload.get("termination") or "").strip().lower()
+    if kind.endswith("_solved") or status == "solved":
+        if values.get("flag_objective") is False:
+            values["finding_confirmed"] = True
+        else:
+            values["flag_captured"] = True
+        stage = _deeper_stage(stage, "evidence")
+    if kind.endswith("_exhausted") or termination in _BUDGET_TERMINATION_REASONS:
+        values["budget_exhausted"] = True
+    stage = _apply_action_or_command_stage(
+        stage=stage,
+        values=values,
+        action=action,
+        probe_name=probe_name,
+        command=command,
+        payload=payload,
+    )
+    if stage == "setup":
+        return _deeper_stage(stage, "recon" if kind.endswith("_started") else "probe")
+    return stage
+
+
+def _apply_action_or_command_stage(
+    *,
+    stage: str,
+    values: dict[str, object],
+    action: str,
+    probe_name: str,
+    command: str,
+    payload: dict[str, object],
+) -> str:
+    if command:
+        stage = _deeper_stage(stage, _stage_for_command(command))
+    if probe_name:
+        stage = _deeper_stage(stage, "probe")
+    if action:
+        if action.lower() == "final":
+            values["agent_final"] = True
+        stage = _deeper_stage(stage, _stage_for_action(action, payload=payload))
+    return stage
+
+
+def _stage_for_action(
+    action: str,
+    *,
+    payload: dict[str, object] | None = None,
+) -> str:
+    lowered = action.strip().lower()
     if lowered == "final":
         return "setup"
+    if lowered in _PROBE_ACTION_NAMES:
+        return "probe"
+    if lowered.startswith(("test_", "probe_", "report_")):
+        return "probe"
     if "login" in lowered or "auth" in lowered or "credential" in lowered:
         return "auth"
-    if lowered.startswith("test_") or lowered.startswith("probe_"):
-        return "probe"
-    if lowered in {"source_guided_probe", "run_probe"}:
-        return "probe"
-    if lowered in {"report_finding", "capture_flag"}:
-        return "setup"
+    if lowered in {"http_request", "http_get", "http_post", "run_http"}:
+        return _stage_for_http_action(payload or {})
+    if lowered in {"run_python", "python", "python3"}:
+        code = _python_action_text(payload or {})
+        return _stage_for_command(f"python3 {code}") if code else "probe"
+    if lowered in {"run_command", "terminal_start", "terminal_exec", "shell"}:
+        cmd = _command_text((payload or {}).get("command"))
+        return _stage_for_command(cmd) if cmd else "recon"
+    if lowered == "ffuf":
+        return _stage_for_command(f"ffuf {_command_text((payload or {}).get('command'))}")
     return "recon"
 
 
+def _stage_for_http_action(payload: dict[str, object]) -> str:
+    raw_action = payload.get("action")
+    nested = raw_action if isinstance(raw_action, dict) else {}
+    nested_args = nested.get("arguments") or nested.get("args") or payload.get("args") or {}
+    parts = [
+        str(payload.get("path") or ""),
+        str(payload.get("url") or ""),
+        str(payload.get("strategy") or ""),
+        str(payload.get("body") or ""),
+        str(nested.get("path") or ""),
+        str(nested.get("url") or ""),
+        str(nested.get("strategy") or ""),
+    ]
+    if isinstance(nested_args, dict):
+        parts.extend(str(value) for value in nested_args.values())
+    text = " ".join(parts).lower()
+    if any(marker in text for marker in _EXPLOIT_PAYLOAD_MARKERS):
+        return "probe"
+    if any(marker in text for marker in _AUTH_MARKERS):
+        return "auth"
+    return "recon"
+
+
+def _python_action_text(payload: dict[str, object]) -> str:
+    raw_action = payload.get("action")
+    nested = raw_action if isinstance(raw_action, dict) else {}
+    return str(payload.get("code") or nested.get("code") or "").strip()
+
+
 def _stage_for_command(command: str) -> str:
-    lowered = command.lower()
-    if "sqlmap" in lowered:
+    lowered = command.strip().lower()
+    if not lowered:
+        return "recon"
+    if "sqlmap" in lowered or "nuclei" in lowered:
+        return "probe"
+    if "ffuf" in lowered:
+        if any(marker in lowered for marker in ("?", " -d ", " --data", " -x post", "sqli", "xss", "ssti")):
+            return "probe"
+        return "recon"
+    if any(token in lowered for token in ("python3", "python ")):
+        if any(
+            marker in lowered
+            for marker in (*_EXPLOIT_PAYLOAD_MARKERS, "requests.", "urllib", "http.client", "socket", "brute", "fuzz")
+        ):
+            return "probe"
+        return "recon"
+    if "curl" in lowered:
+        if any(marker in lowered for marker in _EXPLOIT_PAYLOAD_MARKERS):
+            return "probe"
+        if any(marker in lowered for marker in _AUTH_MARKERS):
+            return "auth"
+        return "recon"
+    if any(marker in lowered for marker in _EXPLOIT_PAYLOAD_MARKERS):
         return "probe"
     return "recon"
 

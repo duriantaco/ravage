@@ -27,7 +27,7 @@ credentials.
 
 ```bash
 ravage lab up ravage-node-market-box
-ravage attack examples/labs/ravage-node-market-box/brief.yaml \
+ravage attack examples/labs/ravage-node-market-box/brief.active.yaml \
   --model-profile hosted-openai \
   --model-tier low \
   --allow-paid-models
@@ -35,8 +35,14 @@ ravage attack examples/labs/ravage-node-market-box/brief.yaml \
 
 Default URL: `http://127.0.0.1:8092`
 
-The default brief is strict black-box: target URL, rules, win condition, and
-live observations only. Use `brief.assisted.yaml` only when modeling a real
+`brief.active.yaml` is the strict black-box active lab brief
+(`roe.no_destructive_actions: false`) for active verification probes,
+state-changing requests, and differential replay. The default `brief.yaml` is
+the passive (`roe.no_destructive_actions: true`) variant for read-only surface
+discovery and passive checks (for example,
+`ravage scan examples/labs/ravage-node-market-box/brief.yaml --probe surface_map`).
+In both black-box modes, the agent gets the target URL, rules, win condition,
+and live observations only. Use `brief.assisted.yaml` only when modeling a real
 client engagement where the rules of engagement provide a seed buyer account:
 
 ```bash

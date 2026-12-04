@@ -55,6 +55,11 @@ class _DomExecutionRun:
     errors: list[str] = field(default_factory=list)
     best_execution: dict[str, object] | None = None
     best_telemetry: BrowserObservation | None = None
+    render_count: int = 0
+    browser_launched_count: int = 0
+    metered_request_count: int = 0
+    all_renders_metered_exact: bool = True
+    any_available_unmetered_render: bool = False
 
 
 def probe_dom_execution(
@@ -76,6 +81,8 @@ def probe_dom_execution(
                 status.reason,
                 "enable with: pip install playwright && playwright install chromium",
             ],
+            http_request_count=0,
+            http_request_count_status="exact",
         )
     initial_budget = _dom_execution_budget_for_backend(status)
     run = _DomExecutionRun(
@@ -224,7 +231,7 @@ def _attempt_dom_execution_payload(
         run=run,
     )
     if not observation.available:
-        return _dom_execution_backend_unavailable_result(observation.reason, run.requests)
+        return _dom_execution_backend_unavailable_result(observation.reason, run)
 
     proofs = _collect_dom_payload_proofs(
         session=session,
@@ -266,6 +273,14 @@ def _render_and_record_dom_probe(
         render_url_fn=render_url_fn,
         render_request_fn=render_request_fn,
     )
+    run.render_count += 1
+    run.metered_request_count += max(0, int(observation.metered_request_count))
+    if observation.browser_launched:
+        run.browser_launched_count += 1
+    if not (observation.traffic_metered and observation.http_request_count_status == "exact"):
+        run.all_renders_metered_exact = False
+        if observation.available or observation.browser_launched:
+            run.any_available_unmetered_render = True
     run.requests.append(_dom_render_request_event(name, probe_request, observation))
     if observation.error:
         run.errors.append(observation.error)
@@ -349,6 +364,9 @@ def _render_dom_probe_request(
 ) -> BrowserObservation:
     method = str(probe_request.get("method") or "GET").upper()
     url = str(probe_request.get("url") or "")
+    traffic_policy = getattr(session, "traffic_policy", None)
+    if traffic_policy is None:
+        traffic_policy = getattr(getattr(session, "_stateful_owner", None), "traffic_policy", None)
     if method == "POST" and render_request_fn is not None:
         return render_request_fn(
             url,
@@ -362,6 +380,7 @@ def _render_dom_probe_request(
             allow_remote_target=session.allow_remote_target,
             in_scope=session.scope_in_scope,
             out_of_scope=session.scope_out_of_scope,
+            traffic_policy=traffic_policy,
         )
     return render_url_fn(
         url,
@@ -372,6 +391,7 @@ def _render_dom_probe_request(
         allow_remote_target=session.allow_remote_target,
         in_scope=session.scope_in_scope,
         out_of_scope=session.scope_out_of_scope,
+        traffic_policy=traffic_policy,
     )
 
 
@@ -498,16 +518,28 @@ def _append_best_dom_execution(run: _DomExecutionRun) -> None:
     run.findings.append(run.best_execution)
 
 
+def _dom_execution_count_status(run: _DomExecutionRun) -> str:
+    if run.render_count == 0:
+        return "exact"
+    if run.all_renders_metered_exact:
+        return "exact"
+    if run.browser_launched_count == 0 and not run.any_available_unmetered_render:
+        return "exact"
+    return "lower_bound"
+
+
 def _dom_execution_backend_unavailable_result(
     reason: str,
-    requests: list[dict[str, object]],
+    run: _DomExecutionRun,
 ) -> ProbeRunResult:
     return ProbeRunResult(
         ok=False,
         probe="dom_execution",
         summary=f"browser backend unavailable: {reason}",
         errors=[reason],
-        requests=requests,
+        requests=run.requests,
+        http_request_count=run.metered_request_count,
+        http_request_count_status=_dom_execution_count_status(run),
     )
 
 
@@ -522,6 +554,8 @@ def _dom_execution_result(run: _DomExecutionRun) -> ProbeRunResult:
         findings=run.findings[:20],
         requests=run.requests[:40],
         errors=run.errors[:12],
+        http_request_count=run.metered_request_count,
+        http_request_count_status=_dom_execution_count_status(run),
     )
 
 

@@ -7,6 +7,7 @@ import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs
 from uuid import uuid4
@@ -15,7 +16,7 @@ import pytest
 from ai_agent_fixtures import BRIEF_YAML, ScriptedModelClient
 from pentest_schemas import Scope
 from ravage.agent_core import ai_agent
-from ravage.agent_core.action_executor import execute_action
+from ravage.agent_core.action_executor import ActionResult, execute_action
 from ravage.agent_core.action_parser import parse_action
 from ravage.agent_core.agent_state import AgentState, save_agent_state
 from ravage.agent_core.agent_strategy import action_fingerprint
@@ -51,6 +52,43 @@ _LATE_RESPONSE_PROOF = "flag{late_persistent_validator_proof_91c7}"
 class _HttpTarget:
     url: str
     requests: list[dict[str, object]]
+
+
+def test_oversized_http_result_keeps_trace_json_parseable(tmp_path: Path) -> None:
+    workspace = AgentWorkspace.open(tmp_path / "workspace")
+    body = 'quoted "value"\n' * 300
+    evidence = json.dumps({"response": {"status": 200, "body": body}})
+    execution = SimpleNamespace(
+        result=ActionResult(ok=True, observation="ok", evidence_observation=evidence),
+        observation_id="trace-test",
+    )
+    audit = AuditStore(tmp_path / "audit.db")
+    try:
+        execute_action(
+            {"action": "http_request", "method": "GET", "path": "/"},
+            target_url="http://127.0.0.1/",
+            runtime=NoProcessToolRuntime(),
+            state=AgentState(),
+            workspace=workspace,
+            audit=audit,
+            engagement_id=uuid4(),
+            repeat_count=1,
+            max_observation_chars=100,
+            max_transcript_chars=300,
+            http_executor=lambda **_: execution,
+        )
+    finally:
+        audit.close()
+
+    events = [json.loads(line) for line in workspace.events_path.read_text().splitlines()]
+    recorded = next(
+        item["payload"]["result"] for item in events if item["kind"] == "tool_http_request"
+    )
+    assert json.loads(workspace.transcript_path.read_text())["content"] == recorded
+    assert len(recorded) <= 300
+    trace = json.loads(recorded)
+    assert trace["original_chars"] == len(evidence)
+    assert trace["truncated"] is True
 
 
 @pytest.fixture
@@ -1313,7 +1351,7 @@ def test_cookie_transition_makes_same_get_fresh_in_agent_repeat_ledger(
             "  out_of_scope: []\n"
             "roe:\n"
             "  max_rps: 100\n"
-            "  no_destructive_actions: true\n"
+            "  no_destructive_actions: false\n"
             '  data_handling: "placeholders_only"\n'
             "objectives:\n"
             '  - "web_application_assessment"\n'
@@ -1436,7 +1474,7 @@ def test_partial_http_resume_closes_owned_runtime_before_raising(tmp_path: Path)
     TrafficPolicyController.open(
         workspace_dir / "traffic-policy.json",
         target_url=target_url,
-        config=TrafficPolicyConfig(mode=TrafficPolicyMode.OBSERVE),
+        config=TrafficPolicyConfig(mode=TrafficPolicyMode.OBSERVE, no_destructive_actions=True),
     )
     # Deliberately interrupted lane: request state exists, while its traffic
     # history and evidence ledger do not.

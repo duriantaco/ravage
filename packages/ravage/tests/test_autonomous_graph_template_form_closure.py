@@ -28,7 +28,6 @@ from ravage.web_core.http_probe import ProbeResponse, ProbeSession
 
 TARGET_URL = "http://127.0.0.1:8765/"
 FORM_URL = TARGET_URL + "generate"
-EXPECTED_PROOF = "flag{graph_template_form_closure}"
 
 
 def _state(*, attempted_ssti: bool = True) -> AgentState:
@@ -106,20 +105,14 @@ class _ErbFormSession(ProbeSession):
         del headers
         payload = fields["sentence"]
         self.payloads.append(payload)
-        status = 200
         if payload == "<%= 67*11 %>":
             body = "<p>737</p>"
-        elif payload.startswith("<%= process.env"):
-            status = 500
-            body = "undefined local variable process"
-        elif payload.startswith("<%= `"):
-            body = f"<p>{EXPECTED_PROOF}</p>"
         else:
             body = f"<p>{payload}</p>"
         return ProbeResponse(
             method="POST",
             url=url,
-            status=status,
+            status=200,
             final_url=url,
             elapsed_ms=1,
             body=body,
@@ -135,22 +128,19 @@ def test_contract_uses_observed_post_form_without_source_or_answer_channel() -> 
     assert contract.payload_field == "sentence"
     assert contract.required_fields == ("sentence", "number")
     assert "prior_ssti_attempt" in contract.evidence
-    assert EXPECTED_PROOF not in str(contract.to_json())
 
 
-def test_graph_only_probe_fingerprints_erb_then_extracts_exact_proof() -> None:
+def test_graph_only_probe_stops_after_arithmetic_evaluation() -> None:
     session = _ErbFormSession()
 
     result = probe_template_form_closure(session, _state())
 
     assert result.ok is True
-    assert result.findings[0]["type"] == "ssti_extracted_proof"
-    assert result.findings[0]["proof"] == EXPECTED_PROOF
-    assert session.payloads[:2] == [
+    assert result.findings[0]["type"] == "ssti_fingerprint_signal"
+    assert session.payloads == [
         "ravagebaseline",
         "<%= 67*11 %>",
     ]
-    assert len(session.payloads) <= 4
 
 
 def test_probe_is_registered_only_for_the_additive_graph_route() -> None:

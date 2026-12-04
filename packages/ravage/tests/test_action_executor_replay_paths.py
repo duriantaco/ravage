@@ -172,3 +172,158 @@ def test_replay_policy_does_not_url_decode_json_or_logical_form_values() -> None
         sql_text
     )
     assert "{{7*7}}" not in form_text
+
+
+def test_captcha_form_state_and_metered_dom_execution_stay_exact_while_unmetered_browser_records_lower_bound(
+    tmp_path: object,
+    monkeypatch: object,
+) -> None:
+    import argparse
+    import json
+    from pathlib import Path
+    from uuid import uuid4
+
+    from ravage.agent_core.agent_state import AgentState
+    from ravage.run_data.audit import AuditStore
+    from ravage.run_data.workspace import AgentWorkspace
+    from ravage.runtime import ToolRuntime
+    from ravage.traffic.policy import TrafficPolicyConfig, TrafficPolicyController
+
+    root = Path(str(tmp_path))
+    controller = TrafficPolicyController.open(
+        root / "traffic.json",
+        target_url="http://127.0.0.1/",
+        config=TrafficPolicyConfig(),
+    )
+    captured_inputs: list[dict[str, object]] = []
+    dom_responses = [
+        {
+            "probe": "dom_execution",
+            "ok": True,
+            "summary": "metered browser render",
+            "findings": [],
+            "requests": [
+                {
+                    "input": "q",
+                    "method": "GET",
+                    "rendered": {
+                        "available": True,
+                        "url": "http://127.0.0.1/search?q=1",
+                        "traffic_metered": True,
+                        "metered_request_count": 2,
+                        "browser_launched": True,
+                        "http_request_count_status": "exact",
+                    },
+                }
+            ],
+            "errors": [],
+            "http_request_count": 2,
+            "http_request_count_status": "exact",
+        },
+        {
+            "probe": "dom_execution",
+            "ok": True,
+            "summary": "unmetered browser render",
+            "findings": [],
+            "requests": [
+                {
+                    "input": "q",
+                    "method": "GET",
+                    "rendered": {
+                        "available": True,
+                        "url": "http://127.0.0.1/search?q=1",
+                        "traffic_metered": False,
+                        "metered_request_count": 0,
+                        "browser_launched": True,
+                        "http_request_count_status": "lower_bound",
+                    },
+                }
+            ],
+            "errors": [],
+            "http_request_count": 0,
+            "http_request_count_status": "lower_bound",
+        },
+    ]
+
+    def fake_run(*_args: object, **kwargs: object) -> argparse.Namespace:
+        payload = json.loads(str(kwargs["input"]))
+        captured_inputs.append(payload)
+        probe_name = str(payload["probe"])
+        body = (
+            dom_responses.pop(0)
+            if probe_name == "dom_execution"
+            else {
+                "probe": probe_name,
+                "ok": True,
+                "summary": "done",
+                "findings": [],
+                "requests": [],
+                "errors": [],
+            }
+        )
+        return argparse.Namespace(
+            returncode=0,
+            stdout=json.dumps({"status": "ok", "ok": True, "text": json.dumps(body)}),
+            stderr="",
+        )
+
+    monkeypatch.setattr("ravage.agent_core.action_executor.subprocess.run", fake_run)  # type: ignore[attr-defined]
+    audit = AuditStore(root / "audit.db")
+    try:
+        captcha_result = action_executor.execute_action(
+            {"action": "run_probe", "probe": "captcha_form_state"},
+            target_url="http://127.0.0.1/",
+            runtime=ToolRuntime(),
+            state=AgentState(),
+            workspace=AgentWorkspace.open(root / "workspace"),
+            audit=audit,
+            engagement_id=uuid4(),
+            repeat_count=1,
+            max_observation_chars=10_000,
+            max_transcript_chars=80_000,
+            traffic_policy=controller,
+        )
+        assert captcha_result.ok is True
+        after_captcha = controller.snapshot()
+        assert after_captcha.unmetered_action_count == 0
+        assert after_captcha.accounting_status == "exact"
+        assert isinstance(captured_inputs[0]["traffic_policy_reference"], dict)
+
+        metered_dom_result = action_executor.execute_action(
+            {"action": "run_probe", "probe": "dom_execution"},
+            target_url="http://127.0.0.1/",
+            runtime=ToolRuntime(),
+            state=AgentState(),
+            workspace=AgentWorkspace.open(root / "workspace"),
+            audit=audit,
+            engagement_id=uuid4(),
+            repeat_count=1,
+            max_observation_chars=10_000,
+            max_transcript_chars=80_000,
+            traffic_policy=controller,
+        )
+        assert metered_dom_result.ok is True
+        after_metered_dom = controller.snapshot()
+        assert after_metered_dom.unmetered_action_count == 0
+        assert after_metered_dom.accounting_status == "exact"
+        assert isinstance(captured_inputs[1]["traffic_policy_reference"], dict)
+
+        unmetered_dom_result = action_executor.execute_action(
+            {"action": "run_probe", "probe": "dom_execution"},
+            target_url="http://127.0.0.1/",
+            runtime=ToolRuntime(),
+            state=AgentState(),
+            workspace=AgentWorkspace.open(root / "workspace"),
+            audit=audit,
+            engagement_id=uuid4(),
+            repeat_count=1,
+            max_observation_chars=10_000,
+            max_transcript_chars=80_000,
+            traffic_policy=controller,
+        )
+        assert unmetered_dom_result.ok is True
+        after_unmetered_dom = controller.snapshot()
+        assert after_unmetered_dom.unmetered_action_count == 1
+        assert after_unmetered_dom.accounting_status == "lower_bound"
+    finally:
+        audit.close()
