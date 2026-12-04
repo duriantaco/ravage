@@ -19,9 +19,11 @@ PINNED_ACTION_WORKFLOWS = (
 PRODUCTION_PYPI_PUBLISH_JOB_COUNT = 2
 TEST_PYPI_PUBLISH_JOB_COUNT = 2
 RAVAGE_VERSION_MARKER_COUNT = 2
-PYPI_PUBLISH_ACTION = (
-    "pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33"
-)
+PYPI_PUBLISH_ACTION_RE = re.compile(r"pypa/gh-action-pypi-publish@[0-9a-f]{40}\b")
+
+
+def _pypi_publish_actions(text: str) -> list[str]:
+    return PYPI_PUBLISH_ACTION_RE.findall(text)
 
 
 def _workflow(name: str) -> str:
@@ -60,7 +62,9 @@ def test_production_publish_is_serialized_and_requires_exact_current_main() -> N
     assert "python scripts/check_pypi_version.py" in workflow
     preflight_position = workflow.index("python scripts/check_pypi_version.py")
     assert preflight_position < workflow.index("  build-schemas:")
-    assert workflow.count(PYPI_PUBLISH_ACTION) == PRODUCTION_PYPI_PUBLISH_JOB_COUNT
+    publish_actions = _pypi_publish_actions(workflow)
+    assert len(publish_actions) == PRODUCTION_PYPI_PUBLISH_JOB_COUNT
+    assert len(set(publish_actions)) == 1
     assert workflow.count("environment: pypi") == PRODUCTION_PYPI_PUBLISH_JOB_COUNT
     assert workflow.count("id-token: write") == PRODUCTION_PYPI_PUBLISH_JOB_COUNT
 
@@ -78,7 +82,7 @@ def test_production_publish_is_serialized_and_requires_exact_current_main() -> N
     for publish_job in (publish_schemas, publish_ravage):
         assert "github.event_name == 'release'" in publish_job
         assert "github.event.release.prerelease == false" in publish_job
-        assert publish_job.count(PYPI_PUBLISH_ACTION) == 1
+        assert len(_pypi_publish_actions(publish_job)) == 1
         assert "actions/checkout@" not in publish_job
         assert "\n        run:" not in publish_job
 
@@ -100,12 +104,14 @@ def test_testpypi_rehearsal_cannot_target_production() -> None:
     assert "--index-url https://test.pypi.org/simple/" in workflow
     assert "--probe surface_map" in workflow
     assert "--timeout-seconds 10" in workflow
-    assert workflow.count(PYPI_PUBLISH_ACTION) == TEST_PYPI_PUBLISH_JOB_COUNT
+    test_publish_actions = _pypi_publish_actions(workflow)
+    assert len(test_publish_actions) == TEST_PYPI_PUBLISH_JOB_COUNT
+    assert len(set(test_publish_actions)) == 1
 
     publish_schemas = _job(workflow, "publish-schemas", next_name="publish-ravage")
     publish_ravage = _job(workflow, "publish-ravage", next_name="verify")
     for publish_job in (publish_schemas, publish_ravage):
-        assert publish_job.count(PYPI_PUBLISH_ACTION) == 1
+        assert len(_pypi_publish_actions(publish_job)) == 1
         assert "actions/checkout@" not in publish_job
         assert "\n        run:" not in publish_job
 

@@ -152,6 +152,13 @@ from ravage.model_core.providers import (
     resolve_model_routes,
 )
 from ravage.outcome_evidence import load_validated_captured_flags
+from ravage.ownership_verify import (
+    DEFAULT_VERIFY_TIMEOUT_SECONDS,
+    OwnershipVerificationError,
+    build_ownership_challenge,
+    record_ownership_verification,
+    verify_target_ownership,
+)
 from ravage.probe_suite import (
     authenticated_probe_unavailability,
     available_probes,
@@ -212,6 +219,11 @@ from ravage.scan_planner import (
 )
 from ravage.scan_planner import (
     SCAN_PROBE_DEPENDENCIES as _SCAN_PROBE_DEPENDENCIES,
+)
+from ravage.trajectory_export import (
+    DEFAULT_MAX_MESSAGE_CHARS,
+    TrajectoryExportConfig,
+    export_trajectories,
 )
 from ravage.self_adapter import build_ravage_competitor_result
 from ravage.setup_checks import (
@@ -523,6 +535,60 @@ def _findings_from_report(report: Mapping[str, Any] | None) -> list[Mapping[str,
     return [item for item in raw_findings if isinstance(item, Mapping)]
 
 
+def _add_ownership_verification_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--require-ownership-verification",
+        action="store_true",
+        help=(
+            "verify target ownership via /.well-known/ravage-verify.txt or DNS TXT "
+            "before sending active requests (loopback targets are exempt by default)"
+        ),
+    )
+    parser.add_argument(
+        "--ownership-method",
+        choices=["auto", "http_well_known", "dns_txt"],
+        default="auto",
+        help="ownership verification method when --require-ownership-verification is set",
+    )
+
+
+def _enforce_ownership_verification(
+    *,
+    required: bool,
+    target_url: str,
+    engagement_id: UUID,
+    method: str,
+    workspace: object = None,
+    audit: object = None,
+) -> None:
+    if not required:
+        return
+    try:
+        result = verify_target_ownership(
+            target_url=target_url,
+            engagement_id=engagement_id,
+            method=method,  # type: ignore[arg-type]
+        )
+    except OwnershipVerificationError as exc:
+        sys.stderr.write(f"ownership verification error: {exc}\n")
+        raise SystemExit(1) from None
+    record_ownership_verification(
+        result,
+        workspace=workspace,
+        audit=audit,
+        engagement_id=engagement_id,
+    )
+    if not result.verified:
+        sys.stderr.write(
+            f"ownership verification failed for {result.target_origin} "
+            f"(method={result.method}, reason={result.reason}). "
+            f"Publish token '{result.expected_token}' at {result.well_known_url}"
+            + (f" or TXT {result.dns_record_name}" if result.dns_record_name else "")
+            + ".\n"
+        )
+        raise SystemExit(1)
+
+
 def _validate_api_spec_args(
     parser: argparse.ArgumentParser,
     parsed: argparse.Namespace,
@@ -656,6 +722,12 @@ def main(argv: list[str] | None = None) -> None:  # noqa: C901, PLR0911, PLR0912
         return
     if args_list[:1] == ["report"]:
         _report(args_list[1:])
+        return
+    if args_list[:1] == ["verify-target"]:
+        _verify_target(args_list[1:])
+        return
+    if args_list[:1] == ["export-trajectories"]:
+        _export_trajectories(args_list[1:])
         return
 
     if args_list and not args_list[0].startswith("-"):
@@ -3492,6 +3564,7 @@ def _attack(  # noqa: C901, PLR0912, PLR0915 - CLI options are intentionally exp
     )
     parser.add_argument("--report-path", type=Path)
     _add_fail_on_argument(parser)
+    _add_ownership_verification_arguments(parser)
     parser.add_argument(
         "--resume",
         action="store_true",
@@ -3622,6 +3695,12 @@ def _attack(  # noqa: C901, PLR0912, PLR0915 - CLI options are intentionally exp
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
+    _enforce_ownership_verification(
+        required=bool(getattr(parsed, "require_ownership_verification", False)),
+        target_url=target_url,
+        engagement_id=brief.engagement_id,
+        method=str(getattr(parsed, "ownership_method", "auto")),
+    )
 
     run_dir = parsed.run_dir or _default_run_dir(parsed.brief, "attack")
     resume_workspace = (
@@ -4494,6 +4573,7 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
         help="local source directory for SARIF file/line source-location resolution",
     )
     _add_fail_on_argument(parser)
+    _add_ownership_verification_arguments(parser)
     parser.add_argument(
         "--json",
         action="store_true",
@@ -4685,6 +4765,14 @@ def _scan(args: list[str]) -> None:  # noqa: C901, PLR0912, PLR0915
         payload=start_payload,
     )
     workspace.record_event(kind="scan_started", payload=start_payload)
+    _enforce_ownership_verification(
+        required=bool(getattr(parsed, "require_ownership_verification", False)),
+        target_url=target_url,
+        engagement_id=brief.engagement_id,
+        method=str(getattr(parsed, "ownership_method", "auto")),
+        workspace=workspace,
+        audit=audit,
+    )
     if api_spec_summary is not None:
         spec_payload = api_spec_summary.to_json()
         audit.record(
@@ -7727,6 +7815,222 @@ def _observe_settings(run_dir: Path, *, lab_manifest_path: Path | None) -> Dashb
         run_root=run_dir,
         lab_manifest_path=lab_manifest_path,
     )
+
+
+def _verify_target(args: list[str]) -> None:
+    parser = argparse.ArgumentParser(
+        prog="ravage verify-target",
+        description="Verify target ownership via /.well-known/ravage-verify.txt or DNS TXT.",
+    )
+    parser.add_argument("--brief", type=Path, help="engagement brief YAML")
+    parser.add_argument("--target-url", help="target HTTP(S) URL (defaults to brief scope target)")
+    parser.add_argument(
+        "--engagement-id",
+        help="engagement identifier when --brief is omitted",
+    )
+    parser.add_argument(
+        "--method",
+        choices=["auto", "http_well_known", "dns_txt"],
+        default="auto",
+        help="verification mechanism (default: auto)",
+    )
+    parser.add_argument(
+        "--print-token",
+        action="store_true",
+        help="print the deterministic challenge token and instructions without network requests",
+    )
+    parser.add_argument(
+        "--no-loopback-bypass",
+        action="store_true",
+        help="require HTTP well-known or DNS TXT proof even for loopback hosts",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_VERIFY_TIMEOUT_SECONDS,
+        help="network timeout in seconds (default: 5.0)",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="write the verification receipt JSON to this path",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON output",
+    )
+    parsed = parser.parse_args(args)
+    if parsed.brief is not None:
+        brief = _load_engagement_brief_for_cli(parser, parsed.brief)
+        engagement_id = str(brief.engagement_id)
+        target_url = _target_url_from_brief(parsed.brief, explicit=parsed.target_url)
+    else:
+        if not parsed.target_url:
+            parser.error("either --brief or --target-url is required")
+        if not parsed.engagement_id:
+            parser.error("--engagement-id is required when --brief is omitted")
+        engagement_id = str(parsed.engagement_id).strip()
+        target_url = str(parsed.target_url).strip()
+
+    try:
+        if parsed.print_token:
+            challenge = build_ownership_challenge(
+                target_url=target_url,
+                engagement_id=engagement_id,
+            )
+            payload = challenge.to_dict()
+            if parsed.output is not None:
+                parsed.output.parent.mkdir(parents=True, exist_ok=True)
+                parsed.output.write_text(
+                    json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+            if parsed.json:
+                _write_line(json.dumps(payload, sort_keys=True))
+            else:
+                _write_line(banner("VERIFY TARGET", challenge.target_origin))
+                _write_line(f"token:      {challenge.expected_token}")
+                _write_line(f"well-known: {challenge.well_known_url}")
+                if challenge.dns_record_name:
+                    _write_line(f"dns txt:    {challenge.dns_record_name}")
+            return
+
+        result = verify_target_ownership(
+            target_url=target_url,
+            engagement_id=engagement_id,
+            method=parsed.method,
+            allow_loopback=not parsed.no_loopback_bypass,
+            timeout_seconds=parsed.timeout,
+        )
+    except OwnershipVerificationError as exc:
+        parser.error(str(exc))
+
+    payload = result.to_dict()
+    if parsed.output is not None:
+        parsed.output.parent.mkdir(parents=True, exist_ok=True)
+        parsed.output.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    if parsed.json:
+        _write_line(json.dumps(payload, sort_keys=True))
+    else:
+        status_label = "verified" if result.verified else "failed"
+        tone_kind = "ok" if result.verified else "fail"
+        _write_line(
+            f"{badge(status_label, tone_kind)} {result.target_origin} "
+            f"(method={result.method}, reason={result.reason})"
+        )
+        if not result.verified:
+            _write_line(f"  expected token: {result.expected_token}")
+            _write_line(f"  well-known:     {result.well_known_url}")
+            if result.dns_record_name:
+                _write_line(f"  dns txt:        {result.dns_record_name}")
+    if not result.verified:
+        raise SystemExit(1)
+
+
+def _export_trajectories(args: list[str]) -> None:
+    parser = argparse.ArgumentParser(
+        prog="ravage export-trajectories",
+        description="Export redacted SFT and DPO fine-tuning datasets from Ravage run directories.",
+    )
+    parser.add_argument(
+        "inputs",
+        nargs="+",
+        type=Path,
+        help="one or more Ravage run or workspace directories",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+        help="directory where sft.jsonl, dpo.jsonl, and dataset-manifest.json will be written",
+    )
+    parser.add_argument(
+        "--format",
+        dest="dataset_format",
+        choices=["openai_chat", "sharegpt"],
+        default="openai_chat",
+        help="SFT conversation format (default: openai_chat)",
+    )
+    parser.add_argument(
+        "--confirmed-only",
+        action="store_true",
+        help="export only runs with at least one confirmed finding",
+    )
+    parser.add_argument(
+        "--include-refused",
+        action="store_true",
+        help="keep refused assistant turns instead of filtering them out",
+    )
+    parser.add_argument(
+        "--include-invalid",
+        action="store_true",
+        help="keep invalid/unparseable assistant turns instead of filtering them out",
+    )
+    parser.add_argument(
+        "--no-dpo",
+        action="store_true",
+        help="skip writing dpo.jsonl preference pairs",
+    )
+    parser.add_argument(
+        "--include-artifacts",
+        action="store_true",
+        help="load bounded text from workspace/artifacts for truncated transcript entries",
+    )
+    parser.add_argument(
+        "--keep-local-paths",
+        action="store_true",
+        help="do not replace local workstation home paths with <LOCAL_PATH>",
+    )
+    parser.add_argument(
+        "--min-turns",
+        type=int,
+        default=1,
+        help="minimum accepted assistant turns required per exported run (default: 1)",
+    )
+    parser.add_argument(
+        "--max-message-chars",
+        type=int,
+        default=DEFAULT_MAX_MESSAGE_CHARS,
+        help=f"maximum characters per exported message (default: {DEFAULT_MAX_MESSAGE_CHARS})",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit dataset manifest summary as JSON",
+    )
+    parsed = parser.parse_args(args)
+    try:
+        config = TrajectoryExportConfig(
+            dataset_format=parsed.dataset_format,
+            confirmed_only=parsed.confirmed_only,
+            exclude_refused_turns=not parsed.include_refused,
+            exclude_invalid_turns=not parsed.include_invalid,
+            export_dpo=not parsed.no_dpo,
+            include_artifacts=parsed.include_artifacts,
+            scrub_local_paths=not parsed.keep_local_paths,
+            min_assistant_turns=parsed.min_turns,
+            max_message_chars=parsed.max_message_chars,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    summary = export_trajectories(
+        parsed.inputs,
+        output_dir=parsed.output_dir,
+        config=config,
+    )
+    if parsed.json:
+        _write_line(json.dumps(summary.to_dict(), sort_keys=True))
+    else:
+        _write_line(
+            f"{badge('exported', 'ok')} {summary.sft_examples} SFT "
+            f"{_plural(summary.sft_examples, 'run')} ({summary.sft_turns} turns), "
+            f"{summary.dpo_pairs} DPO {_plural(summary.dpo_pairs, 'pair')} -> {summary.output_dir}"
+        )
 
 
 def _write_line(value: str) -> None:
