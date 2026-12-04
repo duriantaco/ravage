@@ -18,13 +18,17 @@ if TYPE_CHECKING:
     from ravage.model_core.providers import ResolvedModelRoute
 
 TARGET_URL = "http://127.0.0.1:8765"
+ACTIVE_BRIEF_YAML = BRIEF_YAML.replace(
+    "no_destructive_actions: true",
+    "no_destructive_actions: false",
+)
 PROOF = "FLAG{recovery-target-proof}"
 EXPECTED_MODEL_REQUESTS = 7
 EXPECTED_RESUMED_REQUESTS = 2
 XSS_CONTRACT_EXPECTED_MODEL_REQUESTS = 5
 GLOBAL_REQUEST_BUDGET = 40
 MULTI_FINDING_BRIEF_YAML = (
-    BRIEF_YAML
+    ACTIVE_BRIEF_YAML
     + """
 context:
   description: "Authorized local multi-finding assessment."
@@ -226,7 +230,7 @@ def test_recovery_profile_escalates_hands_off_and_solves_under_one_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     workspace = tmp_path / "workspace"
     model = ScriptedModelClient(
         [
@@ -299,7 +303,8 @@ def test_recovery_profile_escalates_hands_off_and_solves_under_one_budget(
     counterfactual_prompt = json.loads(model.messages_seen[6][-1].content)
     assert closure_prompt["recovery_assignment"]["role"] == "closure"
     assert counterfactual_prompt["recovery_assignment"]["role"] == "counterfactual"
-    assert "fresh bounded role" in model.messages_seen[4][0].content
+    assert "fresh bounded role" in closure_prompt["recovery_role_notice"]
+    assert model.messages_seen[4][0].content == model.messages_seen[0][0].content
 
     selections = [event for event in events if event["kind"] == "harness_selection"]
     contract_selection = _payload(selections[4])
@@ -325,7 +330,7 @@ def test_recovery_executes_route_aligned_xss_objective_when_model_keeps_looping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     workspace = tmp_path / "workspace"
     model = ScriptedModelClient(
         [
@@ -387,7 +392,7 @@ def test_default_and_explicit_off_profiles_keep_identical_prompts_and_no_recover
     tmp_path: Path,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     default_model = ScriptedModelClient([{"action": "final", "summary": "done"}])
     explicit_model = ScriptedModelClient([{"action": "final", "summary": "done"}])
 
@@ -474,9 +479,12 @@ def test_multi_finding_run_continues_after_proof_and_resume_uses_next_turn(
     assert state["surface"]["continue_after_proof"] is True
     assert state["surface"]["scope_in_scope"] == [TARGET_URL]
 
+    resumed_static = ai_agent_module._parse_static_reference(
+        second_model.messages_seen[0][0].content
+    )
     resumed_prompt = json.loads(second_model.messages_seen[0][-1].content)
     assert "multi-finding engagement" in " ".join(resumed_prompt["planner_directives"])
-    assert "capture every target proof" in resumed_prompt["objective"]
+    assert "capture every target proof" in str(resumed_static["objective"])
 
 
 def test_recovery_core_final_cannot_end_the_campaign_without_target_proof(
@@ -484,7 +492,7 @@ def test_recovery_core_final_cannot_end_the_campaign_without_target_proof(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     workspace = tmp_path / "workspace"
     model = ScriptedModelClient(
         [
@@ -540,7 +548,7 @@ def test_recovery_resume_charges_an_interrupted_model_request_without_replaying_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     workspace = tmp_path / "workspace"
     db_path = tmp_path / "audit.db"
 
@@ -633,7 +641,7 @@ def test_no_progress_campaign_stops_without_blindly_consuming_the_global_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     workspace = tmp_path / "workspace"
     model = _NoProgressClient()
     monkeypatch.setattr(ai_agent_module, "execute_action", _no_progress_executor)

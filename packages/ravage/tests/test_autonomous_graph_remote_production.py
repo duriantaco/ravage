@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+from pentest_schemas import Scope
 from ravage.agent_core.ai_agent import (
     AIWebAgentSettings,
     ChatMessage,
@@ -21,6 +22,7 @@ from ravage.agent_core.autonomous_graph.model_bridge import GraphModelEndpoint
 from ravage.agent_core.autonomous_graph.models import GraphObjective
 from ravage.agent_core.autonomous_graph.operational_profile import (
     GraphOperationalProfileName,
+    graph_operational_profile,
 )
 from ravage.agent_core.autonomous_graph.remote_production import (
     RemoteGraphProductionError,
@@ -28,6 +30,8 @@ from ravage.agent_core.autonomous_graph.remote_production import (
 )
 from ravage.agent_core.autonomous_graph.run_store import ActionLifecycle, RunStore
 from ravage.agent_core.autonomous_graph.scoped_http import (
+    ScopedGraphHttpExecutor,
+    ScopedHttpError,
     ScopedHttpTransportRequest,
     ScopedHttpTransportResponse,
 )
@@ -163,7 +167,7 @@ def _route() -> ResolvedModelRoute:
     )
 
 
-def _write_brief(path: Path) -> None:
+def _write_brief(path: Path, *, no_destructive_actions: bool = True) -> None:
     path.write_text(
         f"""
 engagement_id: "{ENGAGEMENT_ID}"
@@ -173,7 +177,7 @@ scope:
   out_of_scope: []
 roe:
   max_rps: 5
-  no_destructive_actions: true
+  no_destructive_actions: {str(no_destructive_actions).lower()}
   data_handling: "placeholders_only"
 objectives:
   - "web_application_assessment"
@@ -195,13 +199,33 @@ def _settings(tmp_path: Path, client: RemoteFixtureClient) -> AIWebAgentSettings
     )
 
 
+def test_restricted_graph_rejects_custom_transport_before_dispatch(tmp_path: Path) -> None:
+    policy = TrafficPolicyController.open(
+        tmp_path / "traffic-policy.json",
+        target_url=TARGET_URL,
+        config=TrafficPolicyConfig(no_destructive_actions=True),
+    )
+    transport = RecordingTransport()
+    with pytest.raises(ScopedHttpError, match="no_destructive_actions"):
+        ScopedGraphHttpExecutor(
+            target_url=TARGET_URL,
+            scope=Scope(in_scope=[TARGET_URL], out_of_scope=[]),
+            allow_remote_target=True,
+            profile=graph_operational_profile("low-noise", roe_max_rps=1, max_total_requests=1),
+            traffic_policy=policy,
+            transport=transport,
+        )
+    assert transport.calls == []
+    assert policy.snapshot().physical_request_count == 0
+
+
 def test_remote_route_executes_only_scoped_http_and_persists_receipts(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
     workspace = tmp_path / "workspace"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     client = RemoteFixtureClient()
     monkeypatch.setattr(
         remote_production,
@@ -272,7 +296,7 @@ def test_remote_success_receipt_failure_emits_epoch_scoped_error_receipt(
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
     workspace = tmp_path / "workspace"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     client = RemoteFixtureClient()
     monkeypatch.setattr(
         remote_production,
@@ -317,7 +341,7 @@ def test_terminal_remote_graph_resumes_without_replaying_target_request(
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
     workspace = tmp_path / "workspace"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     client = RemoteFixtureClient()
     monkeypatch.setattr(
         remote_production,
@@ -368,7 +392,7 @@ def test_remote_resume_rejects_changed_declared_transport_identity(
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
     workspace = tmp_path / "workspace"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     client = RemoteFixtureClient()
     monkeypatch.setattr(
         remote_production,
@@ -598,7 +622,7 @@ def test_remote_graph_defaults_to_one_specialist_without_cost_reservations(
     tmp_path: Path,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     coordinator_client = RemoteFixtureClient()
     specialist_client = RemoteFixtureClient()
     monkeypatch.setattr(
@@ -755,3 +779,151 @@ def test_remote_runtime_policy_binds_the_exact_traffic_ledger(tmp_path: Path) ->
     )
 
     assert first_policy["traffic_policy"] != second_policy["traffic_policy"]
+
+
+def test_remote_route_uses_thread_owned_audit_and_supports_concurrent_writes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from ravage.agent_core.autonomous_graph.production import ThreadOwnedAudit
+    from ravage.run_data.audit import AuditStore
+
+    brief_path = tmp_path / "brief.yaml"
+    workspace = tmp_path / "workspace"
+    _write_brief(brief_path, no_destructive_actions=False)
+    client = RemoteFixtureClient()
+    monkeypatch.setattr(
+        remote_production,
+        "select_graph_model_portfolio",
+        lambda _settings: (GraphModelEndpoint(client=client, route=_route()),),
+    )
+    created_audits: list[ThreadOwnedAudit] = []
+    real_thread_owned_audit = remote_production.ThreadOwnedAudit
+
+    def track_audit(db_path: Path, *, scope: Scope) -> ThreadOwnedAudit:
+        instance = real_thread_owned_audit(db_path, scope=scope)
+        created_audits.append(instance)
+        return instance
+
+    monkeypatch.setattr(remote_production, "ThreadOwnedAudit", track_audit)
+
+    result = run_remote_http_graph_route(
+        brief_path=brief_path,
+        target_url=TARGET_URL,
+        settings=_settings(tmp_path, client),
+        workspace_dir=workspace,
+        config=graph_config_for_budget(
+            8,
+            operational_profile=GraphOperationalProfileName.LOW_NOISE,
+        ),
+        transport=RecordingTransport(),
+        resolver=_resolve_target_address,
+    )
+
+    assert len(created_audits) == 1
+    assert created_audits[0]._closed is True  # noqa: SLF001
+    assert result.target_requests == 1
+    store = AuditStore(tmp_path / "audit.db", scope=Scope(in_scope=[TARGET_URL], out_of_scope=[]))
+    try:
+        actions = [
+            row[0]
+            for row in store._conn.execute("SELECT action FROM audit_log ORDER BY id").fetchall()  # noqa: SLF001
+        ]
+    finally:
+        store.close()
+    assert "remote_autonomous_graph_started" in actions
+    assert "remote_autonomous_graph_finished" in actions
+    assert "model_reply_received" in actions
+
+
+def test_remote_route_wires_role_tiered_portfolios_and_direct_tools(
+    tmp_path: Path,
+) -> None:
+    brief_path = tmp_path / "brief.yaml"
+    workspace = tmp_path / "workspace"
+    _write_brief(brief_path, no_destructive_actions=False)
+    model_config = tmp_path / "remote-models.yaml"
+    model_config.write_text(
+        """
+profiles:
+  remote-tiered:
+    default_tier: mid
+    routes:
+      high:
+        - provider: ollama
+          model: remote-high-model
+          base_url: http://127.0.0.1:11434/v1
+          api_key_required: false
+      mid:
+        - provider: ollama
+          model: remote-mid-model
+          base_url: http://127.0.0.1:11434/v1
+          api_key_required: false
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    class InspectingRemoteClient(RemoteFixtureClient):
+        supports_native_tools = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.observed: list[tuple[str, str, set[str]]] = []
+
+        def complete(
+            self,
+            *,
+            messages: list[ChatMessage],
+            route: ResolvedModelRoute,
+            tools: object = None,
+            tool_choice: object = None,
+        ) -> ModelReply:
+            del tool_choice
+            context = json.loads(
+                next(
+                    message.content
+                    for message in reversed(messages)
+                    if message.role == "user" and '"node"' in message.content
+                )
+            )
+            node_name = str(context["node"]["name"])
+            tool_names = {
+                str(schema["name"])
+                for schema in (tools if isinstance(tools, (list, tuple)) else ())
+            }
+            with self._lock:
+                self.observed.append((node_name, route.model, tool_names))
+            return super().complete(messages=messages, route=route)
+
+    client = InspectingRemoteClient()
+    settings = AIWebAgentSettings(
+        db_path=tmp_path / "audit.db",
+        model_config=model_config,
+        model_profile="remote-tiered",
+        model_client=client,
+        allow_remote_target=True,
+    )
+
+    result = run_remote_http_graph_route(
+        brief_path=brief_path,
+        target_url=TARGET_URL,
+        settings=settings,
+        workspace_dir=workspace,
+        config=graph_config_for_budget(
+            8,
+            operational_profile=GraphOperationalProfileName.LOW_NOISE,
+        ),
+        transport=RecordingTransport(),
+        resolver=_resolve_target_address,
+    )
+
+    assert result.target_requests == 1
+    by_name: dict[str, tuple[str, set[str]]] = {}
+    for node_name, model_name, tool_names in client.observed:
+        by_name[node_name] = (model_name, tool_names)
+    assert by_name["remote-http-coordinator"][0] == "remote-high-model"
+    assert "http_request" not in by_name["remote-http-coordinator"][1]
+    assert "execute" not in by_name["remote-http-coordinator"][1]
+    assert "wait" in by_name["remote-http-coordinator"][1]
+    assert by_name["remote-http-specialist-1"][0] == "remote-mid-model"
+    assert {"execute", "http_request"} <= by_name["remote-http-specialist-1"][1]

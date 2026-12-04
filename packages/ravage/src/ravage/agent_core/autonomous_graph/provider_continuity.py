@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+from ravage.model_core.client import ModelRefusalError
+
 MAX_PROVIDER_CONTINUITY_RETRIES_PER_NODE = 1
 
 
@@ -12,6 +14,7 @@ class ProviderFailureKind(StrEnum):
     QUOTA = "quota"
     CAPACITY = "capacity"
     TRANSIENT = "transient"
+    REFUSAL = "refusal"
     NON_RETRYABLE = "non_retryable"
 
 
@@ -31,10 +34,12 @@ class GraphModelContinuityRequiredError(RuntimeError):
         failure: ProviderFailure,
         from_route: str,
         to_route: str,
+        incurred_cost_usd: float = 0.0,
     ) -> None:
         self.failure = failure
         self.from_route = from_route
         self.to_route = to_route
+        self.incurred_cost_usd = float(incurred_cost_usd)
         super().__init__(f"provider_continuity:{failure.kind.value}:{from_route}->{to_route}")
 
 
@@ -77,6 +82,12 @@ _TRANSIENT_MARKERS = (
 
 def classify_provider_failure(exc: BaseException) -> ProviderFailure:
     """Classify only explicit provider-side failures as continuity-safe."""
+    if isinstance(exc, ModelRefusalError):
+        return ProviderFailure(
+            kind=ProviderFailureKind.REFUSAL,
+            retryable=True,
+            reason=exc.refusal_reason or "provider_refused_request",
+        )
     text = " ".join(f"{type(exc).__name__}: {exc}".lower().split())
     if any(marker in text for marker in _NON_RETRYABLE_MARKERS):
         return ProviderFailure(

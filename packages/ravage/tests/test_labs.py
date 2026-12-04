@@ -239,3 +239,25 @@ def test_compose_missing_docker_is_actionable(
 
     with pytest.raises(LabCommandError, match="ravage doctor --workflow lab"):
         labs._compose(lab, "up", "-d")  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "lab_id",
+    [
+        "ravage-acme-box",
+        "ravage-forgeops-box",
+        "ravage-node-market-box",
+        "ravage-perimeter-box",
+        "ravage-session-boundary-box",
+    ],
+)
+def test_lab_briefs_keep_passive_default_and_ship_active_variant(lab_id: str) -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    lab_dir = repo_root / "examples" / "labs" / lab_id
+    passive_brief = load_engagement_brief(lab_dir / "brief.yaml")
+    active_brief = load_engagement_brief(lab_dir / "brief.active.yaml")
+
+    assert passive_brief.roe.no_destructive_actions is True
+    assert active_brief.roe.no_destructive_actions is False
+    assert active_brief.engagement_id == passive_brief.engagement_id
+    assert active_brief.scope.in_scope == passive_brief.scope.in_scope

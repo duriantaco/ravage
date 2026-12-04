@@ -334,6 +334,7 @@ PRIMITIVE_RULES: tuple[PrimitiveRule, ...] = (
         ),
         markers=(
             "direct_exposure_proof",
+            "direct_exposure_secret",
             "direct_exposure_candidate",
             "direct_exposure_listed_file_proof",
             "direct_exposure_listed_file_secret",

@@ -86,6 +86,7 @@ class FakeManagedSession:
 
 class FakeBoundTrafficPolicy:
     target_origin = TARGET_URL
+    config = TrafficPolicyConfig()
 
 
 class FakeManagedAuthentication:
@@ -1908,3 +1909,517 @@ def test_managed_authentication_requires_a_bound_whole_run_policy() -> None:
             resolver=lambda _host, _port: (TARGET_ADDRESS,),
             authentication=authentication,
         )
+
+
+def test_scoped_http_percent_encodes_unencoded_spaces_and_preserves_escapes() -> None:
+    transport = QueuedTransport([_response(status=200, body=b"catalog")])
+    executor = _executor(transport)
+
+    execution = executor(
+        node_id="node-sqli",
+        arguments={"path": "/app/catalog?q=' OR '1'='1&keep=%27%20&plus=a+b"},
+        action_id="action-sqli-spaces",
+    )
+
+    assert execution.result.ok is True
+    assert len(transport.calls) == 1
+    assert (
+        transport.calls[0].url
+        == "https://target.example/app/catalog?q='%20OR%20'1'='1&keep=%27%20&plus=a+b"
+    )
+
+
+def test_scoped_http_rejects_crlf_in_url_before_dispatch() -> None:
+    transport = QueuedTransport([_response(status=200, body=b"ok")])
+    executor = _executor(transport)
+
+    with pytest.raises(ScopedHttpError, match="CR/LF"):
+        executor(
+            node_id="node-crlf",
+            arguments={"path": "/app/catalog?q=foo\r\nX-Injected: bar"},
+            action_id="action-crlf",
+        )
+
+    assert transport.calls == []
+    assert executor.request_count == 0
+
+
+def test_urllib_transport_encodes_spaces_and_handles_invalid_url_as_transport_error() -> None:
+    from http.client import InvalidURL
+
+    seen_urls: list[str] = []
+
+    class _RecordingOpener:
+        def open(self, req: object, *, timeout: float) -> object:
+            del timeout
+            seen_urls.append(getattr(req, "full_url", ""))
+
+            class _Resp:
+                status = 200
+                headers = Message()
+
+                def getcode(self) -> int:
+                    return 200
+
+                def geturl(self) -> str:
+                    return seen_urls[-1]
+
+                def read(self, _limit: int) -> bytes:
+                    return b"ok"
+
+            return _Resp()
+
+    transport = UrllibScopedHttpTransport(lambda _host, _port: (TARGET_ADDRESS,))
+    transport.opener = _RecordingOpener()  # type: ignore[assignment]
+
+    ok_response = transport.send(
+        ScopedHttpTransportRequest(
+            method="GET",
+            url="https://target.example/catalog?q=' OR '1'='1",
+            headers={},
+            body=None,
+            timeout_seconds=5.0,
+        )
+    )
+    assert ok_response.status == 200
+    assert seen_urls == ["https://target.example/catalog?q='%20OR%20'1'='1"]
+
+    crlf_response = transport.send(
+        ScopedHttpTransportRequest(
+            method="GET",
+            url="https://target.example/catalog?q=bad\r\nHeader: 1",
+            headers={},
+            body=None,
+            timeout_seconds=5.0,
+        )
+    )
+    assert crlf_response.status is None
+    assert crlf_response.error.startswith("InvalidURL:")
+
+    class _InvalidUrlOpener:
+        def open(self, req: object, *, timeout: float) -> object:
+            del req, timeout
+            raise InvalidURL("URL can't contain control characters")
+
+    transport.opener = _InvalidUrlOpener()  # type: ignore[assignment]
+    err_response = transport.send(
+        ScopedHttpTransportRequest(
+            method="GET",
+            url="https://target.example/catalog?q=test",
+            headers={},
+            body=None,
+            timeout_seconds=5.0,
+        )
+    )
+    assert err_response.status is None
+    assert err_response.error.startswith("InvalidURL:")
+
+
+def test_shared_traffic_policy_converts_invalid_url_into_transport_error(
+    tmp_path: Path,
+) -> None:
+    from http.client import InvalidURL
+
+    class InvalidUrlTransport:
+        def send(self, request: ScopedHttpTransportRequest) -> ScopedHttpTransportResponse:
+            del request
+            raise InvalidURL("URL can't contain control characters")
+
+    clock = FakeClock()
+    policy = TrafficPolicyController.open(
+        tmp_path / "traffic-policy.json",
+        target_url=TARGET_URL,
+        config=TrafficPolicyConfig(
+            mode=TrafficPolicyMode.ENFORCE,
+            max_physical_requests=2,
+            max_retries=0,
+        ),
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    executor = _executor(
+        InvalidUrlTransport(),  # type: ignore[arg-type]
+        clock=clock,
+        traffic_policy=policy,
+    )
+
+    execution = executor(
+        node_id="node-invalid-url",
+        arguments={"path": "/app/catalog?q=' OR '1'='1"},
+        action_id="action-invalid-url",
+    )
+
+    snapshot = policy.snapshot()
+    assert execution.result.ok is False
+    assert execution.result.outcome == "http_transport_error"
+    assert "InvalidURL" in execution.result.observation
+    assert executor.request_count == 1
+    assert snapshot.physical_request_count == 1
+    assert snapshot.completed_request_count == 1
+    assert snapshot.pending_dispatch_count == 0
+
+
+def test_concurrent_anonymous_http_overlap_and_monotonic_state(tmp_path: Path) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    barrier = threading.Barrier(2, timeout=2.0)
+    counter_lock = threading.Lock()
+    active = 0
+    maximum_active = 0
+
+    class BarrierTransport:
+        def send(self, request: ScopedHttpTransportRequest) -> ScopedHttpTransportResponse:
+            nonlocal active, maximum_active
+            with counter_lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            barrier.wait()
+            try:
+                return _response(url=request.url, body=b"concurrent-ok")
+            finally:
+                with counter_lock:
+                    active -= 1
+
+    state_path = tmp_path / "remote-http-state.json"
+    clock = FakeClock()
+    executor = _executor(
+        BarrierTransport(),  # type: ignore[arg-type]
+        clock=clock,
+        max_requests=6,
+        state_path=state_path,
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_future = pool.submit(
+            executor,
+            node_id="node-a",
+            arguments={"path": "/app/one"},
+            action_id="action-a",
+        )
+        second_future = pool.submit(
+            executor,
+            node_id="node-b",
+            arguments={"path": "/app/two"},
+            action_id="action-b",
+        )
+        first_exec = first_future.result(timeout=5.0)
+        second_exec = second_future.result(timeout=5.0)
+
+    assert maximum_active == 2
+    assert first_exec.result.ok is True
+    assert second_exec.result.ok is True
+    assert executor.request_count == 2
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted["request_count"] == 2
+
+    # Out-of-order persistence with a stale lower request count must clamp monotonically.
+    executor._persist_state(1)  # noqa: SLF001
+    persisted_after_stale = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted_after_stale["request_count"] == 2
+
+
+def test_authenticated_scoped_http_remains_serialized() -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    counter_lock = threading.Lock()
+    active = 0
+    maximum_active = 0
+
+    class OverlappingCheckAuth(FakeManagedAuthentication):
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            data: bytes | None = None,
+            headers: dict[str, str] | None = None,
+            timeout_seconds: float | None = None,
+        ) -> ProbeResponse:
+            nonlocal active, maximum_active
+            with counter_lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            try:
+                time.sleep(0.03)
+                return super().request(
+                    method,
+                    url,
+                    data=data,
+                    headers=headers,
+                    timeout_seconds=timeout_seconds,
+                )
+            finally:
+                with counter_lock:
+                    active -= 1
+
+    clock = FakeClock()
+    auth = OverlappingCheckAuth()
+    executor = ScopedGraphHttpExecutor(
+        target_url=TARGET_URL,
+        scope=Scope(in_scope=[TARGET_URL], out_of_scope=[]),
+        allow_remote_target=True,
+        profile=graph_operational_profile(
+            GraphOperationalProfileName.LOW_NOISE,
+            roe_max_rps=5,
+            max_total_requests=10,
+        ),
+        clock=clock,
+        sleeper=clock.sleep,
+        resolver=lambda _host, _port: (TARGET_ADDRESS,),
+        authentication=auth,
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(
+            executor,
+            node_id="node-auth-1",
+            arguments={"path": "/app/me"},
+            action_id="action-auth-1",
+        )
+        f2 = pool.submit(
+            executor,
+            node_id="node-auth-2",
+            arguments={"path": "/app/settings"},
+            action_id="action-auth-2",
+        )
+        r1 = f1.result(timeout=5.0)
+        r2 = f2.result(timeout=5.0)
+
+    assert maximum_active == 1
+    assert r1.result.ok is True
+    assert r2.result.ok is True
+    assert executor.request_count == 2
+
+
+def test_concurrent_http_failure_does_not_attribute_sibling_request_count() -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    t1_in_sleeper = threading.Event()
+    t2_entered_dispatch = threading.Event()
+    observed_traffic: list[dict[str, object]] = []
+    traffic_lock = threading.Lock()
+
+    def record_traffic(record: dict[str, object]) -> None:
+        with traffic_lock:
+            observed_traffic.append(dict(record))
+
+    class SyncClock(FakeClock):
+        def sleep(self, seconds: float) -> None:
+            t1_in_sleeper.set()
+            assert t2_entered_dispatch.wait(timeout=3.0)
+            super().sleep(seconds)
+
+    clock = SyncClock()
+    transport = QueuedTransport(
+        [
+            _response(url=f"{TARGET_URL}/warmup", body=b"warmup"),
+            _response(url=f"{TARGET_URL}/sibling", body=b"sibling-ok"),
+        ]
+    )
+    # max_requests=2:
+    # 1) Warm-up request uses slot 1 so _last_started_at is set and request_count == 1.
+    # 2) Thread 1 enters _gate.acquire() for slot 2 and pauses in clock.sleep() while holding _gate._lock.
+    # 3) Thread 2 enters _execute -> _dispatch_request while request_count is STILL 1, then blocks on _gate._lock.
+    # 4) Thread 1 finishes sleep, bumps request_count 1 -> 2, and releases _gate._lock.
+    # 5) Thread 2 wakes up inside _gate.acquire(), hits ceiling (2 >= 2), and raises ScopedHttpError.
+    # Because dispatch_committed is per-call, Thread 2 must NOT attribute Thread 1's 1 -> 2 increment.
+    executor = _executor(
+        transport,
+        clock=clock,
+        max_requests=2,
+        traffic_observer=record_traffic,
+    )
+    executor(
+        node_id="node-warmup",
+        arguments={"path": "/app/warmup"},
+        action_id="action-warmup",
+    )
+
+    original_dispatch = executor._dispatch_request  # noqa: SLF001
+
+    def hooked_dispatch(*args: object, **kwargs: object):
+        if kwargs.get("url") == f"{TARGET_URL}/blocked":
+            t2_entered_dispatch.set()
+        return original_dispatch(*args, **kwargs)  # type: ignore[misc]
+
+    executor._dispatch_request = hooked_dispatch  # type: ignore[method-assign]  # noqa: SLF001
+
+    def run_sibling() -> object:
+        return executor(
+            node_id="node-sibling",
+            arguments={"path": "/app/sibling"},
+            action_id="action-sibling",
+        )
+
+    def run_failing() -> None:
+        assert t1_in_sleeper.wait(timeout=3.0)
+        with pytest.raises(ScopedHttpError, match="ceiling"):
+            executor(
+                node_id="node-failing",
+                arguments={"path": "/app/blocked"},
+                action_id="action-blocked",
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_sibling = pool.submit(run_sibling)
+        f_failing = pool.submit(run_failing)
+        f_failing.result(timeout=5.0)
+        f_sibling.result(timeout=5.0)
+
+    # Only the warmup and sibling real requests were recorded; Thread 2 must NOT
+    # misattribute Thread 1's request_count increment as an interrupted dispatch.
+    assert len(observed_traffic) == 2
+    assert [entry["url"] for entry in observed_traffic] == [
+        f"{TARGET_URL}/warmup",
+        f"{TARGET_URL}/sibling",
+    ]
+    assert all(entry["error"] == "" for entry in observed_traffic)
+
+
+def test_policy_complete_failure_preserves_traffic_and_state_parity_for_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ravage.traffic.policy import TrafficPolicyError
+
+    clock = FakeClock()
+    state_path = tmp_path / "graph-http-state.json"
+    store = TrafficStore.create(tmp_path / "workspace")
+    recorder = ProbeTrafficRecorder(
+        store,
+        capture_session_id="policy-complete-failure-resume",
+        source="agent_http",
+        strict=True,
+    )
+    policy = TrafficPolicyController.open(
+        tmp_path / "traffic-policy.json",
+        target_url=TARGET_URL,
+        config=TrafficPolicyConfig(
+            mode=TrafficPolicyMode.ENFORCE,
+            max_physical_requests=5,
+            max_retries=0,
+        ),
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    transport = QueuedTransport(
+        [
+            _response(url=f"{TARGET_URL}/first", body=b"first-ok"),
+            _response(url=f"{TARGET_URL}/second", body=b"second-ok"),
+        ]
+    )
+    executor = _executor(
+        transport,
+        clock=clock,
+        max_requests=5,
+        state_path=state_path,
+        traffic_observer=recorder,
+        traffic_policy=policy,
+    )
+
+    # First request succeeds cleanly: state request_count == 1, traffic store == 1.
+    first = executor(
+        node_id="node-1",
+        arguments={"path": "/app/first"},
+        action_id="action-1",
+    )
+    assert first.result.ok is True
+    assert executor.request_count == 1
+    assert len(store.exchanges()) == 1
+
+    # Second request fails inside policy.complete() before _gate.acquire(pace=False).
+    def failing_complete(*_args: object, **_kwargs: object) -> None:
+        raise TrafficPolicyError("simulated ledger persistence failure")
+
+    monkeypatch.setattr(policy, "complete", failing_complete)
+
+    with pytest.raises(ScopedHttpError, match="failed at completion"):
+        executor(
+            node_id="node-2",
+            arguments={"path": "/app/second"},
+            action_id="action-2",
+        )
+
+    # Neither graph-http-state.json nor traffic.store should advance past 1.
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert executor.request_count == 1
+    assert persisted["request_count"] == 1
+    assert len(store.exchanges()) == 1
+
+    # Resuming with strict parity against captured traffic history must succeed.
+    resumed = _executor(
+        QueuedTransport([_response(url=f"{TARGET_URL}/third", body=b"third-ok")]),
+        clock=clock,
+        max_requests=5,
+        state_path=state_path,
+        traffic_observer=recorder,
+        require_existing_state=True,
+        minimum_request_count=len(store.exchanges()),
+    )
+    assert resumed.request_count == 1
+
+
+def test_policy_interrupted_transport_commits_gate_and_traffic_together_for_resume(
+    tmp_path: Path,
+) -> None:
+    class InterruptingTransport:
+        def send(self, request: ScopedHttpTransportRequest) -> ScopedHttpTransportResponse:
+            del request
+            raise RuntimeError("unexpected transport interruption")
+
+    clock = FakeClock()
+    state_path = tmp_path / "graph-http-state.json"
+    store = TrafficStore.create(tmp_path / "workspace")
+    recorder = ProbeTrafficRecorder(
+        store,
+        capture_session_id="policy-interrupt-resume",
+        source="agent_http",
+        strict=True,
+    )
+    policy = TrafficPolicyController.open(
+        tmp_path / "traffic-policy.json",
+        target_url=TARGET_URL,
+        config=TrafficPolicyConfig(
+            mode=TrafficPolicyMode.ENFORCE,
+            max_physical_requests=5,
+            max_retries=0,
+        ),
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    executor = _executor(
+        InterruptingTransport(),  # type: ignore[arg-type]
+        clock=clock,
+        max_requests=5,
+        state_path=state_path,
+        traffic_observer=recorder,
+        traffic_policy=policy,
+    )
+
+    with pytest.raises(RuntimeError, match="unexpected transport interruption"):
+        executor(
+            node_id="node-interrupt",
+            arguments={"path": "/app/interrupt"},
+            action_id="action-interrupt",
+        )
+
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert executor.request_count == 1
+    assert persisted["request_count"] == 1
+    assert len(store.exchanges()) == 1
+    assert "transport dispatch interrupted" in store.exchanges()[0].response_error
+
+    resumed = _executor(
+        QueuedTransport([_response(url=f"{TARGET_URL}/after", body=b"after-ok")]),
+        clock=clock,
+        max_requests=5,
+        state_path=state_path,
+        traffic_observer=recorder,
+        require_existing_state=True,
+        minimum_request_count=len(store.exchanges()),
+    )
+    assert resumed.request_count == 1

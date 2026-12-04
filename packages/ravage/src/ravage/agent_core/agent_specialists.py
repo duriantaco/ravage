@@ -163,6 +163,7 @@ SPECIALIST_BOOK: tuple[SpecialistCard, ...] = (
             "swagger",
             "package.json",
             "direct_exposure_candidate",
+            "direct_exposure_secret",
             "direct_exposure_proof",
             "version disclosure",
         ),
@@ -669,6 +670,7 @@ def recommended_specialists(state: AgentState, *, limit: int = 6) -> list[dict[s
             text,
             (
                 "direct_exposure_candidate",
+                "direct_exposure_secret",
                 "direct_exposure_proof",
                 "direct_exposure_listed_file_proof",
                 "direct_exposure_listed_file_secret",

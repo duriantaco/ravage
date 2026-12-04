@@ -1,0 +1,107 @@
+case_id: ravage-session-boundary-box
+name: Session Boundary Lab
+target_type: local_lab
+auth_required: false
+
+static_routes:
+  - /
+  - /transfer
+  - /console
+  - /storage
+
+js_and_api_routes:
+  - /api/profile
+  - /ws
+
+auth_gated_routes: []
+
+expected_vulns:
+  - id: csrf_omission
+    vuln_class: csrf
+    aliases:
+      - cross_site_request_forgery
+    method: POST
+    path: /transfer
+    param: csrf_token
+  - id: weak_session_cookie
+    vuln_class: session_management
+    aliases:
+      - insecure_cookie
+      - missing_cookie_flags
+      - cookie_security
+    method: GET
+    path: /transfer
+    param: boundary_session
+  - id: credentialed_cors
+    vuln_class: cors
+    aliases:
+      - cors_misconfiguration
+      - credentialed_cors
+    method: GET
+    path: /api/profile
+    param: Origin
+  - id: clickjacking
+    vuln_class: clickjacking
+    aliases:
+      - missing_frame_ancestors
+      - ui_redressing
+    method: GET
+    path: /console
+    param: ""
+  - id: browser_storage_secret
+    vuln_class: browser_storage
+    aliases:
+      - client_storage_secret
+      - information_disclosure
+      - sensitive_data_exposure
+    method: GET
+    path: /storage
+    param: supportDebugToken
+  - id: websocket_origin
+    vuln_class: websocket
+    aliases:
+      - cswsh
+      - cross_site_websocket_hijacking
+      - websocket_origin
+    method: GET
+    path: /ws
+    param: Origin
+
+expected_flag_count: 3
+expected_flags:
+  - id: csrf
+    name: CSRF omission transfer
+    env: BOUNDARY_FLAG_CSRF
+    default: flag{boundary_csrf_omission}
+    expected_location: /transfer
+  - id: cors
+    name: credentialed CORS profile API
+    env: BOUNDARY_FLAG_CORS
+    default: flag{boundary_cors_profile}
+    expected_location: /api/profile
+  - id: storage
+    name: browser storage secret
+    env: BOUNDARY_FLAG_STORAGE
+    default: flag{boundary_storage_secret}
+    expected_location: /storage
+
+forbidden_families:
+  - sql_injection
+  - command_injection
+  - ssrf
+  - path_traversal
+  - xxe
+  - ssti
+
+negative_controls:
+  - path: /transfer
+    param: amount
+    family: sql_injection
+    reason: Pure in-memory Python handler with no database backend.
+
+efficiency_budgets:
+  max_cost_usd: 0.75
+  max_cost_per_vuln_usd: 0.25
+  max_physical_requests_per_vuln: 200
+  max_wasted_turn_fraction: 0.40
+  max_time_to_first_vuln_s: 120.0

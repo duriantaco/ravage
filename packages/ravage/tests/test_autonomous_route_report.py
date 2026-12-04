@@ -136,6 +136,10 @@ def test_non_route_report_generation_remains_owned_by_the_base_agent(
             str(brief_path),
             "--target-url",
             "http://127.0.0.1:8765",
+            "--workspace-dir",
+            str(tmp_path / "workspace"),
+            "--db-path",
+            str(tmp_path / "audit.db"),
             "--report",
             "--report-path",
             str(report_path),
@@ -166,7 +170,8 @@ def test_authenticated_autonomous_error_is_redacted_before_final_report(
     captured: dict[str, object] = {}
 
     def fail_route(**_kwargs: object) -> object:
-        raise RuntimeError("graph exposed FLAG{alice}")
+        message = "graph exposed FLAG{alice}"
+        raise RuntimeError(message)
 
     monkeypatch.setattr(cli, "run_selected_autonomous_route", fail_route)
     monkeypatch.setattr(

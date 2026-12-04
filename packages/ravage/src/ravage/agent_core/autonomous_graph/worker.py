@@ -4,9 +4,11 @@ import asyncio
 import hashlib
 import json
 import math
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from ravage.agent_core.autonomous_graph.budget_phase import (
@@ -45,6 +47,7 @@ from ravage.agent_core.autonomous_graph.models import (
     GraphNodeStatus,
     GraphObjective,
     GraphStatus,
+    GraphStepSummary,
     Hypothesis,
     RaceClaimStatus,
 )
@@ -113,6 +116,10 @@ class GraphModelReply:
     content: str
     cost_usd: float = 0.0
     artifact_content: str | None = None
+    refused: bool = False
+    refusal_reason: str | None = None
+    additional_contents: tuple[str, ...] = ()
+    additional_artifact_contents: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.cost_usd) or self.cost_usd < 0:
@@ -356,6 +363,7 @@ class GraphWorker:
             investigation_context=investigation_context,
             budget_directive=graph_budget_directive(
                 self.coordinator.state,
+                now_epoch=self._clock(),
             ),
         )
         await asyncio.to_thread(
@@ -466,11 +474,14 @@ class GraphWorker:
         self.assert_owned("worker_dispatch")
         try:
             authorize_budget_phase_action(
-                graph_budget_directive(self.coordinator.state),
+                graph_budget_directive(
+                    self.coordinator.state,
+                    now_epoch=self._clock(),
+                ),
                 node=self.coordinator.state.nodes[node_id],
                 action=action,
             )
-            return await self._dispatch(node_id, action)
+            step_result = await self._dispatch(node_id, action)
         except GraphDurabilityError:
             raise
         except GraphBudgetPhaseError as exc:
@@ -503,6 +514,22 @@ class GraphWorker:
         except Exception as exc:
             self._raise_if_settled_unapplied(exc)
             raise
+
+        if (
+            reply.additional_contents
+            and action.kind is GraphActionKind.EXECUTE
+            and step_result.kind is WorkerStepKind.EXECUTED
+            and self.coordinator.state.status is GraphStatus.RUNNING
+            and self.coordinator.state.nodes[node_id].status is GraphNodeStatus.RUNNING
+            and (race_group is None or bool(race_group.winner_node_id))
+        ):
+            step_result = await self._execute_batched_actions(
+                node_id,
+                primary_result=step_result,
+                additional_contents=reply.additional_contents,
+                additional_artifact_contents=reply.additional_artifact_contents,
+            )
+        return step_result
 
     async def _dispatch(  # noqa: PLR0911 - closed action union.
         self,
@@ -790,6 +817,7 @@ class GraphWorker:
         result: GraphToolResult | None = None
         durable_started = False
         durable_settled = False
+        should_execute = False
         try:
             async with self._execution_lock:
                 race_lost = self.coordinator.state.race_lost(node_id)
@@ -816,83 +844,90 @@ class GraphWorker:
                                     _durable_replay_rejection(durable_start.action.lifecycle)
                                     or "durable_action_start_rejected"
                                 )
-                    if durable_started or self.run_store is None:
-                        result = _validated_tool_result(
-                            await runtime.execute(
-                                node_id,
-                                tool,
-                                execution_arguments,
-                            )
+                    should_execute = durable_started or self.run_store is None
+
+            if should_execute:
+                raw_result = _validated_tool_result(
+                    await runtime.execute(
+                        node_id,
+                        tool,
+                        execution_arguments,
+                    )
+                )
+                async with self._execution_lock:
+                    result = raw_result
+                    allow_routed_pivot = _validate_routed_counterfactual(result)
+                    if result.progress_receipts:
+                        node = self.coordinator.state.nodes[node_id]
+                        target_identity = str(
+                            getattr(self.evidence_validator, "target_identity", "")
+                        ).strip()
+                        binding = GraphProgressBinding(
+                            graph_id=self.coordinator.state.graph_id,
+                            target_identity=target_identity or "unavailable-target",
+                            tool_call_id=call_id,
+                            runtime_binding_id=runtime.binding_id,
+                            node_id=node_id,
+                            objective_fingerprint=node.objective.fingerprint,
+                            hypothesis_fingerprint=(
+                                node.hypothesis.fingerprint
+                                if node.hypothesis is not None
+                                else ""
+                            ),
+                            agent_spec_fingerprint=node.agent_spec.fingerprint,
                         )
-                        allow_routed_pivot = _validate_routed_counterfactual(result)
-                        if result.progress_receipts:
-                            node = self.coordinator.state.nodes[node_id]
-                            target_identity = str(
-                                getattr(self.evidence_validator, "target_identity", "")
-                            ).strip()
-                            binding = GraphProgressBinding(
-                                graph_id=self.coordinator.state.graph_id,
-                                target_identity=target_identity or "unavailable-target",
-                                tool_call_id=call_id,
-                                runtime_binding_id=runtime.binding_id,
-                                node_id=node_id,
-                                objective_fingerprint=node.objective.fingerprint,
-                                hypothesis_fingerprint=(
-                                    node.hypothesis.fingerprint
-                                    if node.hypothesis is not None
-                                    else ""
-                                ),
-                                agent_spec_fingerprint=node.agent_spec.fingerprint,
-                            )
-                            progress_batch = validate_progress_receipt_batch(
-                                result.progress_receipts,
-                                result_evidence_refs=result.evidence_refs,
-                                evidence_validator=self.evidence_validator,
-                                binding=binding,
-                                counterfactual_objective_fingerprint=(
-                                    result.counterfactual_objective_fingerprint
-                                ),
-                                allow_routed_pivot=allow_routed_pivot,
-                            )
-                            result = replace(
+                        progress_batch = validate_progress_receipt_batch(
+                            result.progress_receipts,
+                            result_evidence_refs=result.evidence_refs,
+                            evidence_validator=self.evidence_validator,
+                            binding=binding,
+                            counterfactual_objective_fingerprint=(
+                                result.counterfactual_objective_fingerprint
+                            ),
+                            allow_routed_pivot=allow_routed_pivot,
+                        )
+                        result = replace(
+                            result,
+                            progress_receipts=(
+                                *progress_batch.trusted_receipts,
+                                *progress_batch.ignored_untrusted_receipts,
+                            ),
+                        )
+                    if (
+                        self.run_store is not None
+                        and self.run_lease is not None
+                        and durable_action_key
+                    ):
+                        await asyncio.to_thread(
+                            self.run_store.settle_action,
+                            self.run_lease,
+                            action_key=durable_action_key,
+                            result=_durable_tool_result_payload(
                                 result,
-                                progress_receipts=(
-                                    *progress_batch.trusted_receipts,
-                                    *progress_batch.ignored_untrusted_receipts,
-                                ),
-                            )
-                        if (
-                            self.run_store is not None
-                            and self.run_lease is not None
-                            and durable_action_key
-                        ):
-                            await asyncio.to_thread(
-                                self.run_store.settle_action,
-                                self.run_lease,
-                                action_key=durable_action_key,
-                                result=_durable_tool_result_payload(
-                                    result,
-                                    progress_batch=progress_batch,
-                                ),
-                            )
-                            durable_settled = True
-                            self.assert_owned("settled_tool_result_application")
-                        if progress_batch is not None:
-                            race_group = self.coordinator.state.race_group_for(node_id)
-                            if (
-                                race_group is not None
-                                and not race_group.winner_node_id
-                                and progress_batch.trusted_receipts
-                                and progress_batch.classification is not ProgressBatchClass.PROOF
-                            ):
-                                claim = await self.coordinator.claim_race_progress(
-                                    node_id=node_id,
-                                    validation_digest=progress_batch.validation_digest,
-                                    evidence_refs=progress_batch.evidence_refs,
-                                )
-                                race_group_id = claim.group_id
-                                race_claim_status = claim.status
-                                race_lost = claim.status is RaceClaimStatus.LOST
+                                progress_batch=progress_batch,
+                            ),
+                        )
+                        durable_settled = True
+                        self.assert_owned("settled_tool_result_application")
+                    race_group = self.coordinator.state.race_group_for(node_id)
+                    if (
+                        progress_batch is not None
+                        and race_group is not None
+                        and self.coordinator.state.status is GraphStatus.RUNNING
+                        and progress_batch.trusted_receipts
+                        and progress_batch.classification is not ProgressBatchClass.PROOF
+                        and (not race_group.winner_node_id or race_group.winner_node_id != node_id)
+                    ):
+                        claim = await self.coordinator.claim_race_progress(
+                            node_id=node_id,
+                            validation_digest=progress_batch.validation_digest,
+                            evidence_refs=progress_batch.evidence_refs,
+                        )
+                        race_group_id = claim.group_id
+                        race_claim_status = claim.status
+                        race_lost = claim.status is RaceClaimStatus.LOST
+                    elif self.coordinator.state.race_lost(node_id):
+                        race_lost = True
         except asyncio.CancelledError:
             if (
                 durable_started
@@ -900,15 +935,19 @@ class GraphWorker:
                 and self.run_store is not None
                 and self.run_lease is not None
             ):
-                try:
-                    await asyncio.shield(
-                        asyncio.to_thread(
+                async def _mark_cancelled_unknown() -> None:
+                    assert self.run_store is not None
+                    assert self.run_lease is not None
+                    async with self._execution_lock:
+                        await asyncio.to_thread(
                             self.run_store.mark_unknown_outcome,
                             self.run_lease,
                             action_key=durable_action_key,
                             reason="worker_cancelled_after_external_action_started",
                         )
-                    )
+
+                try:
+                    await asyncio.shield(_mark_cancelled_unknown())
                 except RunStoreError as recovery_exc:
                     message = f"durable_unknown_transition_failed:{type(recovery_exc).__name__}"
                     raise GraphDurabilityError(message) from recovery_exc
@@ -924,12 +963,13 @@ class GraphWorker:
                 and self.run_lease is not None
             ):
                 try:
-                    await asyncio.to_thread(
-                        self.run_store.mark_unknown_outcome,
-                        self.run_lease,
-                        action_key=durable_action_key,
-                        reason="executor_or_validation_failed",
-                    )
+                    async with self._execution_lock:
+                        await asyncio.to_thread(
+                            self.run_store.mark_unknown_outcome,
+                            self.run_lease,
+                            action_key=durable_action_key,
+                            reason="executor_or_validation_failed",
+                        )
                 except RunStoreError as recovery_exc:
                     message = f"durable_unknown_transition_failed:{type(recovery_exc).__name__}"
                     raise GraphDurabilityError(message) from recovery_exc
@@ -1111,6 +1151,97 @@ class GraphWorker:
         )
         return executed_result
 
+    async def _execute_batched_actions(
+        self,
+        node_id: str,
+        *,
+        primary_result: WorkerStepResult,
+        additional_contents: tuple[str, ...],
+        additional_artifact_contents: tuple[str, ...],
+    ) -> WorkerStepResult:
+        last_result = primary_result
+        for idx, extra_content in enumerate(additional_contents):
+            current_race_group = self.coordinator.state.race_group_for(node_id)
+            if (
+                self.coordinator.state.status is not GraphStatus.RUNNING
+                or self.coordinator.state.nodes[node_id].status is not GraphNodeStatus.RUNNING
+                or (current_race_group is not None and not current_race_group.winner_node_id)
+            ):
+                break
+            try:
+                extra_action = parse_worker_action(extra_content)
+            except GraphProtocolError as exc:
+                await self._append_feedback(node_id, f"action_rejected:{exc}")
+                return self._result(
+                    node_id,
+                    WorkerStepKind.INVALID_ACTION,
+                    reason=str(exc),
+                )
+            if extra_action.kind is not GraphActionKind.EXECUTE:
+                await self._append_feedback(
+                    node_id,
+                    f"batched_control_action_deferred:{extra_action.kind.value}",
+                )
+                break
+            self.assert_owned("worker_batched_dispatch")
+            artifact_extra = (
+                additional_artifact_contents[idx]
+                if idx < len(additional_artifact_contents)
+                else extra_content
+            )
+            await asyncio.to_thread(
+                self.sessions.append,
+                node_id,
+                role=SessionRole.ASSISTANT,
+                content=artifact_extra,
+            )
+            try:
+                authorize_budget_phase_action(
+                    graph_budget_directive(
+                        self.coordinator.state,
+                        now_epoch=self._clock(),
+                    ),
+                    node=self.coordinator.state.nodes[node_id],
+                    action=extra_action,
+                )
+                extra_result = await self._execute_action(node_id, extra_action)
+            except GraphDurabilityError:
+                raise
+            except GraphBudgetPhaseError as exc:
+                self._raise_if_settled_unapplied(exc)
+                await self._append_feedback(node_id, f"budget_phase_rejected:{exc}")
+                return self._result(
+                    node_id,
+                    WorkerStepKind.ACTION_REJECTED,
+                    reason=str(exc),
+                    action_kind=extra_action.kind,
+                )
+            except RepeatedGraphActionError as exc:
+                self._raise_if_settled_unapplied(exc)
+                await self._append_feedback(node_id, f"action_rejected:{exc}")
+                return self._result(
+                    node_id,
+                    WorkerStepKind.ACTION_REJECTED,
+                    reason=str(exc),
+                    action_kind=extra_action.kind,
+                )
+            except (GraphCoordinatorError, GraphProtocolError) as exc:
+                self._raise_if_settled_unapplied(exc)
+                await self._append_feedback(node_id, f"lifecycle_rejected:{exc}")
+                return self._result(
+                    node_id,
+                    WorkerStepKind.ACTION_REJECTED,
+                    reason=str(exc),
+                    action_kind=extra_action.kind,
+                )
+            except Exception as exc:
+                self._raise_if_settled_unapplied(exc)
+                raise
+            last_result = extra_result
+            if extra_result.kind is not WorkerStepKind.EXECUTED:
+                return extra_result
+        return last_result
+
     async def _complete_model_turn(
         self,
         node_id: str,
@@ -1121,10 +1252,14 @@ class GraphWorker:
     ) -> tuple[GraphModelReply, str]:
         continuity_retries = 0
         current_request_id = request_id
+        accumulated_cost_usd = 0.0
         while True:
             try:
                 reply = _validated_model_reply(await complete(node_id, messages))
             except GraphModelContinuityRequiredError as exc:
+                incurred_cost = float(getattr(exc, "incurred_cost_usd", 0.0) or 0.0)
+                if math.isfinite(incurred_cost) and incurred_cost > 0.0:
+                    accumulated_cost_usd += incurred_cost
                 if continuity_retries >= 1:
                     raise
                 await self.coordinator.interrupt_model_request(
@@ -1144,6 +1279,8 @@ class GraphWorker:
                 current_request_id = await self.coordinator.begin_model_continuity_retry(node_id)
                 continuity_retries += 1
             else:
+                if accumulated_cost_usd > 0.0:
+                    reply = replace(reply, cost_usd=reply.cost_usd + accumulated_cost_usd)
                 return reply, current_request_id
 
     async def try_stall_review(
@@ -1578,6 +1715,12 @@ class GraphWorker:
             message = f"durable_action_application_failed:{type(exc).__name__}"
             raise GraphDurabilityError(message) from exc
 
+    def _clock(self) -> float:
+        clock = getattr(self.coordinator, "_clock", None)
+        if callable(clock):
+            return float(clock())
+        return time.time()
+
     @staticmethod
     def _result(  # noqa: PLR0913 - explicit immutable result construction.
         node_id: str,
@@ -1610,26 +1753,100 @@ class GraphRunner:
         worker: GraphWorker,
         *,
         dispatch_planner: GraphDispatchPlanner | None = None,
+        control_signal_path: Path | None = None,
+        control_poll_seconds: float = 0.25,
     ) -> None:
+        if control_poll_seconds <= 0:
+            message = "control_poll_seconds must be greater than zero"
+            raise ValueError(message)
         self.worker = worker
         self.coordinator = worker.coordinator
         beliefs = (
             worker.investigation_engine.beliefs if worker.investigation_engine is not None else None
         )
         self.dispatch_planner = dispatch_planner or GraphDispatchPlanner(beliefs)
+        self.control_signal_path = control_signal_path
+        self.control_poll_seconds = control_poll_seconds
 
-    async def run(self) -> GraphRunResult:  # noqa: C901 - explicit failure arbitration.
+    def _clock(self) -> float:
+        clock = getattr(self.coordinator, "_clock", None)
+        if callable(clock):
+            return float(clock())
+        return time.time()
+
+    async def _update_runner_state(
+        self,
+        *,
+        resume: bool = False,
+        flush_wall: bool = False,
+        keep_running: bool = True,
+        step_result: WorkerStepResult | None = None,
+    ) -> None:
+        lock = getattr(self.coordinator, "_lock", None)
+
+        def _apply() -> None:
+            state = self.coordinator.state
+            now = self._clock()
+            if flush_wall:
+                state.flush_active_wall_time(now, keep_running=keep_running)
+            if resume:
+                state.mark_resumed(now)
+            if step_result is not None:
+                state.record_step_summary(_step_summary_from_result(step_result))
+            if self.coordinator.state_path is not None:
+                state.save(self.coordinator.state_path)
+
+        if isinstance(lock, asyncio.Lock):
+            async with lock:
+                _apply()
+        else:
+            _apply()
+
+    async def run(self) -> GraphRunResult:  # noqa: C901, PLR0912 - explicit failure arbitration.
         tasks: dict[str, asyncio.Task[WorkerStepResult]] = {}
         steps: list[WorkerStepResult] = []
+        review_history: list[object] = list(self.coordinator.state.recent_steps)
+        paused = False
+        if self.coordinator.state.status is GraphStatus.RUNNING:
+            await self._update_runner_state(resume=True)
         try:
             while self.coordinator.state.status is GraphStatus.RUNNING:
                 self.worker.assert_owned("graph_runner_iteration")
-                await self._start_ready_nodes()
-                for node in self.coordinator.state.running_nodes:
-                    if node.node_id not in tasks:
-                        tasks[node.node_id] = asyncio.create_task(self.worker.step(node.node_id))
+                control = _read_control_signal(
+                    self.coordinator.state_path,
+                    self.control_signal_path,
+                )
+                if control is not None and control[0] == "cancel":
+                    cancel_reason = (
+                        f"control_signal_cancel:{control[1]}"
+                        if control[1]
+                        else "control_signal_cancel"
+                    )
+                    await self._update_runner_state(flush_wall=True, keep_running=False)
+                    await self.coordinator.stop_graph(
+                        status=GraphStatus.STOPPED,
+                        reason=cancel_reason,
+                    )
+                    break
+                if control is not None and control[0] == "pause":
+                    if not tasks:
+                        if not paused:
+                            await self._update_runner_state(flush_wall=True, keep_running=False)
+                            paused = True
+                        await asyncio.sleep(self.control_poll_seconds)
+                        continue
+                else:
+                    if paused:
+                        await self._update_runner_state(resume=True)
+                        paused = False
+                    await self._start_ready_nodes()
+                    for node in self.coordinator.state.running_nodes:
+                        if node.node_id not in tasks:
+                            tasks[node.node_id] = asyncio.create_task(
+                                self.worker.step(node.node_id)
+                            )
                 if not tasks:
-                    if await self.worker.try_stall_review(tuple(steps)):
+                    if await self.worker.try_stall_review(tuple(review_history)):
                         continue
                     await self.coordinator.stop_graph(
                         status=GraphStatus.EXHAUSTED,
@@ -1647,7 +1864,14 @@ class GraphRunner:
                     )
                     del tasks[node_id]
                     try:
-                        steps.append(task.result())
+                        step_result = task.result()
+                        steps.append(step_result)
+                        review_history.append(step_result)
+                        await self._update_runner_state(
+                            flush_wall=True,
+                            keep_running=self.coordinator.state.status is GraphStatus.RUNNING,
+                            step_result=step_result,
+                        )
                         await self._yield_settled_turn(node_id)
                     except asyncio.CancelledError:
                         raise
@@ -1663,15 +1887,21 @@ class GraphRunner:
                                 node_id,
                                 reason=(f"unhandled_worker_error:{type(exc).__name__}:{exc}"),
                             )
-                        steps.append(
-                            WorkerStepResult(
-                                node_id=node_id,
-                                kind=WorkerStepKind.CRASHED,
-                                reason=f"unhandled_worker_error:{type(exc).__name__}",
-                            )
+                        crash_step = WorkerStepResult(
+                            node_id=node_id,
+                            kind=WorkerStepKind.CRASHED,
+                            reason=f"unhandled_worker_error:{type(exc).__name__}",
+                        )
+                        steps.append(crash_step)
+                        review_history.append(crash_step)
+                        await self._update_runner_state(
+                            flush_wall=True,
+                            keep_running=self.coordinator.state.status is GraphStatus.RUNNING,
+                            step_result=crash_step,
                         )
         finally:
             await self._settle_remaining_tasks(tasks, steps)
+            await self._update_runner_state(flush_wall=True, keep_running=False)
         return GraphRunResult(
             status=self.coordinator.state.status,
             reason=self.coordinator.state.last_reason,
@@ -2089,6 +2319,65 @@ def _durable_tool_result_payload(
             else None
         ),
     }
+
+
+def _step_summary_from_result(step: WorkerStepResult) -> GraphStepSummary:
+    return GraphStepSummary(
+        node_id=step.node_id,
+        kind=step.kind.value,
+        reason=step.reason,
+        loop_decision=(
+            step.loop_decision.to_json() if step.loop_decision is not None else None
+        ),
+    )
+
+
+def _control_signal_candidates(
+    state_path: Path | None,
+    explicit_path: Path | None,
+) -> tuple[Path, ...]:
+    if explicit_path is not None:
+        return (explicit_path,)
+    if state_path is None:
+        return ()
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    current = state_path.parent
+    for _ in range(3):
+        candidate = current / "control-signal.json"
+        if candidate not in seen:
+            seen.add(candidate)
+            candidates.append(candidate)
+        if current.parent == current:
+            break
+        current = current.parent
+    return tuple(candidates)
+
+
+def _read_control_signal(
+    state_path: Path | None,
+    explicit_path: Path | None,
+) -> tuple[str, str] | None:
+    best: tuple[str, float, str, str] | None = None
+    for path in _control_signal_candidates(state_path, explicit_path):
+        try:
+            stat = path.stat()
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        action = str(payload.get("action") or "").strip().lower()
+        if action not in {"pause", "resume", "cancel"}:
+            continue
+        reason = str(payload.get("reason") or "").strip()
+        updated_at = str(payload.get("updated_at") or "").strip()
+        candidate = (updated_at, stat.st_mtime, action, reason)
+        if best is None or candidate[:2] >= best[:2]:
+            best = candidate
+    if best is None:
+        return None
+    return best[2], best[3]
 
 
 def _canonical_digest(value: object) -> str:

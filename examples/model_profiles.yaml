@@ -132,6 +132,25 @@ profiles:
           api_key_env: ABLIT_KEY
           max_output_tokens: 4096
 
+  hosted-xai:
+    default_tier: mid
+    routes:
+      high:
+        - provider: xai
+          model: ${RAVAGE_XAI_HIGH_MODEL:grok-4.3}
+          api_key_env: XAI_API_KEY
+          max_output_tokens: 4096
+      mid:
+        - provider: xai
+          model: ${RAVAGE_XAI_MID_MODEL:grok-4.3}
+          api_key_env: XAI_API_KEY
+          max_output_tokens: 4096
+      low:
+        - provider: xai
+          model: ${RAVAGE_XAI_LOW_MODEL:grok-4.3}
+          api_key_env: XAI_API_KEY
+          max_output_tokens: 4096
+
   mixed-fallback:
     default_tier: mid
     routes:

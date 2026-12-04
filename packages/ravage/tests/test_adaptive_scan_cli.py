@@ -12,16 +12,16 @@ if TYPE_CHECKING:
     import pytest
 
 
-def _write_brief(path: Path) -> None:
+def _write_brief(path: Path, *, no_destructive_actions: bool = True) -> None:
     path.write_text(
-        """engagement_id: 11111111-1111-4111-8111-111111111111
+        f"""engagement_id: 11111111-1111-4111-8111-111111111111
 scope:
   in_scope:
     - http://127.0.0.1:4321/
   out_of_scope: []
 roe:
   max_rps: 5
-  no_destructive_actions: true
+  no_destructive_actions: {str(no_destructive_actions).lower()}
 objectives:
   - web_application_assessment
 budget:
@@ -84,7 +84,7 @@ def test_default_scan_replans_breadth_then_trusted_depth_and_writes_coverage(
 ) -> None:
     brief = tmp_path / "brief.yaml"
     run_dir = tmp_path / "run"
-    _write_brief(brief)
+    _write_brief(brief, no_destructive_actions=False)
     executed: list[str] = []
 
     def run_probe(probe: str, **_kwargs: object) -> ProbeRunResult:
@@ -187,7 +187,7 @@ def test_opaque_explicit_probe_produces_an_honest_partial_certificate(
 ) -> None:
     brief = tmp_path / "brief.yaml"
     run_dir = tmp_path / "run"
-    _write_brief(brief)
+    _write_brief(brief, no_destructive_actions=False)
     monkeypatch.setattr(
         cli,
         "run_builtin_probe",
@@ -213,3 +213,28 @@ def test_opaque_explicit_probe_produces_an_honest_partial_certificate(
     assert "traffic_accounting_lower_bound" in coverage["limitations"]
     assert "unmetered_actions" in coverage["limitations"]
     assert coverage["probes"][0]["request_accounting_status"] == "lower_bound"
+
+
+def test_restricted_scan_blocks_opaque_probe_before_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    brief = tmp_path / "brief.yaml"
+    run_dir = tmp_path / "run"
+    _write_brief(brief)
+    calls: list[str] = []
+
+    def capture(probe: str, **_kwargs: object) -> ProbeRunResult:
+        calls.append(probe)
+        return ProbeRunResult(ok=True, probe=probe, summary="fixture")
+
+    monkeypatch.setattr(cli, "run_builtin_probe", capture)
+    cli.main(["scan", str(brief), "--probe", "dom_execution", "--run-dir", str(run_dir), "--json"])
+    summary = json.loads(capsys.readouterr().out)
+
+    assert calls == []
+    assert summary["probes_executed"] == []
+    coverage = json.loads((run_dir / "scan-coverage.json").read_text(encoding="utf-8"))
+    assert coverage["status"] == "partial"
+    assert coverage["probes"][0]["physical_request_count"] == 0

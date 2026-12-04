@@ -242,6 +242,7 @@ def target_reachability_diagnostic(  # noqa: PLR0913
     allow_remote_target: bool,
     required: bool,
     timeout_seconds: int = 5,
+    no_destructive_actions: bool = False,
 ) -> SetupDiagnostic:
     if not is_local_url(target_url) and not allow_remote_target:
         return SetupDiagnostic(
@@ -258,6 +259,7 @@ def target_reachability_diagnostic(  # noqa: PLR0913
             in_scope=in_scope,
             out_of_scope=out_of_scope,
             max_rps=max_rps,
+            no_destructive_actions=no_destructive_actions,
         )
         response = session.get(target_url)
     except (OSError, ValueError) as exc:

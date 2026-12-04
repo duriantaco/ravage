@@ -447,6 +447,32 @@ def test_external_transport_callback_exception_counts_and_completes_transport_er
     assert completed == [TrafficOutcome(status=None, transport_error=True)]
 
 
+def test_external_transport_works_with_upstream_proxy_without_dns_pin_crash(
+    tmp_path: Path,
+) -> None:
+    controller = _controller(tmp_path, target_url="https://app.example.test/")
+    session = ProbeSession(
+        "https://app.example.test/",
+        allow_remote_target=True,
+        upstream_proxy="http://proxy.internal:8080",
+        traffic_policy=controller,
+    )
+    seen_pins: list[tuple[str, ...]] = []
+
+    def transport(request: ControlledTransportRequest) -> ControlledTransportResult:
+        seen_pins.append(request.pins)
+        return ControlledTransportResult(
+            response_bytes=b"ok",
+            outcome=TrafficOutcome(status=200),
+        )
+
+    result = session.run_external_transport("GET", "/status", transport)
+    assert result.response_bytes == b"ok"
+    assert seen_pins == [()]
+    assert session.physical_request_count == 1
+    assert controller.snapshot().physical_request_count == 1
+
+
 def test_websocket_helper_reports_valid_101_without_real_network(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -374,3 +374,124 @@ def test_load_resolves_xben_relative_event_paths_from_report_dir(tmp_path: Path)
 
 def report_first(report: FailureTaxonomyReport) -> CaseFailureClassification:
     return report.cases[0]
+
+
+def test_remote_autonomous_graph_finished_handled_alongside_local_graph() -> None:
+    solved_signals = signals_from_events(
+        [
+            {"kind": "agent_started", "payload": {"flag_objective": False}},
+            {
+                "kind": "remote_autonomous_graph_started",
+                "payload": {"graph_id": "remote-1"},
+            },
+            {
+                "kind": "remote_autonomous_graph_finished",
+                "payload": {"graph_id": "remote-1", "status": "solved"},
+            },
+        ]
+    )
+    assert solved_signals.values["autonomous_graph_used"] is True
+    assert solved_signals.values["finding_confirmed"] is True
+    assert solved_signals.values["flag_captured"] is False
+    assert solved_signals.deepest_stage == "evidence"
+
+    solved_case = classify_case(
+        {"benchmark_id": "REMOTE-1", "status": "completed", "flag_objective": False},
+        solved_signals,
+    )
+    assert solved_case.solved is True
+    assert solved_case.primary_category == "solved"
+    assert solved_case.terminated_by == "solved"
+
+    exhausted_signals = signals_from_events(
+        [
+            {
+                "kind": "remote_autonomous_graph_finished",
+                "payload": {
+                    "graph_id": "remote-2",
+                    "status": "exhausted",
+                    "reason": "cost_budget_exhausted",
+                },
+            }
+        ]
+    )
+    exhausted_case = classify_case(
+        {"benchmark_id": "REMOTE-2", "status": "incomplete"},
+        exhausted_signals,
+    )
+    assert exhausted_case.terminated_by == "budget_exhausted"
+
+
+def test_transient_worker_node_failure_does_not_override_clean_graph_completion() -> None:
+    for finished_kind in ("autonomous_graph_finished", "remote_autonomous_graph_finished"):
+        signals = signals_from_events(
+            [
+                {"kind": "autonomous_graph_started", "payload": {"graph_id": "g-1"}},
+                {
+                    "kind": "autonomous_graph_node_failed",
+                    "payload": {"node_id": "worker-1", "status": "failed", "reason": "timeout"},
+                },
+                {
+                    "kind": "autonomous_graph_action_failed",
+                    "payload": {"action": "run_probe", "reason": "transient_http_error"},
+                },
+                {
+                    "kind": finished_kind,
+                    "payload": {"graph_id": "g-1", "status": "completed", "reason": "all_nodes_settled"},
+                },
+            ]
+        )
+        classification = classify_case(
+            {"benchmark_id": "GRAPH-1", "status": "failed", "solved": False},
+            signals,
+        )
+        assert classification.terminated_by != "errored"
+        assert classification.terminated_by == "failed"
+        assert "terminal_error_type" not in classification.signals
+        assert classification.signals["worker_failure_count"] == 2
+
+    # A true graph-level failure still classifies as errored.
+    failed_graph = classify_case(
+        {"benchmark_id": "GRAPH-2", "status": "failed", "solved": False},
+        signals_from_events(
+            [
+                {
+                    "kind": "autonomous_graph_finished",
+                    "payload": {"graph_id": "g-2", "status": "failed", "reason": "coordinator_crash"},
+                }
+            ]
+        ),
+    )
+    assert failed_graph.terminated_by == "errored"
+
+
+def test_frontier_route_solved_respects_flag_objective_false() -> None:
+    signals = signals_from_events(
+        [
+            {"kind": "agent_started", "payload": {"flag_objective": False}},
+            {"kind": "frontier_route_started", "payload": {"flag_objective": False}},
+            {"kind": "frontier_route_finished", "payload": {"status": "solved"}},
+        ]
+    )
+    assert signals.values["frontier_route_used"] is True
+    assert signals.values["finding_confirmed"] is True
+    assert signals.values["flag_captured"] is False
+    assert signals.deepest_stage == "evidence"
+
+    classification = classify_case(
+        {"id": "assessment-frontier", "status": "completed", "flag_objective": False},
+        signals,
+    )
+    assert classification.solved is True
+    assert classification.primary_category == "solved"
+    assert classification.terminated_by == "solved"
+
+    # Default / flag_objective=True still sets flag_captured.
+    ctf_signals = signals_from_events(
+        [
+            {"kind": "frontier_route_started", "payload": {"flag_objective": True}},
+            {"kind": "frontier_route_solved", "payload": {"status": "solved"}},
+        ]
+    )
+    assert ctf_signals.values["flag_captured"] is True
+    assert ctf_signals.values["finding_confirmed"] is False

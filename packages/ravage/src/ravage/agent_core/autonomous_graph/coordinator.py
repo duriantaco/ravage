@@ -1303,7 +1303,7 @@ class GraphCoordinator:
         self.state.last_reason = " ".join(reason.strip().split()) or status.value
 
     def _enforce_wall_budget_unlocked(self) -> None:
-        elapsed = self._clock() - self.state.created_at_epoch
+        elapsed = self.state.elapsed_wall_seconds(now_epoch=self._clock())
         if elapsed < self.state.limits.max_wall_seconds:
             return
         self._terminate_graph_unlocked(

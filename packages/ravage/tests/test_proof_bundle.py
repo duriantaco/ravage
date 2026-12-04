@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+from ravage.finding_evidence import confirmed_finding_evidence_failures
 from ravage.proof_bundle import accepted_proof_bundle_failures
 
 
@@ -100,6 +102,31 @@ def _base_bundle() -> dict[str, object]:
 
 def test_accepted_proof_bundle_accepts_idor_pair_shape() -> None:
     assert accepted_proof_bundle_failures(_base_bundle()) == ()
+
+
+def test_explicit_bundle_is_an_additional_finding_evidence_requirement() -> None:
+    finding: dict[str, object] = {
+        "vuln_class": "idor",
+        "endpoint": {"url": "http://127.0.0.1:8765/profile/11"},
+        "proof": {
+            "http_request_final": "GET /test HTTP/1.1",
+            "response_final": "200 OK",
+            "impact_description": "Observed an unexpected response.",
+        },
+        "exploit_steps": [{"indicator": "observed response"}],
+    }
+    assert confirmed_finding_evidence_failures(finding) == ()
+    bundle = _base_bundle()
+    finding["proof_bundle"] = bundle
+    assert confirmed_finding_evidence_failures(finding) == ()
+    verdict = bundle["verifier"]
+    assert isinstance(verdict, dict)
+    verdict["verdict"] = "rejected"
+    assert confirmed_finding_evidence_failures(finding) == (
+        "proof_bundle.verifier.verdict must be accepted",
+    )
+    finding["proof_bundle"] = None
+    assert confirmed_finding_evidence_failures(finding) == ("proof_bundle must be an object",)
 
 
 def test_accepted_proof_bundle_accepts_multi_step_provenance_shape() -> None:
@@ -203,4 +230,116 @@ def test_accepted_proof_bundle_rejects_unpassed_controls() -> None:
 
     failures = accepted_proof_bundle_failures(bundle)
 
-    assert "proof_bundle.controls must include at least one passed control" in failures
+    assert "proof control 'baseline-control' did not pass" in failures
+
+
+@pytest.mark.parametrize("field", ["target_origin", "vuln_class", "step_url"])
+def test_explicit_finding_bundle_requires_related_evidence(field: str) -> None:
+    bundle = _base_bundle()
+    finding = {
+        "endpoint": {"url": "http://127.0.0.1:8765/test"},
+        "vuln_class": "idor",
+    }
+    if field == "step_url":
+        steps = bundle["steps"]
+        assert isinstance(steps, list)
+        steps[-1]["http"]["url"] = "https://different.invalid/test"
+    else:
+        bundle[field] = "https://different.invalid" if field == "target_origin" else "xss"
+    assert accepted_proof_bundle_failures(bundle, finding=finding)
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("proof", {"http_request_final": True, "response_final": True, "impact_description": True}),
+        ("exploit_steps", [None]),
+        ("exploit_steps", [{"indicator": False}]),
+        ("validator_vote", "reject"),
+    ],
+)
+def test_malformed_legacy_finding_evidence_fails_closed(field: str, invalid: object) -> None:
+    finding: dict[str, object] = {
+        "exploit_steps": [{"indicator": "recorded difference"}],
+        "proof": {
+            "http_request_final": "GET /test",
+            "response_final": {"snippet": "recorded response"},
+            "impact_description": "recorded impact",
+        },
+    }
+    assert confirmed_finding_evidence_failures(finding) == ()
+    finding[field] = invalid
+    assert confirmed_finding_evidence_failures(finding)
+
+
+@pytest.mark.parametrize(
+    ("owner", "accepted"),
+    [
+        ("12345678-ABCD-4321-8765-000000000001", True),
+        ("12345678-abcd-4321-8765-000000000002", False),
+        (None, False),
+    ],
+)
+def test_bundle_ownership_matches_engagement_uuid(owner: object, *, accepted: bool) -> None:
+    bundle = _base_bundle()
+    bundle["engagement_id"] = owner
+    finding = {
+        "engagement_id": "12345678-abcd-4321-8765-000000000001",
+        "vuln_class": "idor",
+        "endpoint": {"url": "http://127.0.0.1:8765/test"},
+    }
+    assert bool(accepted_proof_bundle_failures(bundle, finding=finding)) is not accepted
+
+
+@pytest.mark.parametrize(
+    ("source", "observed", "accepted"),
+    [
+        ("baseline", "mutation", True),
+        ("mutation", "baseline", True),
+        ("mutation", "mutation", False),
+    ],
+)
+def test_multi_origin_bundle_links_causal_evidence_to_target(
+    source: str,
+    observed: str,
+    *,
+    accepted: bool,
+) -> None:
+    bundle = _base_bundle()
+    bundle["target_origin"] = "http://EXAMPLE.test:80"
+    bundle["scope"] = {"in_scope": ["http://example.test", "https://other.test"]}
+    steps, links = bundle["steps"], bundle["provenance"]
+    assert isinstance(steps, list)
+    assert isinstance(links, list)
+    steps[0]["http"]["url"] = "http://example.test/baseline"
+    steps[1]["http"]["url"] = "https://other.test/mutation"
+    links[0].update(source_step_id=source, observed_step_id=observed)
+    finding = {"vuln_class": "idor", "endpoint": {"url": "http://example.test/test"}}
+    assert bool(accepted_proof_bundle_failures(bundle, finding=finding)) is not accepted
+    finding["endpoint"] = {"url": "http://example.test:0/test"}
+    assert accepted_proof_bundle_failures(bundle, finding=finding)
+
+
+def test_bundle_acceptance_enforces_target_origin_scope_even_without_http_steps() -> None:
+    bundle = _base_bundle()
+    bundle["target_origin"] = "https://out-of-scope.invalid"
+    for step in bundle["steps"]:  # type: ignore[union-attr]
+        step["http"] = None  # type: ignore[index]
+
+    failures = accepted_proof_bundle_failures(bundle)
+
+    assert "proof_bundle target or HTTP steps are outside its recorded scope" in failures
+
+
+def test_confirmed_finding_evidence_accepts_historical_confirmed_validator_vote() -> None:
+    finding: dict[str, object] = {
+        "validator_vote": "confirmed",
+        "exploit_steps": [{"indicator": "recorded difference"}],
+        "proof": {
+            "http_request_final": "GET /test",
+            "response_final": {"snippet": "recorded response"},
+            "impact_description": "recorded impact",
+        },
+    }
+
+    assert confirmed_finding_evidence_failures(finding) == ()

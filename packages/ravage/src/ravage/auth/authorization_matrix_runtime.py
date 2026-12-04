@@ -26,12 +26,14 @@ if TYPE_CHECKING:
 _ANONYMOUS_IDENTITY = ANONYMOUS_ACTOR
 _RESERVED_IDENTITY_ALIASES = frozenset({_ANONYMOUS_IDENTITY, "anon"})
 _SAFE_MATRIX_METHOD = "GET"
+_ALLOWED_MATRIX_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 
 
 class ManagedAuthorizationMatrix:
     """Own isolated identities and one anonymous lane under one traffic policy."""
 
     __slots__ = (
+        "__allow_state_changing",
         "__anonymous_session",
         "__closed",
         "__identities",
@@ -51,6 +53,7 @@ class ManagedAuthorizationMatrix:
         traffic_policy: TrafficPolicyController,
         initial_traffic_snapshot: TrafficPolicySnapshot,
         network_context: ProbeNetworkContext | None = None,
+        allow_state_changing: bool = False,
     ) -> None:
         shared_network_context = network_context or anonymous_session.network_context
         normalized_owners = dict(owners)
@@ -100,6 +103,7 @@ class ManagedAuthorizationMatrix:
         self.__traffic_policy = traffic_policy
         self.__initial_traffic_snapshot = initial_traffic_snapshot
         self.__network_context = shared_network_context
+        self.__allow_state_changing = bool(allow_state_changing)
         self.__closed = False
 
     @property
@@ -133,19 +137,49 @@ class ManagedAuthorizationMatrix:
         self._require_open()
         return self.__anonymous_session.in_scope(url)
 
-    def request(self, identity_alias: str | None, method: str, url: str) -> ProbeResponse:
-        """Issue one GET without exposing or accepting authentication material."""
+    def request(
+        self,
+        identity_alias: str | None,
+        method: str,
+        url: str,
+        *,
+        body: str | None = None,
+        content_type: str | None = None,
+    ) -> ProbeResponse:
+        """Issue one scoped request without exposing or accepting authentication material."""
         self._require_open()
         normalized_method = str(method or "").strip().upper()
+        policy_config = getattr(self.__traffic_policy, "config", None)
+        no_destructive = bool(getattr(policy_config, "no_destructive_actions", False))
         if normalized_method != _SAFE_MATRIX_METHOD:
-            raise AuthorizationMatrixRuntimeError("authorization matrix permits GET requests only")
+            if not self.__allow_state_changing:
+                raise AuthorizationMatrixRuntimeError(
+                    "authorization matrix permits GET requests only"
+                )
+            if no_destructive:
+                raise AuthorizationMatrixRuntimeError(
+                    "no_destructive_actions blocks state-changing authorization matrix requests"
+                )
+            if normalized_method not in _ALLOWED_MATRIX_METHODS:
+                raise AuthorizationMatrixRuntimeError(
+                    f"unsupported authorization matrix method: {normalized_method}"
+                )
+        elif body is not None and (not self.__allow_state_changing or no_destructive):
+            raise AuthorizationMatrixRuntimeError(
+                "authorization matrix body requires allow_state_changing without no_destructive_actions"
+            )
+        request_kwargs: dict[str, object] = {}
+        if body is not None:
+            request_kwargs["data"] = body.encode("utf-8")
+        if content_type is not None:
+            request_kwargs["headers"] = {"Content-Type": content_type}
         if identity_alias is None or identity_alias == _ANONYMOUS_IDENTITY:
-            return self.__anonymous_session.request(_SAFE_MATRIX_METHOD, url)
+            return self.__anonymous_session.request(normalized_method, url, **request_kwargs)
         try:
             owner = self.__owners[identity_alias]
         except KeyError:
             raise AuthorizationMatrixRuntimeError("unknown authorization matrix identity") from None
-        return owner.request(_SAFE_MATRIX_METHOD, url)
+        return owner.request(normalized_method, url, **request_kwargs)
 
     def traffic_snapshot(self) -> TrafficPolicySnapshot:
         self._require_open()
@@ -201,6 +235,7 @@ def build_managed_authorization_matrix(  # noqa: PLR0913
     secret_resolver: SecretResolver,
     traffic_policy: TrafficPolicyController,
     network_context: ProbeNetworkContext | None = None,
+    allow_state_changing: bool = False,
 ) -> ManagedAuthorizationMatrix:
     """Authenticate selected identities while retaining one global request ledger."""
     selected = tuple(sorted({str(alias).strip() for alias in identities if str(alias).strip()}))
@@ -239,6 +274,7 @@ def build_managed_authorization_matrix(  # noqa: PLR0913
                 secret_resolver=secret_resolver,
                 traffic_policy=traffic_policy,
                 network_context=shared_network_context,
+                traffic_lane="authorization_matrix",
             )
         anonymous_session = ProbeSession(
             target_url,
@@ -249,6 +285,7 @@ def build_managed_authorization_matrix(  # noqa: PLR0913
             max_rps=max_rps,
             traffic_policy=traffic_policy,
             network_context=shared_network_context,
+            traffic_lane="authorization_matrix",
         )
         return ManagedAuthorizationMatrix(
             owners=owners,
@@ -257,6 +294,7 @@ def build_managed_authorization_matrix(  # noqa: PLR0913
             traffic_policy=traffic_policy,
             initial_traffic_snapshot=initial_snapshot,
             network_context=shared_network_context,
+            allow_state_changing=allow_state_changing,
         )
     except Exception:
         for owner in owners.values():

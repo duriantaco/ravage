@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -82,7 +82,7 @@ def _finish_base(
     TrafficPolicyController.open(
         workspace.root / "traffic-policy.json",
         target_url=traffic_policy_target_url,
-        config=traffic_policy_config or TrafficPolicyConfig(),
+        config=traffic_policy_config or TrafficPolicyConfig(no_destructive_actions=True),
     )
     state = AgentState(
         turn=requests,
@@ -141,7 +141,7 @@ def test_opt_in_entrypoint_runs_frozen_base_then_graph_without_changing_default(
         assert reference is not None
         policy = TrafficPolicyController.from_reference(reference)
         assert policy.state_path == (base_workspace / "traffic-policy.json").absolute()
-        assert policy.config == TrafficPolicyConfig()
+        assert policy.config == TrafficPolicyConfig(no_destructive_actions=True)
         assert kwargs["config"] is config
         assert kwargs["workspace_dir"] == (base_workspace / "autonomous-route" / "agent-graph")
         return FakeGraphResult()
@@ -169,16 +169,16 @@ def test_opt_in_entrypoint_runs_frozen_base_then_graph_without_changing_default(
     assert result.route_model_requests == ROUTE_REQUESTS
     assert result.total_model_requests == BASE_REQUESTS + ROUTE_REQUESTS
     assert result.total_cost_usd == BASE_COST_USD + ROUTE_COST_USD
-    assert runtime.close_count == 1
+    assert runtime.close_count == 0
 
 
 def test_entrypoint_hands_low_noise_base_ledger_to_graph(tmp_path: Path) -> None:
     brief_path = tmp_path / "brief.yaml"
     _write_brief(brief_path)
     base_workspace = tmp_path / "base-workspace"
-    expected_config = TrafficPolicyConfig.low_noise(
-        max_physical_requests=23,
-        max_rps=0.4,
+    expected_config = replace(
+        TrafficPolicyConfig.low_noise(max_physical_requests=23, max_rps=0.4),
+        no_destructive_actions=True,
     )
     graph_calls: list[dict[str, object]] = []
 
@@ -345,7 +345,7 @@ def test_solved_base_never_enters_opt_in_graph(tmp_path: Path) -> None:
 
     assert result.route_entered is False
     assert result.reason == "base_proof_confirmed"
-    assert runtime.close_count == 1
+    assert runtime.close_count == 0
 
 
 def test_existing_graph_state_resumes_without_rerunning_base(
@@ -387,4 +387,4 @@ def test_existing_graph_state_resumes_without_rerunning_base(
     assert result.base_ran is False
     assert result.route_entered is True
     assert result.route_resumed is True
-    assert runtime.close_count == 1
+    assert runtime.close_count == 0

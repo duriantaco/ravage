@@ -8,9 +8,6 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import unquote_plus
 
-from pentest_schemas import ProofBundle
-from pydantic import ValidationError
-
 from ravage.finding_evidence import confirmed_finding_evidence_failures
 from ravage.proof_bundle import accepted_proof_bundle_failures
 from ravage.run_trace import summarize_workspace_trace
@@ -650,9 +647,8 @@ def _trace_has_present_evidence(events: list[dict[str, object]]) -> bool:
 
 
 def _payload_has_replayable_proof(payload: Mapping[str, object]) -> bool:
-    proof_bundle = payload.get("proof_bundle")
-    if proof_bundle is not None:
-        return _valid_accepted_bundle(proof_bundle)
+    if "proof_bundle" in payload:
+        return not accepted_proof_bundle_failures(payload["proof_bundle"])
     finding = dict(payload)
     return not confirmed_finding_evidence_failures(finding)
 
@@ -661,16 +657,6 @@ def _recognized_proof(value: object) -> bool:
     if not isinstance(value, str):
         return False
     return bool(recognize_proofs(value))
-
-
-def _valid_accepted_bundle(bundle: object) -> bool:
-    if accepted_proof_bundle_failures(bundle):
-        return False
-    try:
-        validated = ProofBundle.model_validate(bundle)
-    except ValidationError:
-        return False
-    return validated.verifier.verdict == "accepted"
 
 
 def _accepted_bundle_ids(events: list[dict[str, object]]) -> set[str]:
@@ -697,7 +683,7 @@ def _accepted_bundle_ids(events: list[dict[str, object]]) -> set[str]:
             "rationale": str(verdict.get("rationale") or "accepted by verifier"),
             "impact": verdict.get("impact"),
         }
-        if _valid_accepted_bundle(bundle):
+        if not accepted_proof_bundle_failures(bundle):
             accepted.add(bundle_id)
     return accepted
 

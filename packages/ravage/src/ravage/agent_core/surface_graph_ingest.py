@@ -3,13 +3,17 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
+
+import yaml
 
 from ravage.agent_core.surface_graph import (
     MAX_SURFACE_OBSERVATIONS,
@@ -19,8 +23,12 @@ from ravage.agent_core.surface_graph import (
     SurfaceGraphState,
     SurfaceOperation,
     SurfaceParameter,
+    canonical_operation_url,
 )
 from ravage.traffic.contracts import CapturedHttpExchange
+
+if TYPE_CHECKING:
+    from ravage.agent_core.agent_state import AgentState
 
 SURFACE_OBSERVATION_INPUT_SCHEMA = "ravage.surface-observation-input.v1"
 SURFACE_OBSERVATION_BATCH_SCHEMA = "ravage.surface-observation-batch.v1"
@@ -41,6 +49,11 @@ _MAX_DOCUMENT_INSPECTIONS = 4_096
 _MAX_COLLECTION_ITEMS = 512
 _MAX_JAVASCRIPT_SOURCE_CHARS = 262_144
 _MAX_GRAPHQL_SOURCE_CHARS = 524_288
+_MAX_OPENAPI_SOURCE_CHARS = 2_097_152
+_MAX_OPENAPI_SCHEMA_DEPTH = 6
+_FORM_MEDIA_TYPES = frozenset(
+    {"application/x-www-form-urlencoded", "multipart/form-data"}
+)
 _MAX_EXTERNAL_ARRAY_ITEMS = 64
 _MAX_CAPTURED_EXCHANGE_IMPORTS = 2_048
 _MAX_OPENAPI_REF_DEPTH = 32
@@ -397,6 +410,14 @@ def ingest_captured_exchanges(
             break
         if not isinstance(exchange, CapturedHttpExchange):
             raise SurfaceGraphError("captured exchange import requires typed exchanges")
+        if _captured_exchange_is_probe_provenance(exchange) and _is_unverified_probe_not_found(
+            graph,
+            url=exchange.request_url,
+            method=exchange.request_method,
+            response_status=exchange.response_status,
+            known_operation_ids=(staged.operations or ()),
+        ):
+            continue
         staged.ingest_exchange(exchange)
         imported += 1
     graph.merge_snapshot(staged)
@@ -617,21 +638,121 @@ def ingest_javascript_source(  # noqa: PLR0913
     return added
 
 
-def ingest_openapi_document(  # noqa: C901 - bounded v2/v3 shape adapter.
+@dataclass(frozen=True, slots=True)
+class ApiSpecIngestSummary:
+    """Counts of operations ingested from local OpenAPI / GraphQL spec files."""
+
+    openapi_operations: int = 0
+    graphql_operations: int = 0
+    total_operations: int = 0
+
+    def to_json(self) -> dict[str, int]:
+        return {
+            "openapi_operations": self.openapi_operations,
+            "graphql_operations": self.graphql_operations,
+            "total_operations": self.total_operations,
+        }
+
+
+def load_api_spec_into_surface(  # noqa: PLR0913
+    surface: SurfaceGraphState | AgentState,
+    *,
+    openapi_path: str | Path | None = None,
+    graphql_schema_path: str | Path | None = None,
+    target_url: str = "",
+    graphql_endpoint: str = "/graphql",
+    identity_alias: str = "anonymous",
+    rebase_to_target: bool = True,
+) -> ApiSpecIngestSummary:
+    """Load OpenAPI (JSON/YAML) and/or GraphQL (SDL/JSON) specs into a surface.
+
+    Accepts either a ``SurfaceGraphState`` or an ``AgentState``. When given an
+    ``AgentState``, updates ``surface.surface_graph`` and additively projects the
+    ingested operations into ``surface.surface`` in-place so both canonical graph
+    consumers and legacy planner/probe consumers see the seeded endpoints.
+    """
+    is_agent_state = hasattr(surface, "surface_graph") and hasattr(surface, "surface")
+    graph: SurfaceGraphState = (
+        surface.surface_graph if is_agent_state else surface  # type: ignore[assignment]
+    )
+    if not isinstance(graph, SurfaceGraphState):
+        raise SurfaceGraphError("surface must be a SurfaceGraphState or AgentState")
+    if not graph.target_origin:
+        if not target_url:
+            raise SurfaceGraphError("loading API specs requires a target-bound surface or target_url")
+        graph = SurfaceGraphState.for_target(target_url)
+        if is_agent_state:
+            surface.surface_graph = graph  # type: ignore[union-attr]
+    base_origin = graph.target_origin
+    openapi_added = 0
+    graphql_added = 0
+
+    if openapi_path is not None:
+        spec_path = Path(openapi_path)
+        raw_openapi = _read_bounded_spec_file(
+            spec_path,
+            max_chars=_MAX_OPENAPI_SOURCE_CHARS,
+            label="OpenAPI spec",
+        )
+        openapi_added = ingest_openapi_document(
+            graph,
+            raw_openapi,
+            document_url=f"{base_origin.rstrip('/')}/{spec_path.name}",
+            identity_alias=identity_alias,
+            evidence_ref=f"openapi_spec:{spec_path.name}",
+            rebase_to_target=rebase_to_target,
+        )
+
+    if graphql_schema_path is not None:
+        schema_path = Path(graphql_schema_path)
+        raw_graphql = _read_bounded_spec_file(
+            schema_path,
+            max_chars=_MAX_GRAPHQL_SOURCE_CHARS,
+            label="GraphQL schema",
+        )
+        endpoint_url = _resolve_graphql_endpoint_url(
+            base_origin=base_origin,
+            graphql_endpoint=graphql_endpoint,
+        )
+        graphql_added = ingest_graphql_schema(
+            graph,
+            raw_graphql,
+            endpoint_url=endpoint_url,
+            identity_alias=identity_alias,
+            evidence_ref=f"graphql_schema:{schema_path.name}",
+        )
+
+    if is_agent_state and (openapi_added or graphql_added):
+        surface.surface = project_surface_graph(graph, surface.surface)  # type: ignore[union-attr]
+
+    return ApiSpecIngestSummary(
+        openapi_operations=openapi_added,
+        graphql_operations=graphql_added,
+        total_operations=openapi_added + graphql_added,
+    )
+
+
+def ingest_openapi_document(  # noqa: C901, PLR0913 - bounded v2/v3 shape adapter.
     graph: SurfaceGraphState,
-    document: Mapping[str, object],
+    document: Mapping[str, object] | str | bytes,
     *,
     document_url: str,
     identity_alias: str = "anonymous",
     evidence_ref: str = "openapi_document",
+    rebase_to_target: bool = False,
 ) -> int:
-    """Ingest OpenAPI v2/v3 path and parameter shapes without examples/defaults."""
-    base_url = _openapi_base_url(document, document_url=document_url)
-    paths = document.get("paths")
+    """Ingest OpenAPI v2/v3 (mapping, JSON, or YAML) without examples/defaults."""
+    parsed_document = _parse_openapi_document(document)
+    base_url = _openapi_base_url(
+        parsed_document,
+        document_url=document_url,
+        target_origin=graph.target_origin if rebase_to_target else "",
+    )
+    paths = parsed_document.get("paths")
     if not isinstance(paths, Mapping):
         return 0
     budget = _InspectionBudget()
-    resolver = _OpenAPIResolver(document=document, budget=budget)
+    resolver = _OpenAPIResolver(document=parsed_document, budget=budget)
     added = 0
     for raw_path, raw_path_item in paths.items():
         if not budget.take():
@@ -675,7 +796,7 @@ def ingest_openapi_document(  # noqa: C901 - bounded v2/v3 shape adapter.
                             resolver=resolver,
                         ),
                     )
-            consumes = raw_operation.get("consumes") or document.get("consumes")
+            consumes = raw_operation.get("consumes") or parsed_document.get("consumes")
             if not content_types:
                 content_types = _string_items(consumes)
             operation_id = str(raw_operation.get("operationId") or "")
@@ -697,18 +818,19 @@ def ingest_openapi_document(  # noqa: C901 - bounded v2/v3 shape adapter.
 
 def ingest_graphql_schema(
     graph: SurfaceGraphState,
-    schema: Mapping[str, object] | str,
+    schema: Mapping[str, object] | str | bytes,
     *,
     endpoint_url: str,
     identity_alias: str = "anonymous",
     evidence_ref: str = "graphql_schema",
 ) -> int:
-    """Ingest GraphQL selectors/arguments plus their HTTP transport operation."""
+    """Ingest GraphQL selectors/arguments (introspection JSON or SDL)."""
+    normalized_schema = _parse_graphql_schema_input(schema)
     budget = _InspectionBudget()
     selectors = (
-        _graphql_introspection_selectors(schema, budget=budget)
-        if isinstance(schema, Mapping)
-        else _graphql_sdl_selectors(schema, budget=budget)
+        _graphql_introspection_selectors(normalized_schema, budget=budget)
+        if isinstance(normalized_schema, Mapping)
+        else _graphql_sdl_selectors(normalized_schema, budget=budget)
     )
     added = 0
     for selector, parameters in selectors:
@@ -745,6 +867,14 @@ def ingest_probe_result(  # noqa: C901 - typed finding adapters remain explicit.
         method = str(request.get("method") or "GET").upper()
         scope_decision = str(request.get("scope_decision") or "unknown")
         request_sent = request.get("request_sent") is not False
+        raw_status = request.get("status")
+        if _is_unverified_probe_not_found(
+            graph,
+            url=url,
+            method=method,
+            response_status=raw_status,
+        ):
+            continue
         operation = _try_add(
             graph,
             url=url,
@@ -760,12 +890,12 @@ def ingest_probe_result(  # noqa: C901 - typed finding adapters remain explicit.
             identity_alias=identity_alias,
             access_level=(
                 "response"
-                if request.get("status") is not None
+                if raw_status is not None
                 else "request"
                 if request_sent
                 else "declared"
             ),
-            response_status=request.get("status"),
+            response_status=raw_status,
             scope_decision=scope_decision,
             replayability=(
                 "not_replayable"
@@ -1117,6 +1247,62 @@ def _try_add(graph: SurfaceGraphState, **kwargs: object) -> SurfaceOperation | N
         return None
 
 
+def _response_status_int(value: object) -> int | None:
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _captured_exchange_is_probe_provenance(exchange: CapturedHttpExchange) -> bool:
+    status = exchange.response_status
+    if exchange.source == "agent_http" and status is not None and 200 <= status < 400:
+        return False
+    source_text = str(exchange.source or "").casefold()
+    return not (
+        "browser" in source_text
+        or "external" in source_text
+        or "recon" in source_text
+        or "tool" in source_text
+    )
+
+
+def _is_unverified_probe_not_found(
+    graph: SurfaceGraphState,
+    *,
+    url: object,
+    method: object,
+    response_status: object,
+    known_operation_ids: Iterable[str] = (),
+) -> bool:
+    """Return True when a probe 404 targets an operation not already in the graph."""
+    if _response_status_int(response_status) != 404:
+        return False
+    try:
+        candidate = SurfaceOperation.create(
+            url=url,
+            method=method,
+            provenance=("probe",),
+        )
+    except SurfaceGraphError:
+        return False
+    if graph.target_origin:
+        try:
+            expected_origin, _protocol, _route = canonical_operation_url(graph.target_origin)
+        except SurfaceGraphError:
+            return False
+        candidate_scheme = {"ws": "http", "wss": "https"}.get(
+            candidate.protocol, candidate.protocol
+        )
+        candidate_origin = f"{candidate_scheme}://{urlsplit(candidate.origin).netloc}"
+        if candidate_origin != expected_origin:
+            return False
+    existing_ids = set(graph.operations or ()) | set(known_operation_ids)
+    return candidate.operation_id not in existing_ids
+
+
 def _copy_legacy_record(
     value: Mapping[str, object],
     *,
@@ -1227,21 +1413,129 @@ def _bounded_mapping_keys(
     return tuple(keys)
 
 
-def _openapi_base_url(document: Mapping[str, object], *, document_url: str) -> str:
+def _read_bounded_spec_file(path: Path, *, max_chars: int, label: str) -> str:
+    try:
+        if not path.is_file():
+            raise SurfaceGraphError(f"{label} file not found: {path}")
+        raw_bytes = path.read_bytes()
+    except SurfaceGraphError:
+        raise
+    except OSError as exc:
+        raise SurfaceGraphError(f"could not read {label} file: {exc}") from exc
+    if len(raw_bytes) > max_chars:
+        raise SurfaceGraphError(f"{label} file exceeds size limit ({max_chars} bytes)")
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _resolve_graphql_endpoint_url(*, base_origin: str, graphql_endpoint: str) -> str:
+    endpoint = str(graphql_endpoint or "/graphql").strip() or "/graphql"
+    parsed = urlsplit(endpoint)
+    if parsed.scheme and parsed.netloc:
+        return endpoint
+    return urljoin(base_origin.rstrip("/") + "/", endpoint.lstrip("/"))
+
+
+def _parse_openapi_document(
+    document: Mapping[str, object] | str | bytes,
+) -> Mapping[str, object]:
+    if isinstance(document, Mapping):
+        return document
+    if isinstance(document, bytes):
+        if len(document) > _MAX_OPENAPI_SOURCE_CHARS:
+            raise SurfaceGraphError("OpenAPI document exceeds size limit")
+        raw_text = document.decode("utf-8", errors="replace")
+    elif isinstance(document, str):
+        if len(document) > _MAX_OPENAPI_SOURCE_CHARS:
+            raise SurfaceGraphError("OpenAPI document exceeds size limit")
+        raw_text = document
+    else:
+        raise SurfaceGraphError("OpenAPI document must be a mapping, JSON string, or YAML string")
+
+    stripped = raw_text.lstrip()
+    if not stripped:
+        raise SurfaceGraphError("OpenAPI document is empty")
+    parsed: object
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError:
+            parsed = _load_openapi_yaml(raw_text)
+    else:
+        parsed = _load_openapi_yaml(raw_text)
+    if not isinstance(parsed, Mapping):
+        raise SurfaceGraphError("OpenAPI document root must be a mapping")
+    return parsed
+
+
+def _load_openapi_yaml(raw_text: str) -> object:
+    try:
+        return yaml.safe_load(raw_text)
+    except yaml.YAMLError as exc:
+        raise SurfaceGraphError(f"invalid OpenAPI YAML/JSON document: {exc}") from exc
+
+
+def _parse_graphql_schema_input(
+    schema: Mapping[str, object] | str | bytes,
+) -> Mapping[str, object] | str:
+    if isinstance(schema, Mapping):
+        return schema
+    if isinstance(schema, bytes):
+        if len(schema) > _MAX_GRAPHQL_SOURCE_CHARS:
+            raise SurfaceGraphError("GraphQL schema exceeds size limit")
+        text = schema.decode("utf-8", errors="replace")
+    elif isinstance(schema, str):
+        text = schema
+    else:
+        raise SurfaceGraphError("GraphQL schema must be a mapping or SDL/JSON text")
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        with suppress(json.JSONDecodeError):
+            parsed = json.loads(text[:_MAX_GRAPHQL_SOURCE_CHARS])
+            if isinstance(parsed, Mapping):
+                return parsed
+    return text
+
+
+def _openapi_base_url(
+    document: Mapping[str, object],
+    *,
+    document_url: str,
+    target_origin: str = "",
+) -> str:
+    resolved = ""
     servers = document.get("servers")
     if isinstance(servers, list):
         for index, server in enumerate(servers):
             if index >= _MAX_COLLECTION_ITEMS:
                 break
             if isinstance(server, Mapping) and str(server.get("url") or ""):
-                return urljoin(document_url, str(server["url"]))
-    host = str(document.get("host") or "")
-    base_path = str(document.get("basePath") or "/")
-    schemes = _string_items(document.get("schemes"))
-    if host:
-        return f"{schemes[0] if schemes else urlsplit(document_url).scheme}://{host}{base_path}"
-    parsed = urlsplit(document_url)
-    return f"{parsed.scheme}://{parsed.netloc}/"
+                resolved = urljoin(document_url, str(server["url"]))
+                break
+    if not resolved:
+        host = str(document.get("host") or "")
+        base_path = str(document.get("basePath") or "/")
+        schemes = _string_items(document.get("schemes"))
+        if host:
+            resolved = f"{schemes[0] if schemes else urlsplit(document_url).scheme}://{host}{base_path}"
+        else:
+            parsed = urlsplit(document_url)
+            resolved = f"{parsed.scheme}://{parsed.netloc}/"
+    if target_origin:
+        parsed_resolved = urlsplit(resolved)
+        parsed_target = urlsplit(target_origin)
+        if (
+            parsed_target.scheme
+            and parsed_target.netloc
+            and (
+                parsed_resolved.scheme.lower() != parsed_target.scheme.lower()
+                or parsed_resolved.netloc.lower() != parsed_target.netloc.lower()
+            )
+        ):
+            server_path = parsed_resolved.path or "/"
+            if not server_path.startswith("/"):
+                server_path = "/" + server_path
+            return f"{parsed_target.scheme}://{parsed_target.netloc}{server_path}"
+    return resolved
 
 
 def _openapi_parameters(
@@ -1296,7 +1590,7 @@ def _openapi_body_parameters(
     resolver: _OpenAPIResolver,
 ) -> tuple[SurfaceParameter, ...]:
     parameters: list[SurfaceParameter] = []
-    for candidate_media_payload in content.values():
+    for raw_media_type, candidate_media_payload in content.items():
         if not budget.take():
             break
         media_payload = resolver.mapping(candidate_media_payload)
@@ -1305,24 +1599,31 @@ def _openapi_body_parameters(
         schema = resolver.mapping(media_payload.get("schema"))
         if schema is None:
             continue
+        media_type = str(raw_media_type).split(";", 1)[0].strip().casefold()
+        location = "form" if media_type in _FORM_MEDIA_TYPES else "body"
         parameters.extend(
             _openapi_schema_parameters(
                 schema,
                 budget=budget,
                 resolver=resolver,
+                location=location,
             )
         )
     return tuple(parameters)
 
 
-def _openapi_schema_parameters(
+def _openapi_schema_parameters(  # noqa: C901, PLR0913 - bounded schema expansion.
     schema: Mapping[str, object],
     *,
     budget: _InspectionBudget,
     resolver: _OpenAPIResolver,
+    location: str = "body",
     fallback_name: str = "",
     fallback_required: object = False,
+    depth: int = 0,
 ) -> tuple[SurfaceParameter, ...]:
+    if depth >= _MAX_OPENAPI_SCHEMA_DEPTH:
+        return ()
     resolved_schema = resolver.mapping(schema)
     if resolved_schema is None:
         return ()
@@ -1342,17 +1643,34 @@ def _openapi_schema_parameters(
                 continue
             parameter = _try_parameter(
                 name=name,
-                location="body",
+                location=location,
                 data_type=property_payload.get("type") or "unknown",
                 required=str(name) in required,
             )
             if parameter is not None:
                 parameters.append(parameter)
+    for keyword in ("allOf", "oneOf", "anyOf"):
+        variants = resolved_schema.get(keyword)
+        if not isinstance(variants, list):
+            continue
+        for variant in variants[:_MAX_COLLECTION_ITEMS]:
+            if not budget.take():
+                break
+            if isinstance(variant, Mapping):
+                parameters.extend(
+                    _openapi_schema_parameters(
+                        variant,
+                        budget=budget,
+                        resolver=resolver,
+                        location=location,
+                        depth=depth + 1,
+                    )
+                )
     if parameters or not fallback_name:
         return tuple(parameters)
     fallback = _try_parameter(
         name=fallback_name,
-        location="body",
+        location=location,
         data_type=resolved_schema.get("type") or "unknown",
         required=fallback_required,
     )
@@ -1657,6 +1975,7 @@ def _string_items(value: object) -> tuple[str, ...]:
 __all__ = [
     "SURFACE_OBSERVATION_BATCH_SCHEMA",
     "SURFACE_OBSERVATION_INPUT_SCHEMA",
+    "ApiSpecIngestSummary",
     "SurfaceObservationInput",
     "import_legacy_surface",
     "ingest_captured_exchanges",
@@ -1667,5 +1986,6 @@ __all__ = [
     "ingest_recon_surface",
     "ingest_source_code_candidates",
     "ingest_surface_observation_batch",
+    "load_api_spec_into_surface",
     "project_surface_graph",
 ]

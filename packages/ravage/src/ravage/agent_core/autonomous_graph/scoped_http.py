@@ -19,11 +19,18 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from http.client import HTTPConnection, HTTPMessage, HTTPResponse, HTTPSConnection
+from http.client import (
+    HTTPConnection,
+    HTTPException,
+    HTTPMessage,
+    HTTPResponse,
+    HTTPSConnection,
+    InvalidURL,
+)
 from http.cookiejar import CookieJar
 from typing import IO, TYPE_CHECKING, Protocol, cast
 from urllib.error import HTTPError, URLError
-from urllib.parse import unquote_plus, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, unquote_plus, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import (
     HTTPCookieProcessor,
     HTTPHandler,
@@ -110,6 +117,8 @@ _MAX_PROOF_CANONICALIZATION_PASSES = 16
 _IPV6_VERSION = 6
 _MANAGED_AUTH_HEADERS = frozenset({"authorization", "cookie"})
 _REQUEST_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_HTTP_PATH_SAFE = "/:@-._~!$&'()*+,;=%"
+_HTTP_QUERY_SAFE = "/?:@-._~!$&'()*+,;=%"
 
 
 class ScopedHttpError(ValueError):
@@ -602,13 +611,14 @@ class UrllibScopedHttpTransport:
         request: ScopedHttpTransportRequest,
     ) -> ScopedHttpTransportResponse:
         started = time.monotonic()
-        outbound = Request(
-            request.url,
-            data=request.body,
-            headers=request.headers,
-            method=request.method,
-        )
         try:
+            outbound_url = _transport_url(request.url)
+            outbound = Request(
+                outbound_url,
+                data=request.body,
+                headers=request.headers,
+                method=request.method,
+            )
             response = self.opener.open(
                 outbound,
                 timeout=request.timeout_seconds,
@@ -617,12 +627,14 @@ class UrllibScopedHttpTransport:
             final_url = response.geturl()
             raw_headers = response.headers
             body = response.read(_MAX_RESPONSE_BODY_BYTES + 1)
+        except ScopedHttpError:
+            raise
         except HTTPError as exc:
             status = exc.code
             final_url = exc.geturl()
             raw_headers = exc.headers
             body = exc.read(_MAX_RESPONSE_BODY_BYTES + 1)
-        except (OSError, URLError) as exc:
+        except (HTTPException, OSError, URLError, ValueError) as exc:
             return ScopedHttpTransportResponse(
                 status=None,
                 url=request.url,
@@ -848,6 +860,9 @@ class ScopedGraphHttpExecutor:
         self.authentication = authentication
         self.cache_anonymous_gets = cache_anonymous_gets
         policy_config = getattr(bound_traffic_policy, "config", None)
+        self._engagement_policy = bound_traffic_policy
+        if transport is not None and getattr(policy_config, "no_destructive_actions", False):
+            raise ScopedHttpError("no_destructive_actions prohibits a custom HTTP transport")
         self._require_public_addresses = bool(
             getattr(policy_config, "require_public_addresses", False)
         )
@@ -888,7 +903,9 @@ class ScopedGraphHttpExecutor:
         self._pins = pins
         self._session_dirty = session_dirty
         self._pin_lock = threading.Lock()
-        self._execution_lock = threading.Lock()
+        self._auth_session_lock = threading.Lock()
+        self._state_file_lock = threading.Lock()
+        self._last_persisted_request_count = request_count
         self._clock = clock
         self._gate = _RequestGate(
             profile,
@@ -907,35 +924,41 @@ class ScopedGraphHttpExecutor:
     @property
     def session_dirty(self) -> bool:
         """Whether an anonymous cookie jar changed since its last clean start."""
-        return self._session_dirty
+        with self._state_file_lock:
+            return self._session_dirty
 
     def mark_session_dirty(self) -> None:
-        if self._session_dirty:
-            return
-        self._session_dirty = True
-        self._persist_state(self.request_count)
+        count = self.request_count
+        with self._state_file_lock:
+            if self._session_dirty:
+                return
+            self._session_dirty = True
+            self._persist_state_locked(count)
 
     def clear_session_dirty(self) -> None:
-        if not self._session_dirty:
-            return
-        self._session_dirty = False
-        self._persist_state(self.request_count)
+        count = self.request_count
+        with self._state_file_lock:
+            if not self._session_dirty:
+                return
+            self._session_dirty = False
+            self._persist_state_locked(count)
 
     def close(self) -> None:
-        transport = self.transport
-        if isinstance(transport, ManagedAuthenticationScopedHttpTransport):
-            try:
-                transport.close()
-            except BaseException as exc:
+        with self._auth_session_lock:
+            transport = self.transport
+            if isinstance(transport, ManagedAuthenticationScopedHttpTransport):
+                try:
+                    transport.close()
+                except BaseException as exc:
+                    if self.authentication is not None:
+                        _cleanup_preserving(
+                            exc,
+                            lambda: self.authentication.configure_request_gate(None),
+                            message="managed authentication gate cleanup also failed",
+                        )
+                    raise
                 if self.authentication is not None:
-                    _cleanup_preserving(
-                        exc,
-                        lambda: self.authentication.configure_request_gate(None),
-                        message="managed authentication gate cleanup also failed",
-                    )
-                raise
-            if self.authentication is not None:
-                self.authentication.configure_request_gate(None)
+                    self.authentication.configure_request_gate(None)
 
     def __call__(
         self,
@@ -946,14 +969,22 @@ class ScopedGraphHttpExecutor:
         source_informed: bool = False,
         _deadline_monotonic: float | None = None,
     ) -> ActionExecution:
-        with self._execution_lock:
-            return self._execute(
-                node_id=node_id,
-                arguments=arguments,
-                action_id=action_id,
-                source_informed=source_informed,
-                _deadline_monotonic=_deadline_monotonic,
-            )
+        if self.authentication is not None:
+            with self._auth_session_lock:
+                return self._execute(
+                    node_id=node_id,
+                    arguments=arguments,
+                    action_id=action_id,
+                    source_informed=source_informed,
+                    _deadline_monotonic=_deadline_monotonic,
+                )
+        return self._execute(
+            node_id=node_id,
+            arguments=arguments,
+            action_id=action_id,
+            source_informed=source_informed,
+            _deadline_monotonic=_deadline_monotonic,
+        )
 
     def _execute(  # noqa: C901, PLR0912, PLR0915 - redirect/retry lifecycle.
         self,
@@ -973,6 +1004,15 @@ class ScopedGraphHttpExecutor:
             stable_user_agent=self.profile.stable_user_agent,
             managed_authentication=self.authentication is not None,
         )
+        policy = self._engagement_policy
+        if policy is not None and policy.config.no_destructive_actions:
+            if arguments.get("headers"):
+                reason = "no_destructive_actions prohibits caller-supplied HTTP headers"
+            else:
+                reason = RequestIntent(method, url, body=body).non_destructive_restriction()
+            if reason:
+                policy.record_blocked_action()
+                raise ScopedHttpError(reason)
         # Keep the join key short enough that secret redaction does not mistake a
         # full UUID for credential material when it is persisted with traffic.
         observation_id = f"http:obs-{uuid4().hex[:12]}"
@@ -1023,7 +1063,7 @@ class ScopedGraphHttpExecutor:
                     self._verify_dns_pin(url)
                 attempt_index = 0
                 while True:
-                    request_count_before = self.request_count
+                    dispatch_committed = [False]
                     try:
                         dispatch = self._dispatch_request(
                             method=method,
@@ -1034,6 +1074,7 @@ class ScopedGraphHttpExecutor:
                             attempt_index=attempt_index,
                             action_budget=action_budget,
                             _deadline_monotonic=_deadline_monotonic,
+                            _dispatch_committed=dispatch_committed,
                         )
                     except BaseException as exc:
                         # The gate commits at the physical dispatch boundary. If
@@ -1041,7 +1082,7 @@ class ScopedGraphHttpExecutor:
                         # matching traffic half before preserving the interrupt.
                         if (
                             self.authentication is None
-                            and self.request_count > request_count_before
+                            and dispatch_committed[0]
                         ):
                             interrupted = ScopedHttpTransportResponse(
                                 status=None,
@@ -1119,6 +1160,8 @@ class ScopedGraphHttpExecutor:
                     break
                 if redirect_index >= self.profile.max_redirects:
                     raise ScopedHttpError("remote HTTP redirect limit reached")
+                if "\r" in raw_location or "\n" in raw_location:
+                    raise ScopedHttpError("http_request URL cannot contain CR/LF control characters")
                 next_url = _canonical_url(urljoin(url, raw_location))
                 next_headers = dict(headers)
                 if _origin(url) != _origin(next_url):
@@ -1255,9 +1298,10 @@ class ScopedGraphHttpExecutor:
         attempt_index: int,
         action_budget: _ActionRequestBudget,
         _deadline_monotonic: float | None,
+        _dispatch_committed: list[bool] | None = None,
     ) -> _ScopedDispatch:
-        self._managed_request_acquisitions.clear()
         if self.authentication is not None:
+            self._managed_request_acquisitions.clear()
             request_timeout = _deadline_bounded_timeout(
                 timeout,
                 _deadline_monotonic,
@@ -1282,20 +1326,28 @@ class ScopedGraphHttpExecutor:
                 attempt_index=attempt_index,
                 action_budget=action_budget,
                 _deadline_monotonic=_deadline_monotonic,
+                _dispatch_committed=_dispatch_committed,
             )
         action_budget.require_available()
         sequence, delay = self._gate.acquire(
             _deadline_monotonic=_deadline_monotonic,
         )
+        if _dispatch_committed is not None:
+            _dispatch_committed[0] = True
         action_budget.commit()
         request_timeout = _deadline_bounded_timeout(
             timeout,
             _deadline_monotonic,
             clock=self._clock,
         )
-        response = self.transport.send(
-            _transport_request(method, url, headers, body, request_timeout)
-        )
+        try:
+            response = self.transport.send(
+                _transport_request(method, url, headers, body, request_timeout)
+            )
+        except ScopedHttpError:
+            raise
+        except (HTTPException, OSError, URLError, TimeoutError, ValueError) as exc:
+            response = _transport_error_response(url, exc)
         return _ScopedDispatch(response, sequence, delay)
 
     def _dispatch_with_policy(  # noqa: C901, PLR0912, PLR0915 - policy state machine.
@@ -1309,6 +1361,7 @@ class ScopedGraphHttpExecutor:
         attempt_index: int,
         action_budget: _ActionRequestBudget,
         _deadline_monotonic: float | None,
+        _dispatch_committed: list[bool] | None = None,
     ) -> _ScopedDispatch:
         policy = self.traffic_policy
         if policy is None:
@@ -1399,6 +1452,12 @@ class ScopedGraphHttpExecutor:
             )
             raise
         action_budget.commit()
+
+        def _commit_gate_after_interrupt() -> None:
+            self._gate.acquire(pace=False)
+            if _dispatch_committed is not None:
+                _dispatch_committed[0] = True
+
         try:
             request_timeout = _deadline_bounded_timeout(
                 timeout,
@@ -1416,7 +1475,7 @@ class ScopedGraphHttpExecutor:
             )
             _cleanup_preserving(
                 exc,
-                lambda: self._gate.acquire(pace=False),
+                _commit_gate_after_interrupt,
                 message="graph HTTP state could not close expired dispatch",
             )
             raise
@@ -1424,7 +1483,22 @@ class ScopedGraphHttpExecutor:
             response = self.transport.send(
                 _transport_request(method, url, headers, body, request_timeout)
             )
-        except (OSError, URLError, TimeoutError) as exc:
+        except ScopedHttpError as exc:
+            _cleanup_preserving(
+                exc,
+                lambda: policy.complete(
+                    lease,
+                    TrafficOutcome(status=None, transport_error=True),
+                ),
+                message="whole-run traffic policy could not persist graph transport failure",
+            )
+            _cleanup_preserving(
+                exc,
+                _commit_gate_after_interrupt,
+                message="graph HTTP state could not record dispatch",
+            )
+            raise
+        except (HTTPException, OSError, URLError, TimeoutError, ValueError) as exc:
             response = _transport_error_response(url, exc)
         except BaseException as exc:
             _cleanup_preserving(
@@ -1437,7 +1511,7 @@ class ScopedGraphHttpExecutor:
             )
             _cleanup_preserving(
                 exc,
-                lambda: self._gate.acquire(pace=False),
+                _commit_gate_after_interrupt,
                 message="graph HTTP state could not record dispatch",
             )
             raise
@@ -1609,11 +1683,16 @@ class ScopedGraphHttpExecutor:
                     f"remote HTTP DNS resolution rejected an address: {exc}"
                 ) from exc
         key = (host.lower(), port)
+        pin_added = False
         with self._pin_lock:
-            pinned = self._pins.setdefault(key, addresses)
-            if addresses != pinned:
+            pinned = self._pins.get(key)
+            if pinned is None:
+                self._pins[key] = addresses
+                pin_added = True
+            elif addresses != pinned:
                 raise ScopedHttpError("remote HTTP DNS resolution changed after pinning")
-        self._persist_state(self.request_count)
+        if pin_added and self.state_path is not None:
+            self._persist_state(self.request_count)
 
     def _validated_transport_pins(self, host: str, port: int) -> tuple[str, ...]:
         key = (host.lower(), port)
@@ -1706,6 +1785,14 @@ class ScopedGraphHttpExecutor:
     def _persist_state(self, request_count: int) -> None:
         if self.state_path is None:
             return
+        with self._state_file_lock:
+            self._persist_state_locked(request_count)
+
+    def _persist_state_locked(self, request_count: int) -> None:
+        if self.state_path is None:
+            return
+        effective_count = max(request_count, self._last_persisted_request_count)
+        self._last_persisted_request_count = effective_count
         with self._pin_lock:
             pins = [
                 {
@@ -1719,7 +1806,7 @@ class ScopedGraphHttpExecutor:
             "version": _HTTP_STATE_VERSION,
             "target_identity": self._target_identity,
             "profile": self.profile.to_json(),
-            "request_count": request_count,
+            "request_count": effective_count,
             "dns_pins": pins,
             "session_dirty": self._session_dirty,
         }
@@ -1832,6 +1919,8 @@ def _request_from_arguments(
     raw_url = str(arguments.get("url") or arguments.get("path") or "").strip()
     if not raw_url:
         raise ScopedHttpError("http_request requires url or path")
+    if "\r" in raw_url or "\n" in raw_url:
+        raise ScopedHttpError("http_request URL cannot contain CR/LF control characters")
     url = _canonical_url(urljoin(target_url, raw_url))
     headers = _request_headers(
         arguments.get("headers"),
@@ -2027,7 +2116,7 @@ def _cached_transport_response(record: TrafficCacheRecord) -> ScopedHttpTranspor
 
 def _transport_error_response(
     url: str,
-    error: OSError | URLError | TimeoutError,
+    error: HTTPException | OSError | URLError | TimeoutError | ValueError,
 ) -> ScopedHttpTransportResponse:
     return ScopedHttpTransportResponse(
         status=None,
@@ -2059,7 +2148,24 @@ def _traffic_outcome(response: ScopedHttpTransportResponse) -> TrafficOutcome:
     )
 
 
+def _transport_url(url: str) -> str:
+    if "\r" in url or "\n" in url:
+        raise InvalidURL("URL cannot contain CR/LF control characters")
+    parsed = urlsplit(url)
+    return urlunsplit(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            quote(parsed.path, safe=_HTTP_PATH_SAFE),
+            quote(parsed.query, safe=_HTTP_QUERY_SAFE),
+            "",
+        )
+    )
+
+
 def _canonical_url(url: str) -> str:
+    if "\r" in url or "\n" in url:
+        raise ScopedHttpError("http_request URL cannot contain CR/LF control characters")
     parsed = urlsplit(url)
     if parsed.scheme not in {"http", "https"} or parsed.hostname is None:
         raise ScopedHttpError("http_request URL must use http or https")
@@ -2069,8 +2175,8 @@ def _canonical_url(url: str) -> str:
         (
             parsed.scheme.lower(),
             parsed.netloc,
-            parsed.path or "/",
-            parsed.query,
+            quote(parsed.path or "/", safe=_HTTP_PATH_SAFE),
+            quote(parsed.query, safe=_HTTP_QUERY_SAFE),
             "",
         )
     )

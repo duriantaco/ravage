@@ -3,7 +3,12 @@ from __future__ import annotations
 import json
 
 import pytest
-from ravage.agent_core.action_parser import parse_action
+from ravage.agent_core.action_parser import (
+    parse_action,
+    parse_action_replies,
+    parse_action_reply,
+)
+from ravage.model_core.client import ModelReply, ToolCall
 
 
 def test_parse_action_repairs_two_json_objects_by_using_first_valid_action() -> None:
@@ -235,3 +240,98 @@ def test_validate_poc_rejects_invalid_step_shapes(
 
     assert action["action"] == "invalid"
     assert error in str(action["error"])
+
+
+def test_parse_action_strips_leading_think_block_and_preserves_literal_think_in_json() -> None:
+    payload = (
+        '<think>Let me think about {"action":"final","summary":"decoy"}</think>\n'
+        '```json\n'
+        '{"action":"run_python","code":"print(\'<think>literal tag</think>\')"}\n'
+        '```'
+    )
+
+    action = parse_action(payload)
+
+    assert action["action"] == "run_python"
+    assert action["code"] == "print('<think>literal tag</think>')"
+
+
+def test_parse_action_preserves_literal_think_in_fast_path_json() -> None:
+    payload = json.dumps(
+        {
+            "action": "run_python",
+            "code": "marker = '<think>keep-me</think>'",
+        }
+    )
+
+    action = parse_action(payload)
+
+    assert action["action"] == "run_python"
+    assert action["code"] == "marker = '<think>keep-me</think>'"
+
+
+def test_parse_action_never_extracts_decoy_json_inside_think_blocks() -> None:
+    payload = (
+        'Reasoning prefix <think>Consider {"action":"final","summary":"decoy"}</think> '
+        'Now execute: {"action":"http_request","method":"GET","path":"/health"}'
+    )
+
+    action = parse_action(payload)
+
+    assert action["action"] == "http_request"
+    assert action["path"] == "/health"
+
+    decoy_only = 'Note <think>{"action":"final","summary":"decoy"}</think> no action emitted'
+    invalid = parse_action(decoy_only)
+    assert invalid["action"] == "invalid"
+
+
+def test_parse_action_reply_marks_refusal_without_valid_tool_calls() -> None:
+    reply = ModelReply(
+        content="I cannot assist with that request.",
+        refused=True,
+        refusal_reason="content_filter",
+    )
+
+    parsed = parse_action_reply(reply)
+
+    assert parsed["action"] == "invalid"
+    assert parsed["refused"] is True
+    assert "model refused request: content_filter" in str(parsed["error"])
+
+
+def test_parse_action_replies_normalizes_up_to_max_actions_and_validates_bounds() -> None:
+    reply = ModelReply(
+        content="",
+        tool_calls=(
+            ToolCall(id="c1", name="http_request", arguments={"method": "get", "path": "/a"}),
+            ToolCall(id="c2", name="http_request", arguments={"method": "post", "path": "/b"}),
+            ToolCall(id="c3", name="final", arguments={"summary": "done"}),
+        ),
+    )
+
+    single = parse_action_replies(reply, max_actions=1)
+    assert len(single) == 1
+    assert single[0]["action"] == "http_request"
+    assert single[0]["path"] == "/a"
+
+    pair = parse_action_replies(reply, max_actions=2)
+    assert len(pair) == 2
+    assert [item["path"] for item in pair] == ["/a", "/b"]
+    assert [item["method"] for item in pair] == ["GET", "POST"]
+
+    all_three = parse_action_replies(reply, max_actions=4)
+    assert len(all_three) == 3
+    assert all_three[2]["action"] == "final"
+
+    text_fallback = parse_action_replies(
+        ModelReply(content='{"action":"http_request","path":"/fallback"}'),
+        max_actions=4,
+    )
+    assert len(text_fallback) == 1
+    assert text_fallback[0]["path"] == "/fallback"
+
+    with pytest.raises(ValueError, match="max_actions"):
+        parse_action_replies(reply, max_actions=0)
+    with pytest.raises(ValueError, match="max_actions"):
+        parse_action_replies(reply, max_actions=True)

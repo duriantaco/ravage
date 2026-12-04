@@ -178,7 +178,7 @@ class ObservingRuntime(ClosingFakeRuntime):
         )
 
 
-def _write_brief(path: Path) -> None:
+def _write_brief(path: Path, *, no_destructive_actions: bool = True) -> None:
     path.write_text(
         f"""
 engagement_id: "{ENGAGEMENT_ID}"
@@ -188,7 +188,7 @@ scope:
   out_of_scope: []
 roe:
   max_rps: 5
-  no_destructive_actions: true
+  no_destructive_actions: {str(no_destructive_actions).lower()}
   data_handling: "placeholders_only"
 objectives:
   - "capture_flag"
@@ -454,7 +454,7 @@ def test_adapter_runs_engine_through_existing_model_and_executor_boundaries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     base = _base_state(tmp_path / "base-working-state.json")
     proof = "flag{adapter-target-proof}"
     model = OneReplyClient(
@@ -525,7 +525,7 @@ def test_adapter_persists_timeout_cleanup_and_requires_liveness_before_resuming(
     tmp_path: Path,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     base = _base_state(tmp_path / "base-working-state.json")
     model = SequenceReplyClient(
         [
@@ -804,7 +804,7 @@ def test_adapter_emits_safe_action_start_before_execution_and_finishes_after_cle
     tmp_path: Path,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     base = _base_state(tmp_path / "base-working-state.json")
     events: list[dict[str, object]] = []
     model_authored_command = "printf never-render-this-sensitive-value"
@@ -890,7 +890,7 @@ def test_adapter_primary_failure_survives_cleanup_and_audit_failures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     base = _base_state(tmp_path / "base-working-state.json")
     runtime = FailingCloseRuntime()
     workspace_dir = tmp_path / "frontier"
@@ -923,7 +923,7 @@ def test_adapter_cleanup_failure_wins_over_later_audit_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     base = _base_state(tmp_path / "base-working-state.json")
     workspace_dir = tmp_path / "frontier"
     _raise_after_audit_close(monkeypatch)
@@ -955,7 +955,7 @@ def test_adapter_closes_inner_runtime_after_initial_timeout_cleanup_failure(
     tmp_path: Path,
 ) -> None:
     brief_path = tmp_path / "brief.yaml"
-    _write_brief(brief_path)
+    _write_brief(brief_path, no_destructive_actions=False)
     base = _base_state(tmp_path / "base-working-state.json")
     workspace_dir = tmp_path / "frontier"
     inner = ClosingFakeRuntime()

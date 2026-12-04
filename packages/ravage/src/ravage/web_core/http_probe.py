@@ -3,7 +3,9 @@ from __future__ import annotations
 import errno
 import hashlib
 import ipaddress
+import json
 import math
+import os
 import re
 import socket
 import ssl
@@ -22,6 +24,7 @@ from http.client import (
     IncompleteRead,
 )
 from http.cookiejar import CookieJar
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 from urllib.error import HTTPError, URLError
@@ -44,6 +47,8 @@ from ravage.traffic.policy import (
     TrafficOutcome,
     TrafficPolicyBlocked,
     TrafficPolicyController,
+    TrafficPolicyMode,
+    detect_waf_challenge,
 )
 from ravage.web_core.proof_recognizer import decoded_braced_fragments, recognize_proofs
 from ravage.web_core.scope_policy import same_origin, url_in_scope_entries
@@ -58,6 +63,10 @@ MAX_TIMEOUT_SECONDS = 60
 MAX_CONTROLLED_BODY_BYTES = 32_000_000
 MAX_REQUEST_BODY_BYTES = 32_000_000
 DEFAULT_USER_AGENT = "ravage-probe/1.0"
+ENV_CA_BUNDLE = "RAVAGE_CA_BUNDLE"
+ENV_CLIENT_CERT = "RAVAGE_CLIENT_CERT"
+ENV_CLIENT_KEY = "RAVAGE_CLIENT_KEY"
+ENV_UPSTREAM_PROXY = "RAVAGE_UPSTREAM_PROXY"
 _HTTP_PROTOCOL_ERROR = "HTTP protocol error"
 _IPV6_VERSION = 6
 _HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
@@ -192,8 +201,13 @@ class _PinnedHTTPHandler(HTTPHandler):
 
 
 class _PinnedHTTPSHandler(HTTPSHandler):
-    def __init__(self, pin_provider: Callable[[str, int], Sequence[str]]) -> None:
-        tls_context = _default_https_context()
+    def __init__(
+        self,
+        pin_provider: Callable[[str, int], Sequence[str]],
+        *,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        tls_context = context or _default_https_context()
         super().__init__(context=tls_context)
         self._pin_provider = pin_provider
         self._tls_context = tls_context
@@ -222,12 +236,74 @@ class _PinnedHTTPSHandler(HTTPSHandler):
         )
 
 
-def _default_https_context() -> ssl.SSLContext:
-    context = ssl.create_default_context()
+def _default_https_context(
+    *,
+    ca_bundle: str | Path | None = None,
+    client_cert: str | Path | None = None,
+    client_key: str | Path | None = None,
+) -> ssl.SSLContext:
+    if ca_bundle is not None:
+        ca_path = Path(ca_bundle).expanduser()
+        if ca_path.is_file():
+            context = ssl.create_default_context(cafile=str(ca_path))
+        elif ca_path.is_dir():
+            context = ssl.create_default_context(capath=str(ca_path))
+        else:
+            raise ValueError(f"ca_bundle path does not exist: {ca_bundle}")
+    else:
+        context = ssl.create_default_context()
+
+    if client_key is not None and client_cert is None:
+        raise ValueError("client_key requires client_cert")
+    if client_cert is not None:
+        cert_path = Path(client_cert).expanduser()
+        if not cert_path.is_file():
+            raise ValueError(f"client_cert path does not exist: {client_cert}")
+        key_path_str: str | None = None
+        if client_key is not None:
+            key_path = Path(client_key).expanduser()
+            if not key_path.is_file():
+                raise ValueError(f"client_key path does not exist: {client_key}")
+            key_path_str = str(key_path)
+        context.load_cert_chain(certfile=str(cert_path), keyfile=key_path_str)
+
     context.set_alpn_protocols(["http/1.1"])
     if context.post_handshake_auth is not None:
         context.post_handshake_auth = True
     return context
+
+
+def _resolve_optional_path_setting(
+    value: str | Path | None,
+    env_var: str,
+) -> str | None:
+    if value is not None:
+        text = str(value).strip()
+        return text or None
+    env_value = os.environ.get(env_var, "").strip()
+    return env_value or None
+
+
+def _validated_upstream_proxy(value: str | None) -> str | None:
+    if value is None:
+        env_value = os.environ.get(ENV_UPSTREAM_PROXY, "").strip()
+        if not env_value:
+            return None
+        candidate = env_value
+    else:
+        candidate = str(value).strip()
+        if not candidate:
+            return None
+    if any(ord(ch) < 32 or ch.isspace() for ch in candidate):
+        raise ValueError("upstream_proxy cannot contain whitespace or control characters")
+    parsed = urlsplit(candidate)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("upstream_proxy must be an http:// or https:// URL with a hostname")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("upstream_proxy has an invalid port") from exc
+    return candidate
 
 
 def _connect_pinned_socket(
@@ -616,11 +692,16 @@ class ProbeSession:
         traffic_observer: Callable[[dict[str, object]], None] | None = None,
         traffic_policy: TrafficPolicyController | None = None,
         traffic_policy_reference: dict[str, object] | None = None,
+        no_destructive_actions: bool = False,
         traffic_lane: str = "probe",
         traffic_cacheable: bool = False,
         traffic_retryable: bool = False,
         traffic_timing_sensitive: bool = False,
         max_body_bytes: int = MAX_BODY_BYTES,
+        ca_bundle: str | Path | None = None,
+        client_cert: str | Path | None = None,
+        client_key: str | Path | None = None,
+        upstream_proxy: str | None = None,
         _deadline_monotonic: float | None = None,
     ) -> None:
         parsed = assert_tool_target_url(
@@ -666,11 +747,12 @@ class ProbeSession:
                 traffic_policy_reference,
                 require_existing=True,
             )
-        if (
-            self._traffic_policy is not None
-            and self._traffic_policy.config.require_public_addresses
-        ):
+        policy_config = getattr(self._traffic_policy, "config", None)
+        if policy_config is not None and getattr(policy_config, "require_public_addresses", False):
             self._network_context.require_public_addresses()
+        self.no_destructive_actions = no_destructive_actions or bool(
+            policy_config is not None and getattr(policy_config, "no_destructive_actions", False)
+        )
         self._traffic_lane = str(traffic_lane).strip() or "probe"
         self._traffic_cacheable = bool(traffic_cacheable)
         self._traffic_retryable = bool(traffic_retryable)
@@ -679,6 +761,15 @@ class ProbeSession:
         if _deadline_monotonic is not None and not math.isfinite(_deadline_monotonic):
             raise ValueError("probe deadline must be finite")
         self._deadline_monotonic = _deadline_monotonic
+        self.ca_bundle = _resolve_optional_path_setting(ca_bundle, ENV_CA_BUNDLE)
+        self.client_cert = _resolve_optional_path_setting(client_cert, ENV_CLIENT_CERT)
+        self.client_key = _resolve_optional_path_setting(client_key, ENV_CLIENT_KEY)
+        self.upstream_proxy = _validated_upstream_proxy(upstream_proxy)
+        self._tls_context = _default_https_context(
+            ca_bundle=self.ca_bundle,
+            client_cert=self.client_cert,
+            client_key=self.client_key,
+        )
         # Ordinary probe sessions deliberately fork without cookies. A managed
         # authenticated owner opts its live identity into inheritance so
         # internal isolation does not silently downgrade form-cookie probes.
@@ -698,13 +789,25 @@ class ProbeSession:
         # one that discovered the redirect. Per-call headers still override these.
         self.default_headers = dict(default_headers or {})
         self.cookies = CookieJar()
-        self.opener = build_opener(
-            ProxyHandler({}),
-            HTTPCookieProcessor(self.cookies),
-            _PinnedHTTPHandler(self._pinned_addresses_for_connection),
-            _PinnedHTTPSHandler(self._pinned_addresses_for_connection),
-            _NoRedirectHandler(),
-        )
+        if self.upstream_proxy is not None:
+            self.opener = build_opener(
+                ProxyHandler({"http": self.upstream_proxy, "https": self.upstream_proxy}),
+                HTTPCookieProcessor(self.cookies),
+                HTTPHandler(),
+                HTTPSHandler(context=self._tls_context),
+                _NoRedirectHandler(),
+            )
+        else:
+            self.opener = build_opener(
+                ProxyHandler({}),
+                HTTPCookieProcessor(self.cookies),
+                _PinnedHTTPHandler(self._pinned_addresses_for_connection),
+                _PinnedHTTPSHandler(
+                    self._pinned_addresses_for_connection,
+                    context=self._tls_context,
+                ),
+                _NoRedirectHandler(),
+            )
 
     def configure_managed_identity_forks(self, *, header_names: Iterable[str]) -> None:
         """Make ordinary forks inherit this managed identity's headers and cookies.
@@ -889,11 +992,16 @@ class ProbeSession:
             _physical_request_counter=self._physical_request_counter,
             traffic_observer=self._traffic_observer,
             traffic_policy=self._traffic_policy,
+            no_destructive_actions=self.no_destructive_actions,
             traffic_lane=self._traffic_lane,
             traffic_cacheable=self._traffic_cacheable,
             traffic_retryable=self._traffic_retryable,
             traffic_timing_sensitive=self._traffic_timing_sensitive,
             max_body_bytes=self.max_body_bytes if max_body_bytes is None else max_body_bytes,
+            ca_bundle=self.ca_bundle,
+            client_cert=self.client_cert,
+            client_key=self.client_key,
+            upstream_proxy=self.upstream_proxy,
             _deadline_monotonic=self._deadline_monotonic,
         )
         forked._fork_inherits_managed_identity = self._fork_inherits_managed_identity
@@ -982,6 +1090,11 @@ class ProbeSession:
         The callback receives only preflighted HTTP context, including numeric
         resolver pins, and must perform exactly one physical exchange without DNS.
         """
+        if self.no_destructive_actions:
+            # A callback owns the wire bytes. Its declared method cannot constrain them.
+            if self._traffic_policy is not None:
+                self._traffic_policy.record_blocked_action()
+            raise TrafficPolicyBlocked("no_destructive_actions prohibits external transports")
         normalized_method = _validated_http_method(method)
         rewritten_url = self._rewrite_canonical_url(url)
         parsed = urlsplit(self.absolute(rewritten_url))
@@ -1007,7 +1120,11 @@ class ProbeSession:
         dns_error = self._dns_scope_error(absolute_url)
         if dns_error:
             raise TrafficPolicyBlocked(dns_error)
-        pins = self._pinned_addresses_for_connection(parsed.hostname, port)
+        pins = (
+            ()
+            if self.upstream_proxy is not None
+            else self._pinned_addresses_for_connection(parsed.hostname, port)
+        )
         context = ControlledTransportRequest(
             method=normalized_method,
             url=absolute_url,
@@ -1032,6 +1149,7 @@ class ProbeSession:
         attempt = 0
         while True:
             lease = None
+            lease_state = "none"
             gate_commit: Callable[[], None] | None = None
             if policy is not None:
                 decision = policy.acquire(intent, retry=attempt > 0)
@@ -1042,62 +1160,90 @@ class ProbeSession:
                         "external transport did not receive a dispatch lease"
                     )
                 lease = decision.lease
+                lease_state = "reserved"
+            primary_exc: BaseException | None = None
             try:
-                self._request_pacer.wait()
-                gate_commit = _prepare_request_gate(
-                    self._request_gate,
-                    normalized_method,
-                    absolute_url,
-                )
-            except BaseException as exc:
-                if policy is not None and lease is not None:
-                    _cancel_policy_lease_preserving(
-                        policy,
-                        lease,
-                        exc,
-                        message="traffic policy could not cancel external transport reservation",
-                    )
-                raise
-            if policy is not None and lease is not None:
                 try:
-                    policy.begin_dispatch(lease)
-                except BaseException as exc:
-                    _cancel_policy_lease_preserving(
-                        policy,
-                        lease,
-                        exc,
-                        message="traffic policy could not cancel failed external dispatch",
+                    self._request_pacer.wait()
+                    gate_commit = _prepare_request_gate(
+                        self._request_gate,
+                        normalized_method,
+                        absolute_url,
                     )
+                except BaseException as exc:
+                    primary_exc = exc
                     raise
-            self._physical_request_counter.increment()
-            try:
-                result = transport(context)
-                _validate_controlled_transport_result(result)
-            except BaseException as exc:
                 if policy is not None and lease is not None:
-                    _complete_policy_lease_preserving(
-                        policy,
-                        lease,
-                        TrafficOutcome(status=None, transport_error=True),
-                        exc,
-                        message="traffic policy could not persist external transport failure",
-                    )
-                _commit_request_gate_preserving(
-                    gate_commit,
-                    exc,
-                    message="request gate could not record external dispatch",
-                )
-                raise
-            if policy is not None and lease is not None:
+                    try:
+                        policy.begin_dispatch(lease)
+                        lease_state = "dispatched"
+                    except BaseException as exc:
+                        primary_exc = exc
+                        raise
+                self._physical_request_counter.increment()
                 try:
-                    policy.complete(lease, result.outcome)
+                    result = transport(context)
+                    _validate_controlled_transport_result(result)
                 except BaseException as exc:
+                    primary_exc = exc
+                    if policy is not None and lease is not None and lease_state == "dispatched":
+                        _complete_policy_lease_preserving(
+                            policy,
+                            lease,
+                            TrafficOutcome(status=None, transport_error=True),
+                            exc,
+                            message="traffic policy could not persist external transport failure",
+                        )
+                        lease_state = "settled"
                     _commit_request_gate_preserving(
                         gate_commit,
                         exc,
                         message="request gate could not record external dispatch",
                     )
                     raise
+                if policy is not None and lease is not None:
+                    try:
+                        policy.complete(lease, result.outcome)
+                        lease_state = "settled"
+                    except BaseException as exc:
+                        primary_exc = exc
+                        lease_state = "settled"
+                        _commit_request_gate_preserving(
+                            gate_commit,
+                            exc,
+                            message="request gate could not record external dispatch",
+                        )
+                        raise
+            finally:
+                if policy is not None and lease is not None:
+                    if lease_state == "reserved":
+                        if primary_exc is not None:
+                            _cancel_policy_lease_preserving(
+                                policy,
+                                lease,
+                                primary_exc,
+                                message=(
+                                    "traffic policy could not cancel external transport reservation"
+                                ),
+                            )
+                        else:
+                            policy.cancel(lease)
+                    elif lease_state == "dispatched":
+                        if primary_exc is not None:
+                            _complete_policy_lease_preserving(
+                                policy,
+                                lease,
+                                TrafficOutcome(status=None, transport_error=True),
+                                primary_exc,
+                                message=(
+                                    "traffic policy could not persist external transport failure"
+                                ),
+                            )
+                        else:
+                            policy.complete(
+                                lease,
+                                TrafficOutcome(status=None, transport_error=True),
+                            )
             if gate_commit is not None:
                 gate_commit()
             if policy is None or not policy.should_retry(intent, result.outcome, attempt):
@@ -1113,6 +1259,22 @@ class ProbeSession:
     ) -> ProbeResponse:
         encoded = urlencode(fields).encode("utf-8")
         merged = {"Content-Type": "application/x-www-form-urlencoded"}
+        if headers:
+            merged.update(headers)
+        return self.request("POST", url, data=encoded, headers=merged)
+
+    def post_json(
+        self,
+        url: str,
+        payload: Mapping[str, object],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> ProbeResponse:
+        encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        merged = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
         if headers:
             merged.update(headers)
         return self.request("POST", url, data=encoded, headers=merged)
@@ -1249,7 +1411,32 @@ class ProbeSession:
                 timing_sensitive=self._traffic_timing_sensitive,
             )
             lease = None
+            lease_state = "none"
             policy = self._traffic_policy
+            policy_config = getattr(policy, "config", None)
+            if self.no_destructive_actions and (
+                policy_config is None or not getattr(policy_config, "no_destructive_actions", False)
+            ):
+                reason = intent.non_destructive_restriction()
+                if reason:
+                    return self._policy_blocked_response(normalized_method, absolute_url, reason)
+            request = Request(
+                absolute_url,
+                data=data,
+                headers=request_headers,
+                method=normalized_method,
+            )
+            pre_acquire_pacer = policy is None or (
+                policy_config is not None
+                and getattr(policy_config, "mode", None) is TrafficPolicyMode.OBSERVE
+                and not getattr(policy_config, "allowed_request_routes", ())
+                and not getattr(policy_config, "no_destructive_actions", False)
+            )
+            pacer_waited = False
+            if pre_acquire_pacer:
+                self._request_pacer.wait(deadline_monotonic=self._deadline_monotonic)
+                pacer_waited = True
+            request_timeout = self._deadline_bounded_timeout(normalized_timeout)
             if policy is not None:
                 try:
                     if self._deadline_monotonic is None:
@@ -1292,134 +1479,162 @@ class ProbeSession:
                 lease = decision.lease
                 if lease is None:
                     raise RuntimeError("traffic dispatch decision is missing its lease")
+                lease_state = "reserved"
 
+            gate_commit: Callable[[], None] | None = None
+            primary_exc: BaseException | None = None
             try:
-                request = Request(
-                    absolute_url,
-                    data=data,
-                    headers=request_headers,
-                    method=normalized_method,
-                )
-                self._request_pacer.wait(deadline_monotonic=self._deadline_monotonic)
-                request_timeout = self._deadline_bounded_timeout(normalized_timeout)
-                gate_commit = _prepare_request_gate(
-                    self._request_gate,
-                    normalized_method,
-                    absolute_url,
-                )
-            except BaseException as exc:
-                if policy is not None and lease is not None:
-                    _cancel_policy_lease_preserving(
-                        policy,
-                        lease,
-                        exc,
-                        message="traffic policy could not cancel request reservation",
-                    )
-                raise
-            if policy is not None and lease is not None:
                 try:
-                    if self._deadline_monotonic is None:
-                        policy.begin_dispatch(lease)
-                    else:
-                        policy.begin_dispatch(
-                            lease,
-                            _deadline_monotonic=self._deadline_monotonic,
-                        )
-                except TrafficPolicyBlocked as exc:
-                    _cancel_policy_lease_preserving(
-                        policy,
-                        lease,
-                        exc,
-                        message="traffic policy could not cancel blocked dispatch",
-                    )
-                    return self._policy_blocked_response(
+                    if not pacer_waited:
+                        self._request_pacer.wait(deadline_monotonic=self._deadline_monotonic)
+                    request_timeout = self._deadline_bounded_timeout(normalized_timeout)
+                    gate_commit = _prepare_request_gate(
+                        self._request_gate,
                         normalized_method,
                         absolute_url,
-                        str(exc),
                     )
                 except BaseException as exc:
-                    _cancel_policy_lease_preserving(
-                        policy,
-                        lease,
-                        exc,
-                        message="traffic policy could not cancel failed dispatch",
-                    )
+                    primary_exc = exc
+                    raise
+                if policy is not None and lease is not None:
+                    try:
+                        if self._deadline_monotonic is None:
+                            policy.begin_dispatch(lease)
+                        else:
+                            policy.begin_dispatch(
+                                lease,
+                                _deadline_monotonic=self._deadline_monotonic,
+                            )
+                        lease_state = "dispatched"
+                    except TrafficPolicyBlocked as exc:
+                        _cancel_policy_lease_preserving(
+                            policy,
+                            lease,
+                            exc,
+                            message="traffic policy could not cancel blocked dispatch",
+                        )
+                        lease_state = "settled"
+                        return self._policy_blocked_response(
+                            normalized_method,
+                            absolute_url,
+                            str(exc),
+                        )
+                    except BaseException as exc:
+                        primary_exc = exc
+                        raise
+
+                try:
+                    # Whole-run policy pacing happens after the route-local pacer, so
+                    # bind the transport timeout again at the actual dispatch edge.
+                    request_timeout = self._deadline_bounded_timeout(normalized_timeout)
+                except BaseException as exc:
+                    primary_exc = exc
                     raise
 
-            try:
-                # Whole-run policy pacing happens after the route-local pacer, so
-                # bind the transport timeout again at the actual dispatch edge.
-                request_timeout = self._deadline_bounded_timeout(normalized_timeout)
-            except BaseException as exc:
-                if policy is not None and lease is not None:
-                    _complete_policy_lease_preserving(
-                        policy,
-                        lease,
-                        TrafficOutcome(status=None, transport_error=True),
-                        exc,
-                        message=(
-                            "traffic policy could not persist expired dispatch completion"
-                        ),
-                    )
-                raise
-
-            started = time.monotonic()
-            try:
-                # This is the accounting boundary: every path below has entered
-                # the physical transport, including HTTP, socket, and protocol
-                # failures.
-                self._physical_request_counter.increment()
-                result = self._execute_transport_request(
-                    request,
-                    method=normalized_method,
-                    absolute_url=absolute_url,
-                    request_timeout=request_timeout,
-                    started=started,
-                    max_body_bytes=response_body_limit,
-                )
-            except BaseException as exc:
-                if policy is not None and lease is not None:
-                    _complete_policy_lease_preserving(
-                        policy,
-                        lease,
-                        TrafficOutcome(status=None, transport_error=True),
-                        exc,
-                        message=("traffic policy could not persist unexpected dispatch completion"),
-                    )
-                _commit_request_gate_preserving(
-                    gate_commit,
-                    exc,
-                    message="request gate could not record dispatch",
-                )
-                raise
-
-            outcome = TrafficOutcome(
-                status=result.status,
-                headers=result.headers,
-                transport_error=result.status is None or bool(result.error),
-                cache_record=(
-                    TrafficCacheRecord(
-                        status=result.status,
-                        final_url=result.final_url,
-                        headers=dict(result.headers),
-                        body=result.body,
-                        body_bytes=result.body_bytes,
-                        truncated=result.truncated,
-                    )
-                    if result.status is not None and not result.error
-                    else None
-                ),
-            )
-            if policy is not None and lease is not None:
+                started = time.monotonic()
                 try:
-                    policy.complete(lease, outcome)
+                    # This is the accounting boundary: every path below has entered
+                    # the physical transport, including HTTP, socket, and protocol
+                    # failures.
+                    self._physical_request_counter.increment()
+                    result = self._execute_transport_request(
+                        request,
+                        method=normalized_method,
+                        absolute_url=absolute_url,
+                        request_timeout=request_timeout,
+                        started=started,
+                        max_body_bytes=response_body_limit,
+                    )
                 except BaseException as exc:
+                    primary_exc = exc
+                    if policy is not None and lease is not None and lease_state == "dispatched":
+                        _complete_policy_lease_preserving(
+                            policy,
+                            lease,
+                            TrafficOutcome(status=None, transport_error=True),
+                            exc,
+                            message=(
+                                "traffic policy could not persist unexpected dispatch completion"
+                            ),
+                        )
+                        lease_state = "settled"
                     _commit_request_gate_preserving(
                         gate_commit,
                         exc,
                         message="request gate could not record dispatch",
                     )
                     raise
+
+                try:
+                    outcome = TrafficOutcome(
+                        status=result.status,
+                        headers=result.headers,
+                        transport_error=result.status is None or bool(result.error),
+                        body=result.body[:8192],
+                        cache_record=(
+                            TrafficCacheRecord(
+                                status=result.status,
+                                final_url=result.final_url,
+                                headers=dict(result.headers),
+                                body=result.body,
+                                body_bytes=result.body_bytes,
+                                truncated=result.truncated,
+                            )
+                            if result.status is not None and not result.error
+                            else None
+                        ),
+                    )
+                except BaseException as exc:
+                    primary_exc = exc
+                    _commit_request_gate_preserving(
+                        gate_commit,
+                        exc,
+                        message="request gate could not record dispatch",
+                    )
+                    raise
+
+                if policy is not None and lease is not None:
+                    try:
+                        policy.complete(lease, outcome)
+                        lease_state = "settled"
+                    except BaseException as exc:
+                        primary_exc = exc
+                        lease_state = "settled"
+                        _commit_request_gate_preserving(
+                            gate_commit,
+                            exc,
+                            message="request gate could not record dispatch",
+                        )
+                        raise
+            finally:
+                if policy is not None and lease is not None:
+                    if lease_state == "reserved":
+                        if primary_exc is not None:
+                            _cancel_policy_lease_preserving(
+                                policy,
+                                lease,
+                                primary_exc,
+                                message="traffic policy could not cancel request reservation",
+                            )
+                        else:
+                            policy.cancel(lease)
+                    elif lease_state == "dispatched":
+                        if primary_exc is not None:
+                            _complete_policy_lease_preserving(
+                                policy,
+                                lease,
+                                TrafficOutcome(status=None, transport_error=True),
+                                primary_exc,
+                                message=(
+                                    "traffic policy could not persist incomplete dispatch "
+                                    "completion"
+                                ),
+                            )
+                        else:
+                            policy.complete(
+                                lease,
+                                TrafficOutcome(status=None, transport_error=True),
+                            )
             if gate_commit is not None:
                 gate_commit()
             self._observe_traffic(
@@ -1557,6 +1772,10 @@ class ProbeSession:
         if disposition == "sent":
             event["request_headers"] = dict(request_headers or {})
             event["request_body"] = request_body
+        waf_vendor = detect_waf_challenge(response.status, response.headers, response.body)
+        if waf_vendor is not None:
+            event["waf_challenge_detected"] = True
+            event["waf_vendor"] = waf_vendor
         with suppress(Exception):
             observer(event)
 
@@ -1572,6 +1791,8 @@ class ProbeSession:
         return alias or "anonymous", generation if generation is not None else 0
 
     def _dns_scope_error(self, url: str) -> str:
+        if self.upstream_proxy is not None:
+            return ""
         parsed = urlsplit(url)
         host = parsed.hostname or ""
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -1885,7 +2106,10 @@ def _headers(raw_headers: Any) -> dict[str, str]:
         "access-control-allow-methods",
         "access-control-allow-origin",
         "access-control-expose-headers",
+        "akamai-grn",
         "cache-control",
+        "cf-mitigated",
+        "cf-ray",
         "content-security-policy",
         "content-type",
         "cross-origin-embedder-policy",
@@ -1897,8 +2121,12 @@ def _headers(raw_headers: Any) -> dict[str, str]:
         "retry-after",
         "server",
         "vary",
+        "x-amzn-errortype",
+        "x-amzn-waf-action",
+        "x-cdn",
         "x-content-type-options",
         "x-frame-options",
+        "x-iinfo",
         "x-powered-by",
     }
     headers = {}

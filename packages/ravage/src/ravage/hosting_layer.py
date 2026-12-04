@@ -8,15 +8,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
-from ravage.run_data.brief import load_engagement_brief
 from ravage.run_data.workspace import AgentWorkspace
-from ravage.web_core.scope_policy import is_local_url
+from ravage.traffic.policy import TrafficPolicyConfig, TrafficPolicyController
+from ravage.web_core.scope_policy import is_local_url, url_in_scope
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
     from pathlib import Path
 
-    from pentest_schemas import EngagementBrief
+    from pentest_schemas import EngagementBrief, Scope
 
 
 HOSTING_LAYER_EVENT_KIND = "hosting_layer_checked"
@@ -63,21 +63,27 @@ class HostingCommandRunner(Protocol):
     ) -> HostingCommandResult: ...
 
 
-def run_configured_hosting_layer_agent(
+def run_configured_hosting_layer_agent(  # noqa: PLR0913
     *,
-    brief_path: Path,
+    brief: EngagementBrief,
     target_url: str,
     workspace_dir: Path,
+    traffic_policy: TrafficPolicyController,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     runner: HostingCommandRunner | None = None,
 ) -> dict[str, object] | None:
-    brief = load_engagement_brief(brief_path)
+    # An external HEAD request cannot enforce the native transport's ROE or
+    # request constraints. Only unrestricted observe runs can collect it.
+    if brief.roe.no_destructive_actions or traffic_policy.config != TrafficPolicyConfig():
+        return None
     live_sites = configured_live_websites(brief, target_url=target_url)
     if not live_sites:
         return None
     workspace = AgentWorkspace.open(workspace_dir)
-    return run_hosting_layer_agent(
+    return _run_hosting_layer_agent(
         live_sites=live_sites,
+        scope=brief.scope,
+        traffic_policy=traffic_policy,
         workspace=workspace,
         timeout_seconds=timeout_seconds,
         runner=runner,
@@ -129,22 +135,31 @@ def _nested_live_site_values(context: Mapping[object, object]) -> list[object]:
     return raw_sites
 
 
-def run_hosting_layer_agent(
+def _run_hosting_layer_agent(  # noqa: PLR0913
     *,
     live_sites: Iterable[str],
+    scope: Scope,
+    traffic_policy: TrafficPolicyController,
     workspace: AgentWorkspace,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     runner: HostingCommandRunner | None = None,
-) -> dict[str, object]:
+) -> dict[str, object] | None:
     normalized_sites = _dedupe(
         site for site in (_normalized_origin(item) for item in live_sites) if site
     )
-    commands = _hosting_commands(normalized_sites)
+    commands = [
+        command
+        for command in _hosting_commands(normalized_sites)
+        if url_in_scope(command[-1], scope=scope)
+    ]
+    if not commands:
+        return None
     checks: list[dict[str, object]] = []
     command_runner = runner or _run_curl_head
     timeout = max(1, min(timeout_seconds, 60))
 
     for command in commands:
+        traffic_policy.record_unmetered_action()
         started = time.monotonic()
         result = command_runner(command, timeout_seconds=timeout)
         elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -251,7 +266,7 @@ def _run_curl_head(
         )
     try:
         completed = subprocess.run(  # noqa: S603
-            list(command),
+            [command[0], "-q", *command[1:]],  # Ignore implicit curl config and redirects.
             capture_output=True,
             text=False,
             timeout=timeout_seconds,
