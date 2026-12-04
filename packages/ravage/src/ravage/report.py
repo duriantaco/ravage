@@ -20,6 +20,7 @@ from ravage.hosting_layer import HOSTING_LAYER_EVENT_KIND, run_configured_hostin
 from ravage.outcome_evidence import load_run_outcome, load_validated_captured_flags
 from ravage.report_io import atomic_write_private_report
 from ravage.report_sarif import (
+    VULNERABILITY_METADATA,  # noqa: F401 - re-exported for callers
     VulnerabilityMetadata,
     build_source_location_index,
     calculate_cvss_v3_base_score,
