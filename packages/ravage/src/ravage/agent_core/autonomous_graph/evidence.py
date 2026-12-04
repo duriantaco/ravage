@@ -51,6 +51,7 @@ _TRUSTED_TOOL_SOURCE_KINDS = frozenset(
         "tool_run_probe",
         "tool_validate_poc",
         "tool_http_request",
+        "tool_oast_callback",
     }
 )
 
@@ -73,6 +74,7 @@ class EvidenceSource(StrEnum):
     TOOL_RUN_PROBE = "tool_run_probe"
     TOOL_VALIDATE_POC = "tool_validate_poc"
     TOOL_HTTP_REQUEST = "tool_http_request"
+    TOOL_OAST_CALLBACK = "tool_oast_callback"
     COORDINATOR_VALIDATOR = "coordinator_validator"
     UNVERIFIED_TOOL = "unverified_tool"
     MODEL_STATEMENT = "model_statement"
@@ -86,6 +88,7 @@ class EvidenceSource(StrEnum):
             EvidenceSource.TOOL_RUN_PROBE,
             EvidenceSource.TOOL_VALIDATE_POC,
             EvidenceSource.TOOL_HTTP_REQUEST,
+            EvidenceSource.TOOL_OAST_CALLBACK,
             EvidenceSource.COORDINATOR_VALIDATOR,
         }
 
@@ -464,7 +467,7 @@ class EvidenceBlackboard:
                 progress_receipts=receipts,
                 proof_evidence_refs=proof_refs,
                 observation_digest=assessment.observation_digest,
-                source_trusted=assessment.source_trusted,
+                source_trusted=raw_record.trusted,
                 reason_codes=assessment.reason_codes,
             )
 
@@ -830,6 +833,7 @@ class EvidenceBlackboard:
                     EvidenceSource.TOOL_RUN_PROBE,
                     EvidenceSource.TOOL_VALIDATE_POC,
                     EvidenceSource.TOOL_HTTP_REQUEST,
+                    EvidenceSource.TOOL_OAST_CALLBACK,
                 }
                 and parent.observation_id
                 for parent in parents

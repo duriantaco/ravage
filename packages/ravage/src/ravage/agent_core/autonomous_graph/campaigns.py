@@ -304,15 +304,8 @@ CAMPAIGN_BOOK: tuple[CampaignSpec, ...] = (
         advances_to=CoverageStage.CLOSURE,
         information_gain=100,
         proof_proximity=100,
-        purpose=(
-            "After a broad template probe stalls on an observed POST form, test "
-            "one tiny dialect matrix and immediately run engine-specific proof "
-            "extraction through the preserved form contract."
-        ),
-        expected_signal=(
-            "harmless arithmetic evaluation followed by target-returned proof, "
-            "or bounded dialect exhaustion"
-        ),
+        purpose="Check an observed POST form for arithmetic evaluation.",
+        expected_signal="Arithmetic evaluation or bounded dialect exhaustion.",
         evidence_markers=(
             "form",
             "generate",

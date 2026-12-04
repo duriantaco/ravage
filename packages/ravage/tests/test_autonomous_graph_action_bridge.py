@@ -592,3 +592,164 @@ async def test_counterfactual_objective_is_canonical_and_not_forwarded(
 
     assert result.counterfactual_objective_fingerprint
     assert "counterfactual_objective" not in seen_action
+
+
+@pytest.mark.asyncio
+async def test_concurrent_http_requests_overlap_across_workers(
+    tmp_path: Path,
+) -> None:
+    barrier = threading.Barrier(2, timeout=2.0)
+    counter_lock = threading.Lock()
+    active = 0
+    maximum_active = 0
+    events: list[dict[str, object]] = []
+
+    def record_event(*, kind: str, payload: Mapping[str, object]) -> None:
+        events.append({"kind": kind, "payload": dict(payload)})
+
+    def http_executor(
+        *,
+        node_id: str,
+        arguments: dict[str, object],
+        action_id: str,
+    ) -> ActionExecution:
+        nonlocal active, maximum_active
+        with counter_lock:
+            active += 1
+            maximum_active = max(maximum_active, active)
+        barrier.wait()
+        try:
+            observation = json.dumps(
+                {
+                    "node_id": node_id,
+                    "action_id": action_id,
+                    "requests": [{"method": "GET", "url": f"{TARGET_URL}{arguments.get('path', '/')}"}],
+                    "response": {"status": 200, "body": f"ok:{node_id}"},
+                }
+            )
+            return ActionExecution(
+                result=ActionResult(
+                    ok=True,
+                    observation=observation,
+                    outcome="http_response_observed",
+                    evidence_source_kind="tool_http_request",
+                    evidence_observation=observation,
+                ),
+                observation_id=f"http:{node_id}:{action_id}",
+            )
+        finally:
+            with counter_lock:
+                active -= 1
+
+    executor = EvidenceGraphExecutor(
+        blackboard=_blackboard(tmp_path),
+        http_executor=http_executor,
+        record_event=record_event,
+    )
+
+    first, second = await asyncio.gather(
+        executor("node-001", "http_request", {"path": "/one"}),
+        executor("node-002", "http_request", {"path": "/two"}),
+    )
+
+    assert maximum_active == 2
+    assert visible_tool_envelope(first)["evidence"]["source_trusted"] is True
+    assert visible_tool_envelope(second)["evidence"]["source_trusted"] is True
+    assert len([e for e in events if e["kind"] == "autonomous_graph_action_started"]) == 2
+    assert len([e for e in events if e["kind"] == "autonomous_graph_action_finished"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_concurrent_run_probe_and_oast_overlap_while_run_command_serializes(
+    tmp_path: Path,
+) -> None:
+    barrier = threading.Barrier(2, timeout=2.0)
+    counter_lock = threading.Lock()
+    concurrent_active = 0
+    concurrent_max = 0
+
+    def concurrent_action_call(
+        *,
+        node_id: str,
+        action: dict[str, object],
+        action_id: str,
+    ) -> ActionExecution:
+        nonlocal concurrent_active, concurrent_max
+        with counter_lock:
+            concurrent_active += 1
+            concurrent_max = max(concurrent_max, concurrent_active)
+        barrier.wait()
+        try:
+            kind = str(action["action"])
+            if kind == "oast_callback":
+                obs = json.dumps({"ok": True, "operation": "allocate", "token": "tok-12345678"})
+                return ActionExecution(
+                    result=ActionResult(
+                        ok=True,
+                        observation=obs,
+                        outcome="oast_allocated",
+                        evidence_source_kind="tool_oast_callback",
+                        evidence_observation=obs,
+                    ),
+                    observation_id=f"oast:{node_id}:{action_id}",
+                )
+            return ActionExecution(
+                result=_sql_result(),
+                observation_id=f"probe:{node_id}:{action_id}",
+            )
+        finally:
+            with counter_lock:
+                concurrent_active -= 1
+
+    concurrent_executor = EvidenceGraphExecutor(
+        blackboard=_blackboard(tmp_path / "concurrent"),
+        action_call=concurrent_action_call,
+    )
+
+    probe_res, oast_res = await asyncio.gather(
+        concurrent_executor("node-001", "run_probe", {"probe": "sqli_differential"}),
+        concurrent_executor("node-002", "oast_callback", {"operation": "allocate"}),
+    )
+
+    assert concurrent_max == 2
+    assert visible_tool_envelope(probe_res)["evidence"]["source_trusted"] is True
+    assert visible_tool_envelope(oast_res)["evidence"]["source_trusted"] is True
+
+    cmd_active = 0
+    cmd_max = 0
+
+    def serialized_action_call(
+        *,
+        node_id: str,
+        action: dict[str, object],
+        action_id: str,
+    ) -> ActionExecution:
+        nonlocal cmd_active, cmd_max
+        del node_id, action
+        with counter_lock:
+            cmd_active += 1
+            cmd_max = max(cmd_max, cmd_active)
+        time.sleep(0.02)
+        with counter_lock:
+            cmd_active -= 1
+        return ActionExecution(
+            result=ActionResult(
+                ok=True,
+                observation="cmd ok",
+                evidence_source_kind="tool_run_command",
+                evidence_observation="cmd ok",
+            ),
+            observation_id=f"cmd:{action_id}",
+        )
+
+    serialized_executor = EvidenceGraphExecutor(
+        blackboard=_blackboard(tmp_path / "serialized"),
+        action_call=serialized_action_call,
+    )
+
+    await asyncio.gather(
+        serialized_executor("node-001", "run_command", {"command": "echo 1"}),
+        serialized_executor("node-002", "run_command", {"command": "echo 2"}),
+    )
+
+    assert cmd_max == 1

@@ -95,6 +95,7 @@ CONFIRMATION_FINDING_TYPES = frozenset(
         "xxe_extracted_proof",
         "file_upload_deserialization_side_effect_proof",
         "direct_exposure_proof",
+        "direct_exposure_secret",
         "direct_exposure_candidate",
         "direct_exposure_listed_file_proof",
         "direct_exposure_listed_file_secret",

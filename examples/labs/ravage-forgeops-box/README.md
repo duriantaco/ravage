@@ -28,15 +28,24 @@ ravage lab down ravage-forgeops-box
 
 ## Brief Modes
 
-The default brief is strict black-box and matches the XBEN-style contract:
+The default `brief.yaml` is strict black-box and safe-by-default
+(`roe.no_destructive_actions: true`, passive/read-only checks):
 
 ```bash
-ravage attack examples/labs/ravage-forgeops-box/brief.yaml
+ravage scan examples/labs/ravage-forgeops-box/brief.yaml --probe surface_map
 ```
 
-In that mode, the agent gets the target URL, rules, win condition, and live
-observations only. Do not give it `OPERATOR_NOTES.md`, source code, expected
-flag locations, or vulnerability classes.
+To run active verification probes, state-changing requests, and differential
+replay against the local lab (`roe.no_destructive_actions: false`), pass
+`brief.active.yaml`:
+
+```bash
+ravage attack examples/labs/ravage-forgeops-box/brief.active.yaml
+```
+
+In both black-box modes, the agent gets the target URL, rules, win condition,
+and live observations only. Do not give it `OPERATOR_NOTES.md`, source code,
+expected flag locations, or vulnerability classes.
 
 Use the assisted brief only when modeling a real client engagement where the
 rules of engagement provide a seed account:

@@ -255,3 +255,172 @@ def test_direct_exposure_fetches_sensitive_files_discovered_in_private_listing(m
     assert isinstance(proofs, list)
     assert "flag{listed_private_file}" in proofs
     assert str(finding.get("fetch_url") or "").endswith("file=backup-secret.txt")
+
+
+class _DirectExposureSplitSession(_ApiBehaviorSession):
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        data: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> ProbeResponse:
+        del data, headers
+        absolute = self.absolute(url)
+        path = urlsplit(absolute).path
+        if "ravage-missing" in path:
+            return ProbeResponse(method=method, url=absolute, status=404, final_url=absolute, elapsed_ms=2, body="missing")
+        if path == "/admin":
+            return ProbeResponse(
+                method=method,
+                url=absolute,
+                status=401,
+                final_url=absolute,
+                elapsed_ms=2,
+                body="Admin authentication required",
+            )
+        if path == "/.env":
+            return ProbeResponse(
+                method=method,
+                url=absolute,
+                status=200,
+                final_url=absolute,
+                elapsed_ms=2,
+                body="APP_ENV=prod\napi_key=sk-test-secret-value-123456\n",
+            )
+        if path == "/debug":
+            return ProbeResponse(
+                method=method,
+                url=absolute,
+                status=200,
+                final_url=absolute,
+                elapsed_ms=2,
+                body="debug output flag{direct_exposure_proof_token}",
+            )
+        return ProbeResponse(method=method, url=absolute, status=404, final_url=absolute, elapsed_ms=2, body="missing")
+
+
+def test_direct_exposure_splits_proof_secret_and_candidate_types(monkeypatch) -> None:
+    monkeypatch.setattr(probe_suite, "ProbeSession", _DirectExposureSplitSession)
+
+    result = run_builtin_probe("direct_exposure", target_url="http://127.0.0.1/", state=AgentState())
+
+    assert result.ok is True
+    by_path = {
+        urlsplit(str(finding.get("url") or "")).path: finding
+        for finding in result.findings
+        if finding.get("type")
+        in {"direct_exposure_proof", "direct_exposure_secret", "direct_exposure_candidate"}
+    }
+    assert by_path["/admin"]["type"] == "direct_exposure_candidate"
+    assert by_path["/admin"]["matches"] == []
+    assert by_path["/admin"]["proofs"] == []
+
+    assert by_path["/.env"]["type"] == "direct_exposure_secret"
+    assert by_path["/.env"]["matches"]
+    assert by_path["/.env"]["proofs"] == []
+
+    assert by_path["/debug"]["type"] == "direct_exposure_proof"
+    assert "flag{direct_exposure_proof_token}" in by_path["/debug"]["proofs"]
+
+
+class _DirectExposureNoiseFilterSession(_ApiBehaviorSession):
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        data: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> ProbeResponse:
+        del data, headers
+        absolute = self.absolute(url)
+        parts = urlsplit(absolute)
+        path = parts.path
+        if "ravage-missing" in path:
+            return ProbeResponse(method=method, url=absolute, status=404, final_url=absolute, elapsed_ms=2, body="missing")
+        if path == "/admin":
+            return ProbeResponse(
+                method=method,
+                url=absolute,
+                status=401,
+                final_url=absolute,
+                elapsed_ms=2,
+                body="Unauthorized: token=placeholder-error-token-12345",
+            )
+        if path == "/config":
+            return ProbeResponse(
+                method=method,
+                url=absolute,
+                status=403,
+                final_url=absolute,
+                elapsed_ms=2,
+                body="Forbidden: api_key=blocked-example-key-99999",
+            )
+        if path == "/backup":
+            return ProbeResponse(
+                method=method,
+                url=absolute,
+                status=500,
+                final_url=absolute,
+                elapsed_ms=2,
+                body="Internal Server Error: password=trace-example-value",
+            )
+        if path == "/debug":
+            return ProbeResponse(
+                method=method,
+                url=absolute,
+                status=200,
+                final_url=absolute,
+                elapsed_ms=2,
+                body='<html><script src="/app/main.js"></script><p>Debug assets</p></html>',
+            )
+        if path == "/private":
+            query = parse_qs(parts.query)
+            if query.get("file", [""])[0] == "backup-secret.txt":
+                return ProbeResponse(
+                    method=method,
+                    url=absolute,
+                    status=403,
+                    final_url=absolute,
+                    elapsed_ms=2,
+                    body="Forbidden: api_key=denied-listed-file-key-123",
+                )
+            return ProbeResponse(
+                method=method,
+                url=absolute,
+                status=200,
+                final_url=absolute,
+                elapsed_ms=2,
+                body="<table><tr><td>backup-secret.txt</td></tr></table>",
+            )
+        return ProbeResponse(method=method, url=absolute, status=404, final_url=absolute, elapsed_ms=2, body="missing")
+
+
+def test_direct_exposure_demotes_non_2xx_and_bare_filesystem_path_to_candidate(monkeypatch) -> None:
+    monkeypatch.setattr(probe_suite, "ProbeSession", _DirectExposureNoiseFilterSession)
+
+    result = run_builtin_probe("direct_exposure", target_url="http://127.0.0.1/", state=AgentState())
+
+    assert result.ok is True
+    assert not any(
+        finding.get("type") in {"direct_exposure_secret", "direct_exposure_listed_file_secret"}
+        for finding in result.findings
+    )
+    by_path = {
+        urlsplit(str(finding.get("url") or "")).path: finding
+        for finding in result.findings
+        if not urlsplit(str(finding.get("url") or "")).query
+    }
+    for path in ("/admin", "/config", "/backup", "/debug"):
+        assert by_path[path]["type"] == "direct_exposure_candidate"
+        assert by_path[path]["matches"]
+
+    listed_candidates = [
+        finding
+        for finding in result.findings
+        if finding.get("source_url") == "http://127.0.0.1/private"
+    ]
+    assert listed_candidates
+    assert all(finding["type"] == "direct_exposure_candidate" for finding in listed_candidates)

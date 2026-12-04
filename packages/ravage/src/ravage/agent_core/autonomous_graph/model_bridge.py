@@ -24,19 +24,32 @@ from ravage.agent_core.autonomous_graph.protocol import (
 )
 from ravage.agent_core.autonomous_graph.provider_continuity import (
     GraphModelContinuityRequiredError,
+    ProviderFailure,
+    ProviderFailureKind,
     classify_provider_failure,
 )
 from ravage.agent_core.autonomous_graph.worker import GraphModelReply
+from ravage.agent_core.tool_schemas import (
+    graph_worker_tool_schemas,
+    tool_call_to_graph_action_dict,
+)
+from ravage.model_core.client import (
+    callable_accepts_kwarg,
+    client_supports_native_tools,
+)
 from ravage.model_core.providers import (
+    ModelTier,
     ResolvedModelRoute,
     load_model_registry,
     ready_model_routes,
     resolve_model_routes,
+    resolve_ready_routes_for_tier,
+    resolve_role_tier,
     route_is_nonbillable_local,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
     from typing import Any
     from uuid import UUID
 
@@ -163,6 +176,14 @@ class AccountedGraphModel:
         record_event: GraphEventRecorder | None = None,
         redact_reply: Callable[[str], str] | None = None,
         sanitize_reply: Callable[[str], str] | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | Mapping[str, Any] | None = "auto",
+        enable_native_tools: bool = True,
+        flag_objective: bool = True,
+        allowed_tools: Sequence[str] | None = None,
+        expose_direct_tools: bool = False,
+        allow_oast: bool = False,
+        max_tool_calls_per_turn: int = 1,
     ) -> None:
         self.client = client
         self.route = route
@@ -172,6 +193,28 @@ class AccountedGraphModel:
         self.record_event = record_event
         self.redact_reply = redact_reply
         self.sanitize_reply = sanitize_reply
+        self.enable_native_tools = enable_native_tools
+        self.flag_objective = flag_objective
+        self.allowed_tools = tuple(allowed_tools) if allowed_tools is not None else None
+        self.expose_direct_tools = expose_direct_tools
+        self.allow_oast = allow_oast
+        self.max_tool_calls_per_turn = _clamp_max_tool_calls_per_turn(max_tool_calls_per_turn)
+        self.tools: Sequence[Mapping[str, Any]] | None = (
+            tools
+            if tools is not None
+            else (
+                graph_worker_tool_schemas(
+                    flag_objective=flag_objective,
+                    authenticated=redact_reply is not None,
+                    allowed_tools=self.allowed_tools,
+                    expose_direct_tools=expose_direct_tools,
+                    allow_oast=allow_oast,
+                )
+                if enable_native_tools
+                else None
+            )
+        )
+        self.tool_choice = tool_choice if self.tools else None
 
     async def __call__(
         self,
@@ -184,6 +227,7 @@ class AccountedGraphModel:
             "graph_node_id": node_id,
             "provider": self.route.provider,
             "model": self.route.model,
+            "tier": self.route.selected_tier,
             "execution_route": "autonomous_agent_graph",
         }
         self.audit.record(
@@ -193,6 +237,7 @@ class AccountedGraphModel:
             payload=request_payload,
         )
         self._record_event("autonomous_graph_model_request_started", request_payload)
+        failover_cost = 0.0
         try:
             reply = await asyncio.to_thread(
                 _complete_model,
@@ -202,9 +247,70 @@ class AccountedGraphModel:
                     route_instructions=self.route_instructions,
                 ),
                 route=self.route,
+                tools=self.tools if self.enable_native_tools else None,
+                tool_choice=self.tool_choice if self.enable_native_tools else None,
             )
+            effective_route = (
+                reply.route
+                if isinstance(getattr(reply, "route", None), ResolvedModelRoute)
+                else self.route
+            )
+            for idx, rec in enumerate(getattr(reply, "failover_history", ()), start=1):
+                if rec.route is not None:
+                    _require_accountable_reply(
+                        route=rec.route,
+                        reply=ModelReply(
+                            content="",
+                            input_tokens=rec.input_tokens,
+                            cached_input_tokens=rec.cached_input_tokens,
+                            cache_creation_input_tokens=rec.cache_creation_input_tokens,
+                            output_tokens=rec.output_tokens,
+                            cost_usd=rec.cost_usd,
+                            usage_reported=rec.usage_reported,
+                            cost_known=rec.cost_known,
+                            response_model=rec.response_model,
+                            response_id=rec.response_id,
+                            route=rec.route,
+                            refused=rec.refused,
+                            refusal_reason=rec.reason,
+                        ),
+                    )
+                failover_tier = (
+                    rec.route.selected_tier
+                    if isinstance(rec.route, ResolvedModelRoute)
+                    else self.route.selected_tier
+                )
+                failover_payload = {
+                    **request_payload,
+                    "model_request_id": f"{request_id}:failover-{idx}",
+                    "provider": rec.from_provider,
+                    "model": rec.from_model,
+                    "tier": failover_tier,
+                    "input_tokens": rec.input_tokens,
+                    "cached_input_tokens": rec.cached_input_tokens,
+                    "cache_creation_input_tokens": rec.cache_creation_input_tokens,
+                    "output_tokens": rec.output_tokens,
+                    "cost_usd": rec.cost_usd,
+                    "usage_reported": rec.usage_reported,
+                    "cost_known": rec.cost_known,
+                    "response_model": rec.response_model,
+                    "response_id": rec.response_id,
+                    "refused": bool(rec.refused),
+                    "refusal_reason": rec.reason,
+                    "route_failovers": 0,
+                    "failover_from": True,
+                }
+                self.audit.record(
+                    engagement_id=self.engagement_id,
+                    actor="model",
+                    action="model_reply_received",
+                    payload=failover_payload,
+                    cost_usd=rec.cost_usd,
+                )
+                self._record_event("autonomous_graph_model_reply_received", failover_payload)
+                failover_cost += max(rec.cost_usd, 0.0)
             _require_accountable_reply(
-                route=self.route,
+                route=effective_route,
                 reply=reply,
             )
         except Exception as exc:
@@ -228,10 +334,17 @@ class AccountedGraphModel:
                 message = "authenticated graph model request failed"
                 raise RuntimeError(message) from None
             raise
+        refused = bool(getattr(reply, "refused", False))
+        refusal_reason = getattr(reply, "refusal_reason", None)
+        route_failovers = int(getattr(reply, "route_failovers", 0) or 0)
         reply_payload = {
             **request_payload,
+            "provider": effective_route.provider,
+            "model": effective_route.model,
+            "tier": effective_route.selected_tier,
             "input_tokens": reply.input_tokens,
             "cached_input_tokens": reply.cached_input_tokens,
+            "cache_creation_input_tokens": getattr(reply, "cache_creation_input_tokens", 0),
             "output_tokens": reply.output_tokens,
             "cost_usd": reply.cost_usd,
             "usage_reported": reply.usage_reported,
@@ -240,6 +353,9 @@ class AccountedGraphModel:
             "response_id": reply.response_id,
             "system_fingerprint": reply.system_fingerprint,
             "service_tier": reply.service_tier,
+            "refused": refused,
+            "refusal_reason": refusal_reason,
+            "route_failovers": route_failovers,
         }
         self.audit.record(
             engagement_id=self.engagement_id,
@@ -249,18 +365,37 @@ class AccountedGraphModel:
             cost_usd=reply.cost_usd,
         )
         self._record_event("autonomous_graph_model_reply_received", reply_payload)
-        artifact_content = self.redact_reply(reply.content) if self.redact_reply else reply.content
-        protocol_content = reply.content
-        if self.sanitize_reply is not None:
-            try:
-                protocol_content = self.sanitize_reply(reply.content)
-            except Exception:  # noqa: BLE001 - worker owns invalid-action handling.
-                protocol_content = artifact_content
+        raw_contents = _reply_protocol_contents(
+            reply,
+            max_tool_calls=self.max_tool_calls_per_turn,
+        )
+        prepared = tuple(self._prepare_protocol_content(item) for item in raw_contents)
+        protocol_content, artifact_content = prepared[0]
+        additional_contents = tuple(item[0] for item in prepared[1:])
+        additional_artifact_contents = (
+            tuple(item[1] for item in prepared[1:])
+            if self.redact_reply is not None
+            else ()
+        )
         return GraphModelReply(
             content=protocol_content,
-            cost_usd=reply.cost_usd,
+            cost_usd=reply.cost_usd + failover_cost,
             artifact_content=(artifact_content if self.redact_reply is not None else None),
+            refused=refused,
+            refusal_reason=refusal_reason,
+            additional_contents=additional_contents,
+            additional_artifact_contents=additional_artifact_contents,
         )
+
+    def _prepare_protocol_content(self, raw_content: str) -> tuple[str, str]:
+        artifact_content = self.redact_reply(raw_content) if self.redact_reply else raw_content
+        protocol_content = raw_content
+        if self.sanitize_reply is not None:
+            try:
+                protocol_content = self.sanitize_reply(raw_content)
+            except Exception:  # noqa: BLE001 - worker owns invalid-action handling.
+                protocol_content = artifact_content
+        return protocol_content, artifact_content
 
     def _record_event(self, kind: str, payload: Mapping[str, Any]) -> None:
         if self.record_event is not None:
@@ -271,7 +406,7 @@ class AccountedGraphModel:
 class AccountedGraphModelPortfolio:
     """Use one route at a time and request at most one accounted continuity hop."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - route dependencies are explicit.
         self,
         *,
         endpoints: tuple[GraphModelEndpoint, ...],
@@ -281,6 +416,12 @@ class AccountedGraphModelPortfolio:
         record_event: GraphEventRecorder | None = None,
         redact_reply: Callable[[str], str] | None = None,
         sanitize_reply: Callable[[str], str] | None = None,
+        enable_native_tools: bool = True,
+        flag_objective: bool = True,
+        allowed_tools: Sequence[str] | None = None,
+        expose_direct_tools: bool = False,
+        allow_oast: bool = False,
+        max_tool_calls_per_turn: int = 1,
     ) -> None:
         if not endpoints:
             raise ValueError("graph model portfolio requires at least one endpoint")
@@ -288,6 +429,12 @@ class AccountedGraphModelPortfolio:
         self.audit = audit
         self.engagement_id = engagement_id
         self.route_instructions = route_instructions
+        self.enable_native_tools = enable_native_tools
+        self.flag_objective = flag_objective
+        self.allowed_tools = tuple(allowed_tools) if allowed_tools is not None else None
+        self.expose_direct_tools = expose_direct_tools
+        self.allow_oast = allow_oast
+        self.max_tool_calls_per_turn = _clamp_max_tool_calls_per_turn(max_tool_calls_per_turn)
         self._active_index = 0
         self._continuity_hops = 0
         self._lock = asyncio.Lock()
@@ -302,6 +449,12 @@ class AccountedGraphModelPortfolio:
                 record_event=record_event,
                 redact_reply=redact_reply,
                 sanitize_reply=sanitize_reply,
+                enable_native_tools=enable_native_tools,
+                flag_objective=flag_objective,
+                allowed_tools=self.allowed_tools,
+                expose_direct_tools=expose_direct_tools,
+                allow_oast=allow_oast,
+                max_tool_calls_per_turn=self.max_tool_calls_per_turn,
             )
             for endpoint in endpoints
         )
@@ -318,7 +471,7 @@ class AccountedGraphModelPortfolio:
         async with self._lock:
             index = self._active_index
         try:
-            return await self._models[index](node_id, messages)
+            reply = await self._models[index](node_id, messages)
         except Exception as exc:
             failure = classify_provider_failure(exc)
             if not failure.retryable:
@@ -337,6 +490,10 @@ class AccountedGraphModelPortfolio:
                     raise
             previous = self.endpoints[index]
             selected = self.endpoints[next_index]
+            incurred_cost = sum(
+                max(float(getattr(record, "cost_usd", 0.0) or 0.0), 0.0)
+                for record in getattr(exc, "failover_history", ())
+            )
             self.audit.record(
                 engagement_id=self.engagement_id,
                 actor="model",
@@ -356,7 +513,48 @@ class AccountedGraphModelPortfolio:
                 failure=failure,
                 from_route=previous.label,
                 to_route=selected.label,
+                incurred_cost_usd=incurred_cost,
             ) from exc
+        if reply.refused:
+            next_index: int | None = None
+            async with self._lock:
+                if index < self._active_index:
+                    next_index = self._active_index
+                elif self._continuity_hops < 1 and self._active_index + 1 < len(self.endpoints):
+                    self._active_index += 1
+                    self._continuity_hops += 1
+                    next_index = self._active_index
+            if next_index is not None:
+                previous = self.endpoints[index]
+                selected = self.endpoints[next_index]
+                reason = reply.refusal_reason or "provider_refused_request"
+                failure = ProviderFailure(
+                    kind=ProviderFailureKind.REFUSAL,
+                    retryable=True,
+                    reason=reason,
+                )
+                self.audit.record(
+                    engagement_id=self.engagement_id,
+                    actor="model",
+                    action="provider_continuity_selected",
+                    payload={
+                        "graph_node_id": node_id,
+                        "failure_kind": failure.kind.value,
+                        "reason": reason,
+                        "from_provider": previous.route.provider,
+                        "from_model": previous.route.model,
+                        "to_provider": selected.route.provider,
+                        "to_model": selected.route.model,
+                        "max_retries": 1,
+                    },
+                )
+                raise GraphModelContinuityRequiredError(
+                    failure=failure,
+                    from_route=previous.label,
+                    to_route=selected.label,
+                    incurred_cost_usd=reply.cost_usd,
+                )
+        return reply
 
 
 def graph_role_model_policy_key(role: GraphAgentRole) -> str:
@@ -364,7 +562,7 @@ def graph_role_model_policy_key(role: GraphAgentRole) -> str:
     return f"role-model:{role.value}"
 
 
-def accounted_graph_role_model_policies(
+def accounted_graph_role_model_policies(  # noqa: PLR0913 - route dependencies are explicit.
     *,
     endpoints: tuple[GraphModelEndpoint, ...],
     audit: GraphModelAudit,
@@ -373,12 +571,29 @@ def accounted_graph_role_model_policies(
     record_event: GraphEventRecorder | None = None,
     redact_reply: Callable[[str], str] | None = None,
     sanitize_reply: Callable[[str], str] | None = None,
+    enable_native_tools: bool = True,
+    flag_objective: bool = True,
+    allowed_tools: Sequence[str] | None = None,
+    role_endpoints: Mapping[str, tuple[GraphModelEndpoint, ...]] | None = None,
+    expose_direct_tools: bool = False,
+    role_allowed_tools: Mapping[str | GraphAgentRole, Sequence[str]] | None = None,
+    allow_oast: bool = False,
+    max_tool_calls_per_turn: int = 1,
 ) -> dict[str, AccountedGraphModelPortfolio]:
     """Build independent, role-addressable portfolios outside graph state."""
     if not endpoints:
         raise ValueError("graph role model policies require at least one endpoint")
+    clamped_max_calls = _clamp_max_tool_calls_per_turn(max_tool_calls_per_turn)
     policies: dict[str, AccountedGraphModelPortfolio] = {}
-    for policy_key, portfolio in graph_role_endpoint_portfolios(endpoints).items():
+    for policy_key, portfolio in graph_role_endpoint_portfolios(
+        endpoints,
+        role_endpoints=role_endpoints,
+    ).items():
+        effective_allowed_tools = _role_tools_for_policy_key(
+            policy_key,
+            role_allowed_tools=role_allowed_tools,
+            default_allowed_tools=allowed_tools,
+        )
         policies[policy_key] = AccountedGraphModelPortfolio(
             endpoints=portfolio,
             audit=audit,
@@ -387,6 +602,12 @@ def accounted_graph_role_model_policies(
             record_event=record_event,
             redact_reply=redact_reply,
             sanitize_reply=sanitize_reply,
+            enable_native_tools=enable_native_tools,
+            flag_objective=flag_objective,
+            allowed_tools=effective_allowed_tools,
+            expose_direct_tools=expose_direct_tools,
+            allow_oast=allow_oast,
+            max_tool_calls_per_turn=clamped_max_calls,
         )
     return policies
 
@@ -425,14 +646,26 @@ def authenticated_graph_reply_content(
 
 def graph_role_endpoint_portfolios(
     endpoints: tuple[GraphModelEndpoint, ...],
+    *,
+    role_endpoints: Mapping[str, tuple[GraphModelEndpoint, ...]] | None = None,
 ) -> dict[str, tuple[GraphModelEndpoint, ...]]:
     """Resolve deterministic credential-free endpoint order for every role."""
     if not endpoints:
         raise ValueError("graph role endpoint portfolios require at least one endpoint")
-    return {
-        graph_role_model_policy_key(role): _role_preferred_endpoints(endpoints, role=role)
-        for role in GraphAgentRole
-    }
+    if role_endpoints is None:
+        return {
+            graph_role_model_policy_key(role): _role_preferred_endpoints(endpoints, role=role)
+            for role in GraphAgentRole
+        }
+    resolved: dict[str, tuple[GraphModelEndpoint, ...]] = {}
+    for role in GraphAgentRole:
+        policy_key = graph_role_model_policy_key(role)
+        candidate = role_endpoints.get(policy_key)
+        if candidate:
+            resolved[policy_key] = tuple(candidate)
+        else:
+            resolved[policy_key] = _role_preferred_endpoints(endpoints, role=role)
+    return resolved
 
 
 def _role_preferred_endpoints(
@@ -453,6 +686,37 @@ def _role_preferred_endpoints(
     return endpoints[offset:] + endpoints[:offset]
 
 
+def _role_tools_for_policy_key(
+    policy_key: str,
+    *,
+    role_allowed_tools: Mapping[str | GraphAgentRole, Sequence[str]] | None,
+    default_allowed_tools: Sequence[str] | None,
+) -> Sequence[str] | None:
+    if role_allowed_tools is None:
+        return default_allowed_tools
+    if policy_key in role_allowed_tools:
+        return role_allowed_tools[policy_key]
+    for role in GraphAgentRole:
+        if graph_role_model_policy_key(role) == policy_key:
+            if role.value in role_allowed_tools:
+                return role_allowed_tools[role.value]
+            if role in role_allowed_tools:
+                return role_allowed_tools[role]
+            break
+    return default_allowed_tools
+
+
+def _route_identity_key(route: ResolvedModelRoute) -> tuple[object, ...]:
+    return (
+        route.selected_tier,
+        route.ordinal,
+        route.provider,
+        route.model,
+        route.base_url,
+        route.reasoning_effort,
+    )
+
+
 def select_graph_model(
     settings: AIWebAgentSettings,
 ) -> tuple[object, ResolvedModelRoute]:
@@ -462,14 +726,52 @@ def select_graph_model(
 
 def select_graph_model_portfolio(
     settings: AIWebAgentSettings,
+    *,
+    tier: ModelTier | None = None,
+    role: GraphAgentRole | str | None = None,
 ) -> tuple[GraphModelEndpoint, ...]:
     registry = load_model_registry(settings.model_config)
-    routes = resolve_model_routes(
-        registry,
-        profile_name=settings.model_profile,
-        tier=settings.model_tier,
-    )
-    ready = ready_model_routes(routes)
+    if tier is None and role is None:
+        routes = resolve_model_routes(
+            registry,
+            profile_name=settings.model_profile,
+            tier=settings.model_tier,
+        )
+        ready = ready_model_routes(routes)
+    else:
+        if tier is not None:
+            effective_tier: ModelTier = tier
+        else:
+            profile = registry.profiles.get(settings.model_profile)
+            if profile is None:
+                # Delegate to resolve_model_routes for the exact ValueError message.
+                resolve_model_routes(
+                    registry,
+                    profile_name=settings.model_profile,
+                    tier=settings.model_tier,
+                )
+                raise AssertionError("unreachable")
+            role_name = role.value if isinstance(role, GraphAgentRole) else role
+            effective_tier = resolve_role_tier(
+                profile,
+                role_name,
+                default_tier=settings.model_tier,
+            )
+        ready = resolve_ready_routes_for_tier(
+            registry,
+            profile_name=settings.model_profile,
+            tier=effective_tier,
+            fallback_tier=settings.model_tier,
+        )
+        routes = (
+            ready
+            if ready
+            else resolve_model_routes(
+                registry,
+                profile_name=settings.model_profile,
+                tier=effective_tier,
+            )
+        )
     if not ready:
         missing = sorted(
             {
@@ -504,6 +806,29 @@ def select_graph_model_portfolio(
         )
         for route in ready
     )
+
+
+def select_graph_role_model_portfolios(
+    settings: AIWebAgentSettings,
+) -> dict[str, tuple[GraphModelEndpoint, ...]]:
+    """Resolve per-role tiered portfolios while preserving single-tier rotation."""
+    resolved = {
+        role: select_graph_model_portfolio(settings, role=role)
+        for role in GraphAgentRole
+    }
+    distinct_route_tuples = {
+        tuple(_route_identity_key(endpoint.route) for endpoint in endpoints)
+        for endpoints in resolved.values()
+    }
+    if len(distinct_route_tuples) == 1:
+        return {
+            graph_role_model_policy_key(role): _role_preferred_endpoints(endpoints, role=role)
+            for role, endpoints in resolved.items()
+        }
+    return {
+        graph_role_model_policy_key(role): endpoints
+        for role, endpoints in resolved.items()
+    }
 
 
 def graph_route_instructions(
@@ -545,7 +870,8 @@ def graph_route_instructions(
             "refreshes it when required, validates every redirect, and redacts authentication "
             "material before evidence reaches the model. Never provide Authorization, Cookie, "
             "proxy-auth, API-key, or other authentication headers. No external-code or "
-            "persistent-process execution lane is available in this mode. " + completion_contract
+            "persistent-process execution lane is available in this mode. You may invoke "
+            "allowed typed tools directly or via execute. " + completion_contract
         )
     return (
         "Available execute tools are http_request, run_probe, validate_poc, "
@@ -570,7 +896,8 @@ def graph_route_instructions(
         "and provenance. Plain reflection is not XSS confirmation; XSS requires dom_execution "
         "browser evidence. "
         "run_command/run_python output and persistent process output may guide work "
-        "but cannot by themselves invent target facts. " + completion_contract
+        "but cannot by themselves invent target facts. You may invoke allowed typed "
+        "tools directly or via execute. " + completion_contract
     )
 
 
@@ -579,7 +906,10 @@ def _complete_model(
     *,
     messages: list[dict[str, str]],
     route: ResolvedModelRoute,
+    tools: Sequence[Mapping[str, Any]] | None = None,
+    tool_choice: str | Mapping[str, Any] | None = None,
 ) -> ModelReply:
+    allow_tools = bool(tools) and client_supports_native_tools(client)
     complete = getattr(client, "complete", None)
     if callable(complete):
         chat_messages = [
@@ -589,15 +919,55 @@ def _complete_model(
             )
             for message in messages
         ]
-        reply = complete(messages=chat_messages, route=route)
+        kwargs: dict[str, Any] = {"messages": chat_messages, "route": route}
+        if allow_tools and callable_accepts_kwarg(complete, "tools"):
+            kwargs["tools"] = tools
+            if tool_choice is not None and callable_accepts_kwarg(complete, "tool_choice"):
+                kwargs["tool_choice"] = tool_choice
+        reply = complete(**kwargs)
     else:
         chat = getattr(client, "chat", None)
         if not callable(chat):
             raise TypeError("model client must define complete(...) or chat(...)")
-        reply = chat(messages)
+        chat_kwargs: dict[str, Any] = {}
+        if allow_tools and callable_accepts_kwarg(chat, "tools"):
+            chat_kwargs["tools"] = tools
+            if tool_choice is not None and callable_accepts_kwarg(chat, "tool_choice"):
+                chat_kwargs["tool_choice"] = tool_choice
+        reply = chat(messages, **chat_kwargs)
     if not isinstance(reply, ModelReply):
         raise TypeError("model client must return ModelReply")
     return reply
+
+
+def _clamp_max_tool_calls_per_turn(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("max_tool_calls_per_turn must be an integer")
+    return max(1, min(value, 8))
+
+
+def _reply_protocol_contents(
+    reply: ModelReply,
+    *,
+    max_tool_calls: int = 1,
+) -> tuple[str, ...]:
+    """Normalize up to ``max_tool_calls`` native tool calls, or fall back to ``reply.content``."""
+    limit = _clamp_max_tool_calls_per_turn(max_tool_calls)
+    if reply.tool_calls:
+        return tuple(
+            json.dumps(
+                tool_call_to_graph_action_dict(tool_call),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            for tool_call in reply.tool_calls[:limit]
+        )
+    return (reply.content,)
+
+
+def _reply_protocol_content(reply: ModelReply) -> str:
+    """Prefer native ``reply.tool_calls[0]`` and fall back to ``reply.content``."""
+    return _reply_protocol_contents(reply, max_tool_calls=1)[0]
 
 
 def _require_accountable_reply(
@@ -656,4 +1026,5 @@ __all__ = [
     "graph_route_instructions",
     "select_graph_model",
     "select_graph_model_portfolio",
+    "select_graph_role_model_portfolios",
 ]

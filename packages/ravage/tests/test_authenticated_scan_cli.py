@@ -39,11 +39,11 @@ def _cookie(name: str, value: str) -> Cookie:
     )
 
 
-def _write_brief(path: Path) -> None:
+def _write_brief(path: Path, *, no_destructive_actions: bool = True) -> None:
     payload = {
         "engagement_id": "11111111-1111-4111-8111-111111111111",
         "scope": {"in_scope": [_TARGET_URL], "out_of_scope": []},
-        "roe": {"max_rps": 10},
+        "roe": {"max_rps": 10, "no_destructive_actions": no_destructive_actions},
         "objectives": ["web_application_assessment"],
         "budget": {"max_cost_usd": 1.0, "max_runtime_min": 5},
         "authentication": {
@@ -136,7 +136,7 @@ def test_scan_reuses_selected_authenticated_session_without_leaking_secret(
 ) -> None:
     brief = tmp_path / "brief.yaml"
     run_dir = tmp_path / "run"
-    _write_brief(brief)
+    _write_brief(brief, no_destructive_actions=False)
     secret = "FLAG{configured-service-token-must-not-leak}"
     response_cookie = "FLAG{runtime-session-cookie-must-not-leak}"
     unrelated_token = "opaque-runtime-token-material"
@@ -269,7 +269,7 @@ def test_scan_with_only_anonymous_probes_does_not_authenticate(
 ) -> None:
     brief = tmp_path / "brief.yaml"
     run_dir = tmp_path / "run"
-    _write_brief(brief)
+    _write_brief(brief, no_destructive_actions=False)
     monkeypatch.delenv("RAVAGE_SCAN_SERVICE_TOKEN", raising=False)
     seen_sessions: list[object] = []
 

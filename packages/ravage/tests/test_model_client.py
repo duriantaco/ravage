@@ -84,7 +84,13 @@ def test_native_anthropic_client_posts_messages_payload(
             "payload": {
                 "model": "claude-haiku-4-5-20251001",
                 "max_tokens": 256,
-                "system": "system one\n\nsystem two",
+                "system": [
+                    {
+                        "type": "text",
+                        "text": "system one\n\nsystem two",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
                 "messages": [
                     {"role": "user", "content": "first user"},
                     {"role": "user", "content": "second user"},

@@ -110,7 +110,7 @@ def test_low_noise_policy_blocks_opaque_command_before_runtime(tmp_path: Path) -
     assert controller.snapshot().blocked_count == 1
 
 
-def test_low_noise_policy_blocks_browser_probe_before_subprocess(
+def test_low_noise_policy_passes_metering_reference_to_dom_execution_and_blocks_unmetered_external_probe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -119,14 +119,67 @@ def test_low_noise_policy_blocks_browser_probe_before_subprocess(
         target_url="http://127.0.0.1/",
         config=TrafficPolicyConfig.low_noise(max_physical_requests=10),
     )
-    monkeypatch.setattr(
-        "ravage.agent_core.action_executor.subprocess.run",
-        lambda *_args, **_kwargs: pytest.fail("browser subprocess must not start"),
-    )
+    captured: list[dict[str, object]] = []
+
+    def fake_run(*_args: object, **kwargs: object) -> argparse.Namespace:
+        payload = json.loads(str(kwargs["input"]))
+        captured.append(payload)
+        return argparse.Namespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "status": "ok",
+                    "ok": True,
+                    "text": json.dumps(
+                        {
+                            "probe": "dom_execution",
+                            "ok": True,
+                            "summary": "metered",
+                            "findings": [],
+                            "requests": [],
+                            "errors": [],
+                            "http_request_count": 0,
+                            "http_request_count_status": "exact",
+                        }
+                    ),
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr("ravage.agent_core.action_executor.subprocess.run", fake_run)
     audit = AuditStore(tmp_path / "audit.db")
     try:
-        outcome = execute_action(
+        dom_outcome = execute_action(
             {"action": "run_probe", "probe": "dom_execution"},
+            target_url="http://127.0.0.1/",
+            runtime=_TrackingRuntime(),
+            state=AgentState(),
+            workspace=AgentWorkspace.open(tmp_path / "workspace"),
+            audit=audit,
+            engagement_id=uuid4(),
+            repeat_count=1,
+            max_observation_chars=10_000,
+            max_transcript_chars=80_000,
+            traffic_policy=controller,
+        )
+        assert dom_outcome.ok is True
+        assert len(captured) == 1
+        assert isinstance(captured[0]["traffic_policy_reference"], dict)
+        assert controller.snapshot().unmetered_action_count == 0
+        assert controller.snapshot().blocked_count == 0
+
+        # Non-metered external-process probes remain blocked before subprocess launch in low_noise mode.
+        monkeypatch.setattr(
+            "ravage.agent_core.action_executor.probe_requires_external_process",
+            lambda name: name == "unmetered_external_tool",
+        )
+        monkeypatch.setattr(
+            "ravage.agent_core.action_executor.subprocess.run",
+            lambda *_args, **_kwargs: pytest.fail("unmetered external subprocess must not start"),
+        )
+        blocked_outcome = execute_action(
+            {"action": "run_probe", "probe": "unmetered_external_tool"},
             target_url="http://127.0.0.1/",
             runtime=_TrackingRuntime(),
             state=AgentState(),
@@ -141,7 +194,7 @@ def test_low_noise_policy_blocks_browser_probe_before_subprocess(
     finally:
         audit.close()
 
-    assert outcome.outcome == "blocked"
+    assert blocked_outcome.outcome == "blocked"
     assert controller.snapshot().blocked_count == 1
 
 
@@ -303,3 +356,35 @@ def test_resume_rejects_missing_workspace_policy_ledger(tmp_path: Path) -> None:
             target_url="http://127.0.0.1/",
             roe_max_rps=5,
         )
+
+
+@pytest.mark.parametrize("action", [
+    {"action": "run_probe", "probe": "command_boundary"},
+    {"action": "run_probe", "probe": "unclassified_probe"},
+    {"action": "validate_poc", "steps": [{"method": "GET", "path": "/example"}]},
+    {"action": "run_command", "command": "true"},
+])
+def test_restricted_observe_action_stops_before_runtime(
+    tmp_path: Path, action: dict[str, object]
+) -> None:
+    runtime = _TrackingRuntime()
+    workspace = AgentWorkspace.open(tmp_path / "workspace")
+    controller = _open_run_traffic_policy(
+        workspace=workspace, target_url="http://127.0.0.1/",
+        settings=AIWebAgentSettings(), roe_max_rps=5, no_destructive_actions=True,
+    )
+    audit = AuditStore(tmp_path / "audit.db")
+    try:
+        result = execute_action(
+            action, target_url="http://127.0.0.1/", runtime=runtime,
+            state=AgentState(), workspace=workspace, audit=audit,
+            engagement_id=uuid4(), repeat_count=1, max_observation_chars=1000,
+            max_transcript_chars=5000, traffic_policy=controller,
+        )
+    finally:
+        audit.close()
+    assert result.outcome == "blocked"
+    assert "no_destructive_actions" in result.observation
+    assert runtime.command_calls == 0
+    assert controller.snapshot().physical_request_count == 0
+    assert controller.snapshot().blocked_count == 1

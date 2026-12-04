@@ -222,6 +222,17 @@ class SourceCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceRoute:
+    method: str
+    route: str
+    framework: str
+    route_binding: str
+    relative_file: str
+    start_line: int
+    end_line: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SourceMap:
     source_digest: str
     candidate_digest: str
@@ -237,6 +248,7 @@ class SourceMap:
     directories_scanned: int
     directory_entries_scanned: int
     excluded_directories: int
+    routes: tuple[SourceRoute, ...] = ()
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -444,6 +456,7 @@ def _analyze_source_snapshots(
     excluded_directories: int,
 ) -> SourceMap:
     candidates: list[SourceCandidate] = []
+    routes: set[SourceRoute] = set()
     files_parsed = 0
     parse_failures = 0
     routes_discovered = 0
@@ -463,7 +476,26 @@ def _analyze_source_snapshots(
         handlers, skipped_patterns = _route_handlers(tree)
         routes_discovered += len(handlers)
         route_patterns_skipped += skipped_patterns
+        safe_relative_file = _candidate_safe_relative_file(snapshot.relative_file)
         for handler in handlers:
+            if safe_relative_file and type(handler.function.lineno) is int and handler.function.lineno >= 1:
+                raw_end = handler.function.end_lineno
+                end_line = (
+                    raw_end
+                    if type(raw_end) is int and raw_end >= handler.function.lineno
+                    else None
+                )
+                routes.add(
+                    SourceRoute(
+                        method=handler.method,
+                        route=handler.route,
+                        framework=handler.framework,
+                        route_binding=handler.route_binding,
+                        relative_file=snapshot.relative_file,
+                        start_line=handler.function.lineno,
+                        end_line=end_line,
+                    )
+                )
             handler_candidates, handler_skipped = _handler_candidates(
                 handler,
                 relative_file=snapshot.relative_file,
@@ -475,6 +507,7 @@ def _analyze_source_snapshots(
 
     unique = {candidate.candidate_id: candidate for candidate in candidates}
     ordered = tuple(sorted(unique.values(), key=_candidate_sort_key))
+    ordered_routes = tuple(sorted(routes, key=_route_sort_key))
     return SourceMap(
         source_digest=_source_digest(snapshots),
         candidate_digest=_candidate_digest(ordered),
@@ -490,6 +523,7 @@ def _analyze_source_snapshots(
         directories_scanned=directories_scanned,
         directory_entries_scanned=directory_entries_scanned,
         excluded_directories=excluded_directories,
+        routes=ordered_routes,
     )
 
 
@@ -2112,6 +2146,18 @@ def _candidate_sort_key(candidate: SourceCandidate) -> tuple[object, ...]:
     )
 
 
+def _route_sort_key(route: SourceRoute) -> tuple[object, ...]:
+    return (
+        route.relative_file,
+        route.start_line,
+        route.end_line if route.end_line is not None else 0,
+        route.route,
+        route.method,
+        route.framework,
+        route.route_binding,
+    )
+
+
 def _candidate_safe_relative_file(value: str) -> bool:
     if not value or len(value) > 240 or "\\" in value:
         return False
@@ -2178,6 +2224,7 @@ __all__ = [
     "SourceLimitError",
     "SourceMap",
     "SourceRootError",
+    "SourceRoute",
     "analyze_source_root",
     "analyze_source_snapshots",
 ]

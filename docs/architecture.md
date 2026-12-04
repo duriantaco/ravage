@@ -108,14 +108,36 @@ both -> typed observations -> proof gate -> durable audit and terminal outcome
 - `packages/schemas`: shared schema package published as `ravage-schemas`,
   imported as `pentest_schemas`.
 - `packages/agents/*`: early specialist-agent scaffolds outside the active workspace.
-- `packages/mcp_servers/*`: unimplemented MCP scaffolds outside the active workspace;
-  these packages do not provide external-tool servers.
 - `ravage xben`: XBEN runner used for controlled benchmark execution.
 
 The console command is `ravage`, implemented by
 `packages/ravage/src/ravage/__main__.py`.
 The repository root is a virtual UV workspace. Only `ravage` and
 `ravage-schemas` are installable workspace distributions.
+
+### Runtime Boundaries: Primary Production vs. Staged Contracts
+
+- **Primary production runtime:** `ravage attack` executes the `ai_agent.py`
+  base loop and, when `--autonomous-route --autonomous-route-engine agent-graph`
+  is enabled, dispatches through the unified graph orchestrator in
+  `ravage.agent_core.autonomous_graph.entrypoint` (`run_autonomous_graph_route`
+  and `run_base_then_autonomous_graph_route`). Authorized remote unauthenticated
+  low-noise/HTTP-only graph routes execute via
+  `autonomous_graph.remote_production.run_remote_http_graph_route`, while local,
+  managed-identity, and process-capable observe routes execute via
+  `autonomous_graph.production.run_autonomous_graph_route`. Deterministic DAST
+  runs through `ravage scan`.
+- **Staged / experimental control-plane contracts:** `packages/ravage/src/ravage/control_plane/`
+  contains tested, policy-neutral contracts for future multi-tenant control-plane
+  and runner-service isolation (tenant/org/actor identity, canonical command
+  authorization, Ed25519 receipt attestation, replay registries, authenticated
+  runner wire envelopes, and `InProcessRunnerEngine`). These modules are not yet
+  invoked by the single-operator CLI runtime; see
+  `packages/ravage/src/ravage/control_plane/README.md`.
+- **Legacy benchmark harness helper:** `ravage.local_agent` retains shared
+  lightweight HTTP exchange utilities (`HttpExchange`, `UrllibHttpClient`) and
+  the deprecated `run_local_sqli_agent` helper for unit/benchmark compatibility;
+  it is not a production assessment engine.
 
 ## Entry Points
 
@@ -335,7 +357,12 @@ its lock can be migrated once: Ravage creates an observe ledger and marks it
 `lower_bound` before new target traffic. A legacy low-noise resume without its
 ledger remains rejected.
 
-The optional agent graph remains available after the full base. Its
+The optional agent graph remains available after the full base through the
+unified dispatcher in `autonomous_graph/entrypoint.py`: authorized remote
+unauthenticated low-noise/HTTP-only routes execute via
+`remote_production.run_remote_http_graph_route` (without constructing Docker or
+process runtimes), while managed-identity and observe-mode process-capable
+routes execute via `production.run_autonomous_graph_route`. Its
 `--operational-profile low-noise` adds graph-specific scheduling constraints,
 while the whole-run traffic controller remains the authoritative physical count
 and cap across both phases.

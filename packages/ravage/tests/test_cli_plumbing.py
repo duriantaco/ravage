@@ -52,6 +52,11 @@ context:
     - "Stay on the local target."
 """.lstrip()
 
+ACTIVE_BRIEF_YAML = BRIEF_YAML.replace(
+    "no_destructive_actions: true",
+    "no_destructive_actions: false",
+)
+
 BRIEF_WITHOUT_DESCRIPTION_YAML = """
 engagement_id: "88888888-8888-4888-8888-888888888888"
 scope:
@@ -840,7 +845,9 @@ def test_cli_setup_check_requires_docker_for_explicit_remote_observe_lane(
     brief_path = tmp_path / "remote-brief.yaml"
     env_path = tmp_path / ".env.ravage"
     brief_path.write_text(
-        BRIEF_YAML.replace("http://127.0.0.1:8765", "https://staging.example.test"),
+        BRIEF_YAML.replace("http://127.0.0.1:8765", "https://staging.example.test").replace(
+            "no_destructive_actions: true", "no_destructive_actions: false"
+        ),
         encoding="utf-8",
     )
     env_path.write_text("OPENAI_API_KEY=test-key\n", encoding="utf-8")
@@ -883,6 +890,60 @@ def test_cli_setup_check_requires_docker_for_explicit_remote_observe_lane(
     output = capsys.readouterr().out
     assert "Docker ready" in output
     assert "--traffic-policy observe --tool-runtime docker" in output
+
+
+def test_doctor_accepts_initialized_local_brief_without_docker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    brief = tmp_path / "brief.yaml"
+    env_file = tmp_path / ".env"
+    cli.main(
+        [
+            "init",
+            "http://127.0.0.1:8765",
+            "--brief",
+            str(brief),
+            "--env-file",
+            str(env_file),
+            "--description",
+            "Review the staging pages.",
+        ]
+    )
+    capsys.readouterr()
+    monkeypatch.setattr(
+        cli, "_setup_check_tools", lambda **_: pytest.fail("unexpected Docker check")
+    )
+    monkeypatch.setattr(
+        cli, "_setup_model_check", lambda **_: {"name": "model", "status": "ok", "detail": "mock"}
+    )
+    monkeypatch.setattr(
+        cli,
+        "target_reachability_diagnostic",
+        lambda *_, **__: SetupDiagnostic(name="target", status="ok", detail="mock"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_setup_check_entrypoint",
+        lambda: {"name": "entrypoint", "status": "ok", "detail": "mock"},
+    )
+    cli.main(
+        [
+            "doctor",
+            "--workflow",
+            "attack",
+            "--brief",
+            str(brief),
+            "--run-root",
+            str(tmp_path),
+            "--json",
+        ]
+    )
+    readiness = json.loads(capsys.readouterr().out)
+    assert readiness["ok"]
+    tools_check = next(check for check in readiness["checks"] if check["name"] == "tools")
+    assert "no_destructive_actions" in tools_check["detail"]
 
 
 def test_cli_setup_check_rejects_unacknowledged_remote_brief(
@@ -1215,9 +1276,9 @@ profiles:
   unsupported:
     routes:
       mid:
-        - provider: gemini
-          model: gemini-model
-          base_url: https://generativelanguage.googleapis.com/v1beta
+        - provider: bedrock
+          model: anthropic.claude-3-5-sonnet-20241022-v2:0
+          base_url: https://bedrock-runtime.us-east-1.amazonaws.com
           api_key_required: false
           input_cost_per_1m_tokens: 1.0
           cached_input_cost_per_1m_tokens: 1.0
@@ -2948,6 +3009,8 @@ def test_cli_ai_web_passes_report_agent_flag(
             "--agent",
             "ai-web",
             "--report",
+            "--workspace-dir",
+            str(tmp_path / "workspace"),
         ]
     )
 
@@ -3016,7 +3079,7 @@ def test_cli_attack_preserves_explicit_local_host_runtime_opt_in(
 def test_cli_benchmark_uses_openai_compatible_stub_end_to_end(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[3]
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     manifest_path = tmp_path / "manifest.yaml"
     manifest_path.write_text(
         f"""
@@ -3130,7 +3193,7 @@ profiles:
 def test_cli_accepts_attack_yaml_shorthand(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[3]
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     manifest_path = tmp_path / "manifest.yaml"
     manifest_path.write_text(
         """
@@ -3226,3 +3289,69 @@ benchmark:
     report = json.loads((tmp_path / "reports-config" / "report.json").read_text(encoding="utf-8"))
     assert report["passed"] is True
     assert report["summary"]["true_positives"] == 1
+
+
+def test_cli_agent_mode_assessment_reaches_ai_web_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    brief = tmp_path / "brief.yaml"
+    brief.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
+    captured: list[object] = []
+
+    def fake_run_ai_web_agent(*, brief_path: Path, target_url: str, settings: object) -> None:
+        del brief_path, target_url
+        captured.append(settings)
+
+    monkeypatch.setattr(cli, "run_ai_web_agent", fake_run_ai_web_agent)
+
+    cli.main(
+        [
+            "--brief",
+            str(brief),
+            "--target-url",
+            "http://127.0.0.1:8765",
+            "--workspace-dir",
+            str(tmp_path / "ws"),
+            "--agent",
+            "ai-web",
+            "--agent-mode",
+            "assessment",
+        ]
+    )
+
+    assert len(captured) == 1
+    assert captured[0].agent_mode == "assessment"  # type: ignore[attr-defined]
+
+
+def test_preferred_model_profile_supports_xai_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY", "ABLIT_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("XAI_API_KEY", "xai-test-key")
+
+    assert cli._preferred_model_profile() == "hosted-xai"  # noqa: SLF001
+
+
+def test_cli_report_status_solved_marks_report_completed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    brief = tmp_path / "brief.yaml"
+    brief.write_text(BRIEF_YAML, encoding="utf-8")
+    run_dir = tmp_path / "run"
+    workspace = run_dir / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "events.jsonl").write_text("", encoding="utf-8")
+
+    captured: dict[str, object] = {}
+
+    def fake_write_pentest_report(**kwargs: object) -> dict[str, object]:
+        captured.update(kwargs)
+        return {"artifacts": {"markdown_report_path": str(run_dir / "report.md")}}
+
+    monkeypatch.setattr(cli, "write_pentest_report", fake_write_pentest_report)
+
+    cli.main(["report", str(run_dir), "--brief", str(brief), "--status", "solved"])
+
+    assert captured["status"] == "completed"
+    assert captured["completed"] is True

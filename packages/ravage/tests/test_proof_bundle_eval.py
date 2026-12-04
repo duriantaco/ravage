@@ -336,8 +336,8 @@ def test_callback_cannot_override_a_failed_fixture_control() -> None:
         ("duplicate-step", "proof step IDs must be nonempty and unique"),
         ("duplicate-control", "proof control IDs must be nonempty and unique"),
         ("missing-control-step", "control 'baseline-control' refers to an unknown proof step"),
-        ("missing-source-step", "provenance refers to an unknown proof step"),
-        ("missing-observed-step", "provenance refers to an unknown proof step"),
+        ("missing-source-step", "source_step_id references unknown step"),
+        ("missing-observed-step", "observed_step_id references unknown step"),
     ],
 )
 def test_evaluation_rejects_inconsistent_proof_references(mutation: str, error: str) -> None:

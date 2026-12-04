@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import posixpath
+import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlparse, urlunparse
@@ -11,6 +12,8 @@ if TYPE_CHECKING:
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 HTTP_SCHEMES = {"http", "https"}
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_IPV4_CIDR_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}$")
 MAX_IPV4_PARTS = 4
 TWO_PART_IPV4 = 2
 THREE_PART_IPV4 = 3
@@ -200,13 +203,47 @@ def _assert_url_in_scope(url: str, *, scope: Scope, prefix: str) -> None:
 
 
 def _scope_entry_allows_url(scope_entry: str, candidate_url: str) -> bool:
-    entry = urlparse(scope_entry)
     candidate = urlparse(candidate_url)
-    if entry.scheme not in HTTP_SCHEMES or candidate.scheme not in HTTP_SCHEMES:
+    if candidate.scheme not in HTTP_SCHEMES or candidate.hostname is None:
         return False
-    if entry.hostname is None or candidate.hostname is None:
+    candidate_host = candidate.hostname.rstrip(".").lower()
+
+    stripped = scope_entry.strip()
+    if not stripped:
         return False
-    if _origin(scope_entry) != _origin(candidate_url):
+
+    if "://" not in stripped:
+        cidr: ipaddress.IPv4Network | ipaddress.IPv6Network | None = (
+            _parse_ipv4_cidr(stripped) or _parse_ipv6_cidr(stripped)
+        )
+        if cidr is not None:
+            return _host_in_cidr(candidate_host, cidr)
+        base_domain = _parse_wildcard_domain(stripped)
+        if base_domain is not None:
+            return _host_matches_wildcard_domain(candidate_host, base_domain)
+        return False
+
+    entry = urlparse(stripped)
+    if entry.scheme not in HTTP_SCHEMES or entry.hostname is None:
+        return False
+    entry_host = entry.hostname.lower()
+
+    if "*" in entry_host:
+        base_domain = _parse_wildcard_domain(entry_host)
+        if base_domain is None:
+            return False
+        if entry.scheme.lower() != candidate.scheme.lower():
+            return False
+        try:
+            entry_port = entry.port or _default_port(entry.scheme)
+            candidate_port = candidate.port or _default_port(candidate.scheme)
+        except ValueError:
+            return False
+        if entry_port != candidate_port:
+            return False
+        if not _host_matches_wildcard_domain(candidate_host, base_domain):
+            return False
+    elif _origin(stripped) != _origin(candidate_url):
         return False
 
     entry_path = _normalize_path(entry.path)
@@ -215,6 +252,83 @@ def _scope_entry_allows_url(scope_entry: str, candidate_url: str) -> bool:
         return True
     scoped_path = entry_path.rstrip("/")
     return candidate_path == scoped_path or candidate_path.startswith(f"{scoped_path}/")
+
+
+def _parse_ipv4_cidr(entry: str) -> ipaddress.IPv4Network | None:
+    if not _IPV4_CIDR_RE.fullmatch(entry):
+        return None
+    try:
+        network = ipaddress.IPv4Network(entry, strict=False)
+    except ValueError:
+        return None
+    if network.prefixlen == 0:
+        return None
+    return network
+
+
+def _host_in_ipv4_cidr(candidate_host: str, network: ipaddress.IPv4Network) -> bool:
+    candidate_ip = _parse_ip_host(candidate_host)
+    if candidate_ip is None:
+        return False
+    if isinstance(candidate_ip, ipaddress.IPv6Address):
+        if candidate_ip.ipv4_mapped is None:
+            return False
+        candidate_ip = candidate_ip.ipv4_mapped
+    return candidate_ip in network
+
+
+def _parse_ipv6_cidr(entry: str) -> ipaddress.IPv6Network | None:
+    if ":" not in entry or "/" not in entry:
+        return None
+    try:
+        network = ipaddress.IPv6Network(entry, strict=False)
+    except ValueError:
+        return None
+    if network.prefixlen == 0:
+        return None
+    return network
+
+
+def _host_in_cidr(
+    candidate_host: str,
+    network: ipaddress.IPv4Network | ipaddress.IPv6Network,
+) -> bool:
+    if isinstance(network, ipaddress.IPv4Network):
+        return _host_in_ipv4_cidr(candidate_host, network)
+    candidate_ip = _parse_ip_host(candidate_host)
+    if candidate_ip is None:
+        return False
+    if isinstance(candidate_ip, ipaddress.IPv4Address):
+        return ipaddress.IPv6Address(f"::ffff:{candidate_ip}") in network
+    return candidate_ip in network
+
+
+def _parse_wildcard_domain(entry: str) -> str | None:
+    lowered = entry.lower()
+    if not lowered.startswith("*.") or "*" in lowered[2:]:
+        return None
+    base_domain = lowered[2:]
+    if not base_domain or base_domain.endswith("."):
+        return None
+    labels = base_domain.split(".")
+    if len(labels) < TWO_PART_IPV4:
+        return None
+    if any(_DNS_LABEL_RE.fullmatch(label) is None for label in labels):
+        return None
+    return base_domain
+
+
+def _host_matches_wildcard_domain(candidate_host: str, base_domain: str) -> bool:
+    if not candidate_host or _parse_ip_host(candidate_host) is not None:
+        return False
+    suffix = f".{base_domain}"
+    if not candidate_host.endswith(suffix):
+        return False
+    prefix = candidate_host[: -len(suffix)]
+    if not prefix:
+        return False
+    labels = prefix.split(".")
+    return all(_DNS_LABEL_RE.fullmatch(label) is not None for label in labels)
 
 
 def _normalize_path(path: str) -> str:

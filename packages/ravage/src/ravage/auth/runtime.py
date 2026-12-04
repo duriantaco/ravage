@@ -2,31 +2,37 @@
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 from contextlib import suppress
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.cookiejar import Cookie
 from pathlib import Path
 from typing import TYPE_CHECKING, Never, Self, SupportsIndex
 
+from ravage.traffic.policy import TrafficPolicyMode
 from ravage.web_core.http_probe import ProbeNetworkContext, ProbeResponse, ProbeSession
 
 from .configured import (
     ConfiguredAuthenticationError,
+    InteractiveAuthOptions,
     assert_secure_configured_auth_transport,
     identity_profile_from_config,
 )
 from .redaction import AuthArtifactRedactor
 from .secrets import SecretResolutionError, SecretResolver, SecretSnapshotResolver, SecretValue
 from .sessions import (
+    DEFAULT_HEALTH_CHECK_TTL_SECONDS,
     AuthenticationError,
     SessionHandle,
     SessionManager,
     SessionRequestPolicy,
+    response_signals_session_expiry,
 )
 
+ENV_AUTH_HEALTH_TTL_SECONDS = "RAVAGE_AUTH_HEALTH_TTL_SECONDS"
 _AUTH_COOKIE_NAME_TOKENS = frozenset(
     {"auth", "credential", "jwt", "login", "session", "sid", "token"}
 )
@@ -374,6 +380,8 @@ class ManagedAttackAuthentication:
                     return response
                 policy = SessionRequestPolicy()
                 if response.status != 401:
+                    if response_signals_session_expiry(response):
+                        self.__manager.invalidate_health_cache(self.__handle)
                     return response
                 if not policy.permits_replay(method, response.status):
                     self.__manager.invalidate(self.__handle)
@@ -391,6 +399,8 @@ class ManagedAttackAuthentication:
                 self._register_probe_session_secrets(session)
                 if retried.status == 401:
                     self.__manager.invalidate(self.__handle)
+                elif response_signals_session_expiry(retried):
+                    self.__manager.invalidate_health_cache(self.__handle)
                 return retried
         except ConfiguredAuthenticationError:
             raise
@@ -555,6 +565,24 @@ class ManagedAttackAuthentication:
             session.cookies.clear()
 
     def _register_probe_session_secrets(self, session: ProbeSession) -> None:
+        for name, value in session.default_headers.items():
+            if str(name).casefold() not in self.__protected_header_names:
+                continue
+            raw_value = str(value or "").strip()
+            if not raw_value:
+                continue
+            token_candidates = [raw_value]
+            if " " in raw_value:
+                scheme, _, token_part = raw_value.partition(" ")
+                if scheme and token_part.strip():
+                    token_candidates.append(token_part.strip())
+            for candidate in token_candidates:
+                if len(candidate) >= 8:
+                    self.__redactor.register_secret_values(
+                        (SecretValue(candidate),),
+                        context_free=(len(candidate) >= 12),
+                        url_segment=True,
+                    )
         for cookie in session.cookies:
             if not isinstance(cookie, Cookie) or not isinstance(cookie.value, str):
                 continue
@@ -604,6 +632,9 @@ def build_authenticated_attack_runtime(  # noqa: PLR0913 - explicit public build
     traffic_policy: TrafficPolicyController | None = None,
     traffic_policy_reference: dict[str, object] | None = None,
     network_context: ProbeNetworkContext | None = None,
+    health_check_ttl_seconds: float | None = None,
+    interactive_options: InteractiveAuthOptions | None = None,
+    traffic_lane: str = "probe",
 ) -> ManagedAttackAuthentication:
     """Build and authenticate one attack identity without mutating secret sources."""
     assert_secure_configured_auth_transport(
@@ -611,7 +642,23 @@ def build_authenticated_attack_runtime(  # noqa: PLR0913 - explicit public build
         target_url=target_url,
         alias=identity,
     )
-    profile = identity_profile_from_config(config, identity)
+    redactor = (
+        interactive_options.redactor
+        if interactive_options is not None and interactive_options.redactor is not None
+        else AuthArtifactRedactor()
+    )
+    effective_interactive_options: InteractiveAuthOptions
+    if interactive_options is None:
+        effective_interactive_options = InteractiveAuthOptions(redactor=redactor)
+    elif interactive_options.redactor is None:
+        effective_interactive_options = replace(interactive_options, redactor=redactor)
+    else:
+        effective_interactive_options = interactive_options
+    profile = identity_profile_from_config(
+        config,
+        identity,
+        interactive_options=effective_interactive_options,
+    )
     resolved_secrets: dict[SecretRef, SecretValue] = {}
     for reference in profile.secrets.values():
         if reference in resolved_secrets:
@@ -632,15 +679,21 @@ def build_authenticated_attack_runtime(  # noqa: PLR0913 - explicit public build
         network_context=network_context,
         traffic_policy=traffic_policy,
         traffic_policy_reference=traffic_policy_reference,
+        traffic_lane=traffic_lane,
     )
-    redactor = AuthArtifactRedactor()
     redactor.register_named_secret_values(
         {name: resolved_secrets[reference] for name, reference in profile.secrets.items()}
+    )
+    effective_ttl = _resolve_health_check_ttl_seconds(
+        explicit_ttl=health_check_ttl_seconds,
+        profile_ttl=profile.health_check_ttl_seconds,
+        traffic_policy=base_session.traffic_policy,
     )
     manager = SessionManager(
         base_session,
         (profile,),
         secret_resolver=SecretSnapshotResolver(resolved_secrets),
+        health_check_ttl_seconds=effective_ttl,
     )
     try:
         handle = manager.acquire(identity)
@@ -656,6 +709,33 @@ def build_authenticated_attack_runtime(  # noqa: PLR0913 - explicit public build
             manager.close()
         message = "managed authentication initialization failed"
         raise AuthenticationError(message) from None
+
+
+def _resolve_health_check_ttl_seconds(
+    *,
+    explicit_ttl: float | None,
+    profile_ttl: float | None,
+    traffic_policy: TrafficPolicyController | None,
+) -> float:
+    if explicit_ttl is not None:
+        return explicit_ttl
+    if profile_ttl is not None:
+        return profile_ttl
+    env_raw = os.environ.get(ENV_AUTH_HEALTH_TTL_SECONDS, "").strip()
+    if env_raw:
+        try:
+            return float(env_raw)
+        except ValueError as exc:
+            message = f"{ENV_AUTH_HEALTH_TTL_SECONDS} must be a non-negative number"
+            raise ValueError(message) from exc
+    policy_config = getattr(traffic_policy, "config", None)
+    if (
+        policy_config is not None
+        and getattr(policy_config, "mode", None) is TrafficPolicyMode.ENFORCE
+        and getattr(policy_config, "max_rps", None) is not None
+    ):
+        return DEFAULT_HEALTH_CHECK_TTL_SECONDS
+    return 0.0
 
 
 def _cookie_is_auth_material(cookie: Cookie) -> bool:

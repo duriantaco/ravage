@@ -48,13 +48,11 @@ ravage-schemas = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ravage"]
-force-include = { "src/orchestrator.py" = "orchestrator.py" }
 
 [tool.hatch.build.targets.sdist]
 include = [
     "hatch_build.py",
     "src/ravage",
-    "src/orchestrator.py",
     "LICENSE",
     "README.md",
     "pyproject.toml",

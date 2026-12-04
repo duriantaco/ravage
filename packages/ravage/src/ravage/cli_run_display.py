@@ -325,6 +325,7 @@ class RunDisplay:
             "tool_run_python",
             "tool_run_probe",
             "tool_validate_poc",
+            "tool_oast_callback",
         }:
             self._tool_finished(kind, payload)
             return
@@ -426,6 +427,7 @@ class RunDisplay:
             "tool_run_python",
             "tool_run_probe",
             "tool_validate_poc",
+            "tool_oast_callback",
         }:
             summary = _object(payload.get("display_summary"))
             action_id = str(payload.get("action_id") or "").strip()
@@ -1670,13 +1672,18 @@ def _tool_label(
     *,
     probe: str = "",
 ) -> str:
-    del payload, result
+    del result
     if kind == "tool_run_python":
         return "Python helper finished"
     if kind == "tool_validate_poc":
         return "PoC validation finished"
     if kind == "tool_run_probe":
         return f"Probe {probe} finished" if probe else "Probe finished"
+    if kind == "tool_oast_callback":
+        operation = _safe_identifier(payload.get("operation"))
+        if operation in {"allocate", "poll"}:
+            return f"OAST {operation} finished"
+        return "OAST callback finished"
     return "Command finished"
 
 
@@ -1690,6 +1697,15 @@ def _tool_details(
     exit_code = _resolved_tool_exit_code(payload, result)
     if exit_code is not None:
         details.append(f"exit={exit_code}")
+    operation = _safe_identifier(payload.get("operation"))
+    if operation == "allocate":
+        protocol = _safe_identifier(payload.get("protocol"))
+        if protocol in {"http", "dns"}:
+            details.append(f"protocol={protocol}")
+    elif operation == "poll":
+        hit_count = payload.get("hit_count")
+        if isinstance(hit_count, int) and not isinstance(hit_count, bool) and hit_count >= 0:
+            details.append(_count(hit_count, "hit"))
     findings = result.get("findings")
     if isinstance(findings, list):
         noun = "candidate signal" if probe_result else "finding"
@@ -2112,6 +2128,7 @@ def _proof_source_label(value: object) -> str:
         "tool_run_probe": "probe evidence",
         "tool_run_python": "Python evidence",
         "tool_validate_poc": "PoC validation evidence",
+        "tool_oast_callback": "OAST callback evidence",
     }.get(source, "target evidence")
 
 

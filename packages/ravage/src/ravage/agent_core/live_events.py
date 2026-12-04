@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from html import unescape
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlparse
 
 from ravage.agent_core.source_context import SOURCE_CONTEXT_ACTION
+from ravage.agent_core.tool_schemas import OAST_CALLBACK_ACTION
 from ravage.traffic.redaction import REDACTED, redact_headers, redact_text, sanitize_url
 
 MASK = "••••"
@@ -90,6 +92,8 @@ def describe_action(action: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0911
             "detail": _clip(operation),
             "params": {"operation": operation},
         }
+    if kind == OAST_CALLBACK_ACTION:
+        return _describe_oast_callback(action)
     if kind == "http_request":
         step = _describe_http_step(action)
         method = str(step.get("method") or "GET")
@@ -131,7 +135,72 @@ def describe_action(action: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0911
             "detail": _safe_error_text(action.get("error"), max_chars=_MAX_DETAIL_CHARS),
             "params": {},
         }
+    if kind == "skipped_duplicate":
+        probe = str(action.get("skipped_probe") or action.get("probe") or "").strip()
+        return {
+            "summary": f"Skip duplicate probe {probe}".strip(),
+            "detail": _clip(str(action.get("reason") or "")),
+            "params": {"skipped_probe": probe},
+        }
     return {"summary": kind or "action", "detail": "", "params": {}}
+
+
+def _describe_oast_callback(action: dict[str, Any]) -> dict[str, Any]:
+    operation = str(action.get("operation") or "").strip().lower()
+    if operation == "allocate":
+        protocol = str(action.get("protocol") or "http").strip().lower()
+        safe_protocol = protocol if protocol in {"http", "dns"} else "http"
+        safe_label = _safe_oast_metadata(action.get("label"), max_chars=64)
+        safe_purpose = _safe_oast_metadata(action.get("purpose"), max_chars=120)
+        params: dict[str, Any] = {
+            "operation": "allocate",
+            "protocol": safe_protocol,
+        }
+        if safe_label:
+            params["label"] = safe_label
+        if safe_purpose:
+            params["purpose"] = safe_purpose
+        detail = _clip(" ".join(part for part in (safe_protocol, safe_label) if part))
+        return {
+            "summary": "OAST allocate",
+            "detail": detail,
+            "params": params,
+        }
+    if operation == "poll":
+        all_tokens = action.get("all_tokens") is True
+        has_token = bool(str(action.get("token") or "").strip())
+        params = {"operation": "poll"}
+        if all_tokens:
+            params["all_tokens"] = True
+        if has_token:
+            params["token"] = MASK
+        timeout = action.get("timeout_seconds")
+        if (
+            isinstance(timeout, (int, float))
+            and not isinstance(timeout, bool)
+            and math.isfinite(float(timeout))
+        ):
+            params["timeout_seconds"] = timeout
+        detail = "all tokens" if all_tokens else (f"token={MASK}" if has_token else "")
+        return {
+            "summary": "OAST poll",
+            "detail": _clip(detail),
+            "params": params,
+        }
+    safe_operation = _safe_oast_metadata(operation, max_chars=48) or "callback"
+    return {
+        "summary": "OAST callback",
+        "detail": _clip(safe_operation),
+        "params": {"operation": safe_operation},
+    }
+
+
+def _safe_oast_metadata(value: object, *, max_chars: int) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    masked = mask_command_string(raw)
+    return _safe_error_text(masked, max_chars=max_chars)
 
 
 def _describe_validate_poc(action: dict[str, Any]) -> dict[str, Any]:

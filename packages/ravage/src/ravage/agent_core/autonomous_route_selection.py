@@ -57,6 +57,9 @@ def run_selected_autonomous_route(
         if planner_mode != InvestigationPlannerMode.LEGACY:
             message = "non-legacy planner mode requires the agent-graph autonomous route"
             raise ValueError(message)
+        if str(getattr(settings, "graph_entry_mode", "post-base")) == "direct":
+            message = "direct graph entry mode requires the agent-graph autonomous route"
+            raise ValueError(message)
         return run_base_then_autonomous_route(
             brief_path=brief_path,
             target_url=target_url,

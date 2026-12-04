@@ -23,6 +23,7 @@ def write_json_report_artifact(  # noqa: PLR0913
     termination_reason: str = "",
     markdown_report_path: Path | None = None,
     professional_report_path: Path | None = None,
+    source_root: Path | None = None,
 ) -> dict[str, Any]:
     """Persist the canonical redacted JSON report without running report-time agents."""
     report = build_pentest_report(
@@ -33,6 +34,7 @@ def write_json_report_artifact(  # noqa: PLR0913
         completed=completed,
         audit_db_path=audit_db_path,
         error=error,
+        source_root=source_root,
     )
     report["artifacts"] = {
         "json_report_path": str(output_path),

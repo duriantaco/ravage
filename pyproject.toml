@@ -5,8 +5,6 @@ members = [
     "packages/ravage",
     "packages/schemas",
 ]
-# These directories contain unimplemented scaffolds, not supported MCP servers.
-exclude = ["packages/mcp_servers/*"]
 
 [dependency-groups]
 dev = [

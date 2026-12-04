@@ -57,6 +57,15 @@ _CLOSE_THRESHOLD = 0.85
 _EXHAUSTED_THRESHOLD = 1.0
 
 
+def elapsed_wall_seconds(
+    state: GraphState,
+    *,
+    now_epoch: float | None = None,
+) -> float:
+    """Return active elapsed wall-clock seconds, preserving legacy snapshot compatibility."""
+    return state.elapsed_wall_seconds(now_epoch=now_epoch)
+
+
 def graph_budget_directive(
     state: GraphState,
     *,
@@ -74,7 +83,7 @@ def graph_budget_directive(
             state.limits.max_tool_calls,
         ),
         "wall_time": _fraction(
-            max(now - state.created_at_epoch, 0.0),
+            elapsed_wall_seconds(state, now_epoch=now),
             state.limits.max_wall_seconds,
         ),
     }
@@ -212,5 +221,6 @@ __all__ = [
     "GraphBudgetPhase",
     "GraphBudgetPhaseError",
     "authorize_budget_phase_action",
+    "elapsed_wall_seconds",
     "graph_budget_directive",
 ]

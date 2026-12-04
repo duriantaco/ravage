@@ -174,7 +174,16 @@ _XSS_HYPOTHESIS = "User-controlled input executes JavaScript in a browser contex
 _XSS_IMPACT = (
     "An attacker can execute JavaScript in an affected user's browser in the application origin."
 )
+_EXPOSURE_HYPOTHESIS = (
+    "A directly reachable endpoint exposes sensitive configuration, secret material, or a "
+    "protected proof without proper access control."
+)
+_EXPOSURE_IMPACT = (
+    "Direct HTTP access to the exposed endpoint discloses sensitive configuration, secrets, "
+    "or protected application data."
+)
 _REGISTERED_CONTRACT_STATUS = "registered"
+_INFORMATIONAL_CONTRACT_STATUS = "informational"
 _MISSING_CONTRACT_STATUS = "contract_missing"
 _MISSING_CONTRACT_EVIDENCE = "finding_contract"
 _UNKNOWN_FINDING_TYPE = "unclassified_probe_finding"
@@ -186,6 +195,54 @@ _UNKNOWN_HYPOTHESIS = (
 _UNKNOWN_IMPACT = (
     "The observation is retained for review, but impact is not established until a class-specific "
     "validator contract is registered and satisfied."
+)
+_INFORMATIONAL_HYPOTHESIS = (
+    "A native probe returned a non-finding precondition, workflow telemetry, or reconnaissance "
+    "observation."
+)
+_INFORMATIONAL_IMPACT = (
+    "This observation provides reconnaissance or precondition context rather than establishing "
+    "a vulnerability."
+)
+_INFORMATIONAL_OUTCOME_SUFFIXES = (
+    "_requires_authentication",
+    "_requires_auth",
+    "_no_finding",
+    "_exhausted",
+    "_skipped",
+    "_not_applicable",
+    "_unavailable",
+    "_precondition_unmet",
+)
+_INFORMATIONAL_TELEMETRY_TYPES = frozenset(
+    {
+        "auth_workflow_completed_signal",
+        "auth_workflow_progress_signal",
+        "auth_form_submission",
+        "captcha_form_state_required",
+        "captcha_form_state_replay",
+        "werkzeug_console_locked",
+        "werkzeug_pin_attempt",
+    }
+)
+_INFORMATIONAL_RECON_OBSERVATION_TYPES = frozenset(
+    {
+        "notable_response",
+        "xss_reflection_context",
+        "api_endpoint_behavior",
+        "openapi_route_signal",
+        "jwt_observed",
+        "canonical_host_header_signal",
+        "input_delta",
+        "form_input_delta",
+        "graphql_schema_mapped",
+        "graphql_field_suggestions",
+        "graphql_mutation_discovered",
+        "cms_plugin_version_signal",
+        "reflection_value_delta",
+        "reflection_value_timeout",
+        "direct_exposure_candidate",
+    }
 )
 _IDENTIFIER_EXTRA = frozenset("_")
 _REFERENCE_EXTRA = frozenset("-_:.")
@@ -481,6 +538,150 @@ _REGISTERED_CONTRACTS = (
         require_control=True,
     ),
     _contract(
+        "sql_union_primitive",
+        ("sqli_exploit",),
+        "sql_injection",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_SQL_HYPOTHESIS,
+        impact=_SQL_IMPACT,
+        request_keys=("replay", "target"),
+        response_keys=("response",),
+        indicator_keys=("columns", "marker_index", "payload"),
+    ),
+    _contract(
+        "sql_extracted_proof",
+        ("sqli_exploit",),
+        "sql_injection",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_SQL_HYPOTHESIS,
+        impact=_SQL_IMPACT,
+        request_keys=("replay", "target"),
+        response_keys=("response",),
+        indicator_keys=("proof", "proofs"),
+    ),
+    _contract(
+        "sql_union_extraction_summary",
+        ("sqli_exploit",),
+        "sql_injection",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_SQL_HYPOTHESIS,
+        impact=_SQL_IMPACT,
+        request_keys=("replay", "target"),
+        response_keys=("response",),
+        indicator_keys=("proofs", "extracted", "tables", "columns", "login_attempts"),
+    ),
+    _contract(
+        "sql_error_leak_primitive",
+        ("sqli_exploit",),
+        "sql_injection",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_SQL_HYPOTHESIS,
+        impact=_SQL_IMPACT,
+        request_keys=("replay", "target"),
+        response_keys=("response",),
+        indicator_keys=("leak", "payload"),
+    ),
+    _contract(
+        "sql_error_extraction_summary",
+        ("sqli_exploit",),
+        "sql_injection",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_SQL_HYPOTHESIS,
+        impact=_SQL_IMPACT,
+        request_keys=("replay", "target"),
+        response_keys=("response",),
+        indicator_keys=("proofs", "rows", "tables", "columns_by_table", "login_attempts"),
+    ),
+    _contract(
+        "sql_boolean_primitive",
+        ("sqli_exploit",),
+        "sql_injection",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_SQL_HYPOTHESIS,
+        impact=_SQL_IMPACT,
+        request_keys=("replay", "target"),
+        response_keys=("response",),
+        indicator_keys=("true_payload", "false_payload"),
+    ),
+    _contract(
+        "sql_boolean_extraction_summary",
+        ("sqli_exploit",),
+        "sql_injection",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_SQL_HYPOTHESIS,
+        impact=_SQL_IMPACT,
+        request_keys=("replay", "target"),
+        response_keys=("response",),
+        indicator_keys=("proofs", "extracted", "login_attempts", "auth_bypass_attempts"),
+    ),
+    _contract(
+        "sql_timing_primitive",
+        ("sqli_exploit",),
+        "sql_injection",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_SQL_HYPOTHESIS,
+        impact=_SQL_IMPACT,
+        request_keys=("replay", "target"),
+        response_keys=("response",),
+        indicator_keys=("delay_seconds", "dialect"),
+    ),
+    _contract(
+        "sql_timing_extraction_summary",
+        ("sqli_exploit",),
+        "sql_injection",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_SQL_HYPOTHESIS,
+        impact=_SQL_IMPACT,
+        request_keys=("replay", "target"),
+        response_keys=("response",),
+        indicator_keys=("proofs", "extracted", "login_attempts", "auth_bypass_attempts"),
+    ),
+    _contract(
+        "sql_union_scalar_leaks",
+        ("sqli_exploit",),
+        "sql_injection",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_SQL_HYPOTHESIS,
+        impact=_SQL_IMPACT,
+        request_keys=("replay", "target"),
+        response_keys=("response",),
+        indicator_keys=("values",),
+    ),
+    _contract(
+        "sql_scalar_leaks",
+        ("sqli_exploit",),
+        "sql_injection",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_SQL_HYPOTHESIS,
+        impact=_SQL_IMPACT,
+        request_keys=("replay", "target"),
+        response_keys=("response",),
+        indicator_keys=("values",),
+    ),
+    _contract(
+        "sql_schema_enumeration",
+        ("sqli_exploit",),
+        "sql_injection",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_SQL_HYPOTHESIS,
+        impact=_SQL_IMPACT,
+        request_keys=("replay", "target"),
+        response_keys=("response",),
+        indicator_keys=("tables",),
+    ),
+    _contract(
         "ssrf_boundary_signal",
         ("ssrf_boundary",),
         "ssrf",
@@ -559,6 +760,58 @@ _REGISTERED_CONTRACTS = (
         impact=_XXE_IMPACT,
         indicator_keys=("proofs",),
     ),
+    _contract(
+        "direct_exposure_secret",
+        ("direct_exposure",),
+        "information_disclosure",
+        OutcomeStage.VERIFIED_VULNERABILITY,
+        "High",
+        hypothesis=_EXPOSURE_HYPOTHESIS,
+        impact=_EXPOSURE_IMPACT,
+        request_keys=("replay", "url"),
+        response_keys=("response",),
+        indicator_keys=("matches",),
+        require_request=False,
+    ),
+    _contract(
+        "direct_exposure_proof",
+        ("direct_exposure",),
+        "information_disclosure",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_EXPOSURE_HYPOTHESIS,
+        impact=_EXPOSURE_IMPACT,
+        request_keys=("replay", "url"),
+        response_keys=("response",),
+        indicator_keys=("proofs",),
+        require_request=False,
+    ),
+    _contract(
+        "direct_exposure_listed_file_secret",
+        ("direct_exposure",),
+        "information_disclosure",
+        OutcomeStage.VERIFIED_VULNERABILITY,
+        "High",
+        hypothesis=_EXPOSURE_HYPOTHESIS,
+        impact=_EXPOSURE_IMPACT,
+        request_keys=("replay", "fetch_url", "url"),
+        response_keys=("response",),
+        indicator_keys=("matches",),
+        require_request=False,
+    ),
+    _contract(
+        "direct_exposure_listed_file_proof",
+        ("direct_exposure",),
+        "information_disclosure",
+        OutcomeStage.EXPLOIT_PRIMITIVE,
+        "High",
+        hypothesis=_EXPOSURE_HYPOTHESIS,
+        impact=_EXPOSURE_IMPACT,
+        request_keys=("replay", "fetch_url", "url"),
+        response_keys=("response",),
+        indicator_keys=("proofs",),
+        require_request=False,
+    ),
 )
 _CONTRACTS = _build_contract_registry(_REGISTERED_CONTRACTS)
 
@@ -585,6 +838,8 @@ def _unregistered_contract(
             impact=_UNKNOWN_IMPACT,
             request_keys=(
                 "replay",
+                "target",
+                "endpoint",
                 "request_template",
                 "request",
                 "true_replay",
@@ -592,6 +847,8 @@ def _unregistered_contract(
                 "replay_url",
                 "followup_url",
                 "final_url",
+                "endpoint_url",
+                "request_url",
             ),
             response_keys=(
                 "response",
@@ -622,6 +879,95 @@ def _unregistered_contract(
     )
 
 
+def is_informational_finding_type(finding_type: str) -> bool:
+    """Return True when a probe outcome type is a non-finding precondition or recon observation."""
+    normalized = str(finding_type or "").strip().lower()
+    if not normalized:
+        return False
+    if normalized in _INFORMATIONAL_TELEMETRY_TYPES:
+        return True
+    if normalized in _INFORMATIONAL_RECON_OBSERVATION_TYPES:
+        return True
+    return any(normalized.endswith(suffix) for suffix in _INFORMATIONAL_OUTCOME_SUFFIXES)
+
+
+def _is_precondition_or_telemetry_finding_type(finding_type: str) -> bool:
+    normalized = str(finding_type or "").strip().lower()
+    if not normalized:
+        return False
+    if normalized in _INFORMATIONAL_TELEMETRY_TYPES:
+        return True
+    return any(normalized.endswith(suffix) for suffix in _INFORMATIONAL_OUTCOME_SUFFIXES)
+
+
+def _informational_contract(
+    *,
+    probe: str,
+    finding_type: str,
+    finding: Mapping[str, object],
+) -> tuple[ProbeFindingContract, str]:
+    safe_probe = _safe_identifier(probe) or "unknown_probe"
+    safe_type = _safe_identifier(finding_type) or _UNKNOWN_FINDING_TYPE
+    explicit_class = _safe_identifier(finding.get("vuln_class"))
+    vuln_class = explicit_class or safe_probe or _UNKNOWN_VULN_CLASS
+    vuln_class_source = "finding" if explicit_class else "probe"
+    stage = (
+        OutcomeStage.NONE
+        if _is_precondition_or_telemetry_finding_type(safe_type)
+        else OutcomeStage.SUSPECTED_VULNERABILITY
+    )
+    return (
+        ProbeFindingContract(
+            finding_type=safe_type,
+            probes=(safe_probe,),
+            vuln_class=vuln_class,
+            stage=stage,
+            severity="Informational",
+            hypothesis=_INFORMATIONAL_HYPOTHESIS,
+            impact=_INFORMATIONAL_IMPACT,
+            request_keys=(
+                "replay",
+                "target",
+                "endpoint",
+                "request_template",
+                "request",
+                "true_replay",
+                "url",
+                "replay_url",
+                "followup_url",
+                "final_url",
+                "endpoint_url",
+                "request_url",
+            ),
+            response_keys=(
+                "response",
+                "true_response",
+                "second",
+                "first",
+                "preflight",
+                "evidence",
+            ),
+            indicator_keys=(
+                "signal",
+                "indicator",
+                "detail",
+                "matches",
+                "proofs",
+                "delta",
+                "expected",
+                "missing",
+                "authenticated",
+                "accepted",
+            ),
+            control_keys=("baseline_replay", "baseline", "control_response"),
+            require_request=False,
+            require_response=False,
+            promotion_kind="informational",
+        ),
+        vuln_class_source,
+    )
+
+
 def qualify_probe_findings(
     *,
     probe: str,
@@ -634,6 +980,12 @@ def qualify_probe_findings(
     raw_findings = payload.get("findings")
     if not isinstance(raw_findings, list):
         return ()
+    raw_requests = payload.get("requests")
+    probe_requests = tuple(
+        {str(key): value for key, value in item.items()}
+        for item in raw_requests
+        if isinstance(item, dict)
+    ) if isinstance(raw_requests, list) else ()
     qualified: list[QualifiedProbeFinding] = []
     for raw in raw_findings:
         if not isinstance(raw, dict):
@@ -643,7 +995,14 @@ def qualify_probe_findings(
         contract = _CONTRACTS.get(finding_type)
         contract_status = _REGISTERED_CONTRACT_STATUS
         vuln_class_source = "registry"
-        if contract is None or probe not in contract.probes:
+        if contract is None and is_informational_finding_type(finding_type):
+            contract, vuln_class_source = _informational_contract(
+                probe=probe,
+                finding_type=finding_type,
+                finding=finding,
+            )
+            contract_status = _INFORMATIONAL_CONTRACT_STATUS
+        elif contract is None or probe not in contract.probes:
             contract, vuln_class_source = _unregistered_contract(
                 probe=probe,
                 finding_type=finding_type,
@@ -657,12 +1016,13 @@ def qualify_probe_findings(
             target_url=target_url,
             contract_status=contract_status,
             vuln_class_source=vuln_class_source,
+            probe_requests=probe_requests,
         )
         qualified.append(item)
     return tuple(qualified)
 
 
-def _qualify_finding(  # noqa: C901, PLR0913
+def _qualify_finding(  # noqa: C901, PLR0912, PLR0913
     contract: ProbeFindingContract,
     *,
     probe: str,
@@ -670,9 +1030,13 @@ def _qualify_finding(  # noqa: C901, PLR0913
     target_url: str,
     contract_status: str = _REGISTERED_CONTRACT_STATUS,
     vuln_class_source: str = "registry",
+    probe_requests: Sequence[Mapping[str, object]] = (),
 ) -> QualifiedProbeFinding:
     request = _first_request(finding, contract.request_keys, target_url=target_url)
-    if not request and contract_status == _MISSING_CONTRACT_STATUS:
+    if not request and contract_status in {
+        _MISSING_CONTRACT_STATUS,
+        _INFORMATIONAL_CONTRACT_STATUS,
+    }:
         request = _unregistered_request_summary(finding, target_url=target_url)
     if contract.promotion_kind == "dom" and request:
         raw_request = finding.get("request_template")
@@ -690,6 +1054,13 @@ def _qualify_finding(  # noqa: C901, PLR0913
             else []
         )
     response = _first_response(finding, contract.response_keys, target_url=target_url)
+    if not response and probe_requests:
+        response = _matching_probe_response(
+            finding,
+            request=request,
+            probe_requests=probe_requests,
+            target_url=target_url,
+        )
     if not request and response and not contract.require_request:
         request = _request_from_response(response)
     endpoint = _endpoint(request=request, response=response, target_url=target_url)
@@ -699,23 +1070,59 @@ def _qualify_finding(  # noqa: C901, PLR0913
         for key in contract.control_keys
         if (summary := _control_summary(key, finding.get(key), target_url=target_url))
     )
+    if contract_status == _INFORMATIONAL_CONTRACT_STATUS:
+        return QualifiedProbeFinding(
+            contract=contract,
+            probe=probe,
+            finding_type=contract.finding_type,
+            endpoint=endpoint,
+            request=request,
+            response=response,
+            indicator=indicator,
+            controls=controls,
+            stage=contract.stage,
+            promotable=False,
+            missing_evidence=(),
+            contract_status=contract_status,
+            vuln_class_source=vuln_class_source,
+        )
     missing: list[str] = []
     if contract_status == _MISSING_CONTRACT_STATUS:
         missing.append(_MISSING_CONTRACT_EVIDENCE)
     if contract.require_request and not request:
         missing.append("request_template")
-    if contract.require_response and not response:
+    if contract.require_response and (
+        not response
+        or (
+            probe in {"sqli_exploit", "direct_exposure"}
+            and (response.get("error") is True or "status" not in response)
+        )
+        or (
+            contract.finding_type
+            in {"direct_exposure_secret", "direct_exposure_listed_file_secret"}
+            and not _is_http_2xx(response.get("status"))
+        )
+    ):
         missing.append("response_summary")
-    if not indicator:
+    if not indicator or (
+        contract.finding_type
+        in {"direct_exposure_secret", "direct_exposure_listed_file_secret"}
+        and not _has_substantive_direct_exposure_secret(finding)
+    ):
         missing.append("class_specific_indicator")
     if contract.require_control and not controls:
         missing.append("control_evidence")
-    if not str(endpoint.get("url") or ""):
+    endpoint_url = str(endpoint.get("url") or "")
+    if not endpoint_url:
         missing.append("endpoint_url")
+    elif not _url_matches_target_origin(endpoint_url, target_url):
+        missing.append("target_scope")
     if contract.finding_type == "ssti_fingerprint_signal" and not _evaluated_ssti(finding):
         missing.append("evaluated_expression")
     if contract.finding_type == "client_side_execution" and not _browser_execution(finding):
         missing.append("browser_execution")
+    if contract.finding_type == "sql_union_primitive" and not _valid_sql_union_primitive(finding):
+        missing.append("union_primitive_evidence")
     missing = list(dict.fromkeys(missing))
     promotable = not missing
     return QualifiedProbeFinding(
@@ -745,18 +1152,23 @@ def outcome_evidence_payload(  # noqa: PLR0913
     forced_stage: OutcomeStage | None = None,
 ) -> dict[str, object]:
     contract_missing = qualified.contract_status == _MISSING_CONTRACT_STATUS
-    stage = (
-        OutcomeStage.SUSPECTED_VULNERABILITY
-        if contract_missing
-        else forced_stage or qualified.stage
-    )
-    confirmed_finding = confirmed and not contract_missing
+    informational = qualified.contract_status == _INFORMATIONAL_CONTRACT_STATUS
+    if contract_missing:
+        stage = OutcomeStage.SUSPECTED_VULNERABILITY
+    elif informational:
+        stage = qualified.stage
+    else:
+        stage = forced_stage or qualified.stage
+    confirmed_finding = confirmed and not contract_missing and not informational
     missing_evidence = list(qualified.missing_evidence)
     if contract_missing and _MISSING_CONTRACT_EVIDENCE not in missing_evidence:
         missing_evidence.insert(0, _MISSING_CONTRACT_EVIDENCE)
-    evidence_kind = (
-        "native_probe_contract_missing" if contract_missing else "native_probe_validation"
-    )
+    if contract_missing:
+        evidence_kind = "native_probe_contract_missing"
+    elif informational:
+        evidence_kind = "native_probe_informational"
+    else:
+        evidence_kind = "native_probe_validation"
     provenance: dict[str, object] = {
         "evidence_kind": evidence_kind,
         "source_kind": "tool_run_probe",
@@ -787,7 +1199,11 @@ def outcome_evidence_payload(  # noqa: PLR0913
         "contract_status": qualified.contract_status,
         "vuln_class_source": qualified.vuln_class_source,
         "evidence_checks": {
-            "passed": 0 if stage is OutcomeStage.SUSPECTED_VULNERABILITY else 1,
+            "passed": (
+                0
+                if stage in {OutcomeStage.NONE, OutcomeStage.SUSPECTED_VULNERABILITY}
+                else 1
+            ),
             "required": 1,
         },
         "missing_evidence": missing_evidence,
@@ -934,6 +1350,8 @@ def summarize_run_outcome(
                 str(payload.get("vuln_class") or "")
                 for payload in evidence
                 if str(payload.get("vuln_class") or "")
+                and str(payload.get("contract_status") or "") != _INFORMATIONAL_CONTRACT_STATUS
+                and _outcome_stage(payload.get("stage")) is not OutcomeStage.NONE
             }
         )
     )
@@ -1055,6 +1473,21 @@ def _valid_outcome_event(  # noqa: C901, PLR0911, PLR0912
             or not _valid_missing_contract_provenance(payload)
         ):
             return False
+    elif contract_status == _INFORMATIONAL_CONTRACT_STATUS:
+        allowed_stages = (
+            {OutcomeStage.NONE}
+            if _is_precondition_or_telemetry_finding_type(finding_type)
+            else {OutcomeStage.NONE, OutcomeStage.SUSPECTED_VULNERABILITY}
+        )
+        if (
+            stage not in allowed_stages
+            or payload.get("confirmed_finding") is True
+            or not _safe_identifier(finding_type)
+            or not _safe_identifier(probe)
+            or not _safe_identifier(payload.get("vuln_class"))
+            or not _valid_informational_provenance(payload)
+        ):
+            return False
     elif contract_status == _REGISTERED_CONTRACT_STATUS:
         if contract is None or probe not in contract.probes:
             return False
@@ -1074,7 +1507,7 @@ def _valid_outcome_event(  # noqa: C901, PLR0911, PLR0912
     display = observation.get("display_summary")
     if not isinstance(display, dict) or display.get("probe") != probe:
         return False
-    if contract_status == _MISSING_CONTRACT_STATUS:
+    if contract_status in {_MISSING_CONTRACT_STATUS, _INFORMATIONAL_CONTRACT_STATUS}:
         finding_count = display.get("findings")
         return (
             isinstance(finding_count, int)
@@ -1090,6 +1523,19 @@ def _valid_missing_contract_provenance(payload: Mapping[str, object]) -> bool:
         return False
     return (
         provenance.get("evidence_kind") == "native_probe_contract_missing"
+        and provenance.get("source_kind") == "tool_run_probe"
+        and provenance.get("probe") == payload.get("probe")
+        and provenance.get("finding_type") == payload.get("finding_type")
+        and provenance.get("model_claims_used") is False
+    )
+
+
+def _valid_informational_provenance(payload: Mapping[str, object]) -> bool:
+    provenance = payload.get("provenance")
+    if not isinstance(provenance, dict):
+        return False
+    return (
+        provenance.get("evidence_kind") == "native_probe_informational"
         and provenance.get("source_kind") == "tool_run_probe"
         and provenance.get("probe") == payload.get("probe")
         and provenance.get("finding_type") == payload.get("finding_type")
@@ -1195,7 +1641,11 @@ def _public_evidence(payload: Mapping[str, object]) -> dict[str, object]:
     probe = _safe_identifier(payload.get("probe")) or "unknown_probe"
     vuln_class = _safe_identifier(payload.get("vuln_class")) or _UNKNOWN_VULN_CLASS
     contract_status = str(payload.get("contract_status") or _REGISTERED_CONTRACT_STATUS)
-    if contract_status not in {_REGISTERED_CONTRACT_STATUS, _MISSING_CONTRACT_STATUS}:
+    if contract_status not in {
+        _REGISTERED_CONTRACT_STATUS,
+        _INFORMATIONAL_CONTRACT_STATUS,
+        _MISSING_CONTRACT_STATUS,
+    }:
         contract_status = _MISSING_CONTRACT_STATUS
     return {
         "evidence_id": _safe_reference(payload.get("evidence_id")),
@@ -1344,22 +1794,39 @@ def _unregistered_request_summary(
     *,
     target_url: str,
 ) -> dict[str, object]:
-    form = finding.get("form")
-    if isinstance(form, dict):
-        raw_url = str(form.get("action") or form.get("url") or "").strip()
-        if raw_url:
-            return _request_summary(
-                {
-                    "method": form.get("method") or finding.get("method") or "GET",
-                    "url": raw_url,
-                    "payload_field": _input_name(finding),
-                },
-                target_url=target_url,
-            )
-    for key in ("url", "replay_url", "followup_url", "final_url"):
+    for container_key in ("form", "target", "endpoint"):
+        container = finding.get(container_key)
+        if not isinstance(container, dict):
+            continue
+        raw_url = str(container.get("action") or container.get("url") or "").strip()
+        if not raw_url:
+            continue
+        payload_field = (
+            container.get("payload_field")
+            or container.get("input")
+            or _input_name(finding)
+        )
+        candidate: dict[str, object] = {
+            "method": container.get("method") or finding.get("method") or "GET",
+            "url": raw_url,
+            "payload_field": payload_field,
+        }
+        if isinstance(container.get("required_fields"), list):
+            candidate["required_fields"] = container["required_fields"]
+        summary = _request_summary(candidate, target_url=target_url)
+        if summary:
+            return summary
+    for key in (
+        "url",
+        "replay_url",
+        "followup_url",
+        "final_url",
+        "endpoint_url",
+        "request_url",
+    ):
         raw_url = str(finding.get(key) or "").strip()
         if raw_url:
-            return _request_summary(
+            summary = _request_summary(
                 {
                     "method": finding.get("method") or "GET",
                     "url": raw_url,
@@ -1367,6 +1834,22 @@ def _unregistered_request_summary(
                 },
                 target_url=target_url,
             )
+            if summary:
+                return summary
+    response = finding.get("response")
+    if isinstance(response, dict):
+        raw_url = str(response.get("url") or response.get("final_url") or "").strip()
+        if raw_url:
+            summary = _request_summary(
+                {
+                    "method": response.get("method") or finding.get("method") or "GET",
+                    "url": raw_url,
+                    "payload_field": _input_name(finding),
+                },
+                target_url=target_url,
+            )
+            if summary:
+                return summary
     return _request_summary(
         {
             "method": finding.get("method") or "GET",
@@ -1406,7 +1889,9 @@ def _first_request(
 
 
 def _request_summary(value: Mapping[str, object], *, target_url: str) -> dict[str, object]:
-    raw_url = str(value.get("url") or "").strip()
+    raw_url = str(value.get("url") or value.get("action") or "").strip()
+    if not raw_url:
+        return {}
     url = _canonical_url(urljoin(target_url, raw_url))
     if not url:
         return {}
@@ -1422,13 +1907,26 @@ def _request_summary(value: Mapping[str, object], *, target_url: str) -> dict[st
     for name, _raw in query_pairs:
         _append_param(params, seen, name=name, location="query")
     location = _request_input_location(value, method=method)
-    affected_name = _safe_input_name(value.get("payload_field"))
+    affected_raw = value.get("payload_field")
+    if not affected_raw:
+        raw_input = value.get("input")
+        if isinstance(raw_input, dict):
+            affected_raw = raw_input.get("input") or raw_input.get("name")
+        else:
+            affected_raw = raw_input
+    affected_name = _safe_input_name(affected_raw)
     _append_param(
         params,
         seen,
         name=affected_name,
         location=location,
     )
+    raw_required = value.get("required_fields")
+    if isinstance(raw_required, list):
+        for field_name in raw_required[:32]:
+            clean_field = _safe_input_name(field_name)
+            if clean_field:
+                _append_param(params, seen, name=clean_field, location=location)
     _append_body_params(
         params,
         seen,
@@ -1626,13 +2124,117 @@ def _endpoint(
     target_url: str,
 ) -> dict[str, object]:
     url = str(request.get("url") or response.get("url") or response.get("final_url") or "")
-    canonical = _canonical_url(urljoin(target_url, url))
+    canonical = _canonical_url(urljoin(target_url, url)) if url else ""
     raw_params = request.get("params")
     return {
-        "method": str(request.get("method") or "GET").upper(),
+        "method": str(request.get("method") or response.get("method") or "GET").upper(),
         "url": canonical,
         "params": list(raw_params) if isinstance(raw_params, list) else [],
     }
+
+
+def _matching_probe_response(  # noqa: C901, PLR0912
+    finding: Mapping[str, object],
+    *,
+    request: Mapping[str, object],
+    probe_requests: Sequence[Mapping[str, object]],
+    target_url: str,
+) -> dict[str, object]:
+    if not probe_requests or not request:
+        return {}
+    request_url = str(request.get("url") or "")
+    request_method = str(request.get("method") or "GET").upper()
+    if not request_url or not _url_matches_target_origin(request_url, target_url):
+        return {}
+    finding_phase = str(finding.get("phase") or "").strip().lower()
+    finding_payload = str(finding.get("payload") or "").strip()
+    payload_prefix = finding_payload[:220] if finding_payload else ""
+
+    best_summary: dict[str, object] = {}
+    best_score = -1
+    for record in probe_requests:
+        summary = _response_summary(record, target_url=target_url)
+        if not summary or summary.get("error") is True or "status" not in summary:
+            continue
+        record_target = record.get("target")
+        record_target_url = ""
+        record_target_method = ""
+        if isinstance(record_target, dict):
+            raw_target_url = str(record_target.get("url") or "").strip()
+            if raw_target_url:
+                record_target_url = _canonical_url(urljoin(target_url, raw_target_url))
+            record_target_method = str(record_target.get("method") or "").upper()
+        summary_url = str(summary.get("url") or summary.get("final_url") or "")
+        summary_method = str(summary.get("method") or record_target_method or "GET").upper()
+        url_matches = (
+            (bool(record_target_url) and record_target_url == request_url)
+            or (bool(summary_url) and summary_url == request_url)
+        )
+        if not url_matches or summary_method != request_method:
+            continue
+        if summary_url and not _url_matches_target_origin(summary_url, target_url):
+            continue
+        record_phase = str(record.get("phase") or "").strip().lower()
+        if finding_phase and record_phase and record_phase != finding_phase:
+            continue
+        score = 1
+        if finding_phase and record_phase == finding_phase:
+            score += 2
+        record_payload = str(record.get("payload") or "").strip()
+        if payload_prefix and record_payload and (
+            record_payload == payload_prefix
+            or finding_payload.startswith(record_payload)
+            or record_payload.startswith(payload_prefix)
+        ):
+            score += 4
+        if score > best_score:
+            best_score = score
+            best_summary = summary
+    return best_summary
+
+
+def _valid_sql_union_primitive(finding: Mapping[str, object]) -> bool:
+    columns = finding.get("columns")
+    if not isinstance(columns, int) or isinstance(columns, bool) or columns < 1:
+        return False
+    return bool(str(finding.get("payload") or "").strip())
+
+
+def _is_http_2xx(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 200 <= value < 300
+
+
+def _has_substantive_direct_exposure_secret(finding: Mapping[str, object]) -> bool:
+    matches = finding.get("matches")
+    if not isinstance(matches, list):
+        return False
+    return any(
+        isinstance(item, str)
+        and bool(item.strip())
+        and not item.strip().lower().startswith("filesystem_path:")
+        for item in matches
+    )
+
+
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    default_port = 80 if scheme == "http" else 443
+    return (scheme, parsed.hostname.lower(), port if port is not None else default_port)
+
+
+def _url_matches_target_origin(url: str, target_url: str) -> bool:
+    target_origin = _url_origin(target_url)
+    if target_origin is None:
+        return True
+    candidate_origin = _url_origin(url)
+    return candidate_origin is not None and candidate_origin == target_origin
 
 
 def _indicator_summary(

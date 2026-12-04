@@ -1,14 +1,19 @@
 # ruff: noqa: BLE001, EM101, EM102, FBT001, PLR0913, SLF001, TRY003, TRY301
 from __future__ import annotations
 
+import base64
+import json
+import math
 import re
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Never, Self, SupportsIndex
+from urllib.parse import urlsplit
 
 from ravage.web_core.http_probe import ProbeResponse, ProbeSession
 
@@ -16,7 +21,158 @@ from .secrets import EnvironmentSecretResolver, SecretRef, SecretResolver, Secre
 
 _IDENTITY_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 _UNAUTHORIZED_STATUS = 401
+_FORBIDDEN_STATUS = 403
+_REDIRECT_STATUS_MIN = 300
+_REDIRECT_STATUS_MAX = 400
 _AUTOMATIC_REPLAY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+DEFAULT_HEALTH_CHECK_TTL_SECONDS = 30.0
+_JWT_EXPIRY_LEEWAY_SECONDS = 30.0
+_LOGIN_REDIRECT_MARKERS = (
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/sign_in",
+    "/log-in",
+    "/log_in",
+    "/sso",
+    "/oauth",
+    "/auth/login",
+    "login.php",
+    "login.jsp",
+    "login.aspx",
+)
+_SESSION_EXPIRY_BODY_MARKERS = (
+    "session expired",
+    "session has expired",
+    "session invalid",
+    "invalid session",
+    "token expired",
+    "token has expired",
+    "expired token",
+    "invalid token",
+    "jwt expired",
+    "not authenticated",
+    "unauthenticated",
+    "authentication required",
+    "login required",
+    "sign in required",
+    "please log in",
+    "please sign in",
+    "re-authenticate",
+    "reauthenticate",
+)
+_SESSION_EXPIRY_BODY_INSPECT_CHARS = 8192
+
+
+def _validated_health_ttl(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("health_check_ttl_seconds must be a finite non-negative number")
+    ttl = float(value)
+    if not math.isfinite(ttl) or ttl < 0.0:
+        raise ValueError("health_check_ttl_seconds must be a finite non-negative number")
+    return ttl
+
+
+def _iter_header_items(headers: object) -> Iterable[tuple[str, str]]:
+    if isinstance(headers, Mapping):
+        for key, value in headers.items():
+            yield str(key), str(value)
+        return
+    if isinstance(headers, Iterable) and not isinstance(headers, (str, bytes)):
+        for item in headers:
+            if isinstance(item, tuple) and len(item) == 2:
+                yield str(item[0]), str(item[1])
+
+
+def _location_signals_login_redirect(headers: object) -> bool:
+    location = next(
+        (value for key, value in _iter_header_items(headers) if key.casefold() == "location"),
+        "",
+    )
+    if not location:
+        return False
+    path = urlsplit(location).path.casefold()
+    return any(marker in path for marker in _LOGIN_REDIRECT_MARKERS)
+
+
+def response_signals_session_expiry(response: ProbeResponse) -> bool:
+    """Return True when a response indicates auth rejection or a login redirect."""
+    status = getattr(response, "status", None)
+    if status == _UNAUTHORIZED_STATUS:
+        return True
+    headers = getattr(response, "headers", None) or ()
+    if status == _FORBIDDEN_STATUS:
+        if any(
+            key.casefold() == "www-authenticate" and value.strip()
+            for key, value in _iter_header_items(headers)
+        ):
+            return True
+        if _location_signals_login_redirect(headers):
+            return True
+        body = getattr(response, "body", None)
+        if isinstance(body, str) and body:
+            sample = body[:_SESSION_EXPIRY_BODY_INSPECT_CHARS].casefold()
+            if any(marker in sample for marker in _SESSION_EXPIRY_BODY_MARKERS):
+                return True
+        return False
+    if status is not None and _REDIRECT_STATUS_MIN <= status < _REDIRECT_STATUS_MAX:
+        return _location_signals_login_redirect(headers)
+    return False
+
+
+def jwt_token_is_expired(
+    token: str,
+    *,
+    leeway_seconds: float = _JWT_EXPIRY_LEEWAY_SECONDS,
+    now: float | None = None,
+) -> bool:
+    """Inspect a JWT's ``exp`` claim locally without verifying signature."""
+    parts = token.strip().split(".")
+    if len(parts) != 3 or not parts[1]:
+        return False
+    payload_segment = parts[1]
+    padding = "=" * (-len(payload_segment) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(payload_segment + padding)
+        payload = json.loads(decoded.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    exp = payload.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return False
+    current_time = time.time() if now is None else now
+    return (current_time + leeway_seconds) >= float(exp)
+
+
+def _session_bearer_jwt_expired(
+    session: ProbeSession,
+    *,
+    token_header_name: str = "Authorization",
+    token_prefix: str = "Bearer",
+) -> bool:
+    default_headers = getattr(session, "default_headers", None)
+    if not isinstance(default_headers, Mapping):
+        return False
+    target_header = token_header_name.strip().casefold() or "authorization"
+    normalized_prefix = token_prefix.strip()
+    for name, value in default_headers.items():
+        if str(name).casefold() != target_header:
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        if normalized_prefix:
+            expected_prefix = f"{normalized_prefix} ".casefold()
+            if not text.casefold().startswith(expected_prefix):
+                continue
+            token = text[len(normalized_prefix) + 1 :].strip()
+        else:
+            token = text
+        if token and jwt_token_is_expired(token):
+            return True
+    return False
 
 
 class SessionError(RuntimeError):
@@ -138,6 +294,9 @@ class IdentityProfile:
         compare=False,
     )
     secrets: Mapping[str, SecretRef] = field(default_factory=dict)
+    health_check_ttl_seconds: float | None = None
+    token_header_name: str = "Authorization"
+    token_prefix: str = "Bearer"
 
     def __post_init__(self) -> None:
         if not _IDENTITY_NAME.fullmatch(self.name):
@@ -153,6 +312,12 @@ class IdentityProfile:
                 raise TypeError("identity secrets must contain SecretRef values")
             copied[name] = reference
         object.__setattr__(self, "secrets", MappingProxyType(copied))
+        if self.health_check_ttl_seconds is not None:
+            object.__setattr__(
+                self,
+                "health_check_ttl_seconds",
+                _validated_health_ttl(self.health_check_ttl_seconds),
+            )
 
     @property
     def requires_login(self) -> bool:
@@ -239,6 +404,7 @@ class _IdentitySlot:
     generation: int = 0
     lifecycle: SessionLifecycle = SessionLifecycle.NEW
     last_failure: str = ""
+    last_health_check_at: float | None = None
 
 
 class SessionManager:
@@ -252,7 +418,9 @@ class SessionManager:
 
     __slots__ = (
         "__base_session",
+        "__clock",
         "__closed",
+        "__health_check_ttl_seconds",
         "__manager_lock",
         "__manager_token",
         "__resolver",
@@ -265,6 +433,8 @@ class SessionManager:
         profiles: Iterable[IdentityProfile],
         *,
         secret_resolver: SecretResolver | None = None,
+        health_check_ttl_seconds: float = 0.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         slots: dict[str, _IdentitySlot] = {}
         for profile in profiles:
@@ -277,6 +447,8 @@ class SessionManager:
             raise ValueError("at least one identity profile is required")
         self.__base_session = base_session
         self.__resolver = secret_resolver or EnvironmentSecretResolver()
+        self.__health_check_ttl_seconds = _validated_health_ttl(health_check_ttl_seconds)
+        self.__clock = clock
         self.__slots_by_name = slots
         self.__manager_token = object()
         self.__manager_lock = threading.Lock()
@@ -285,6 +457,10 @@ class SessionManager:
     @property
     def identities(self) -> tuple[str, ...]:
         return tuple(self.__slots_by_name)
+
+    @property
+    def health_check_ttl_seconds(self) -> float:
+        return self.__health_check_ttl_seconds
 
     def acquire(self, identity: str, *, verify: bool = False) -> SessionHandle:
         slot = self._slot(identity)
@@ -334,6 +510,8 @@ class SessionManager:
                 timeout_seconds=timeout_seconds,
             )
             if response.status != _UNAUTHORIZED_STATUS:
+                if response_signals_session_expiry(response):
+                    slot.last_health_check_at = None
                 return response
             if not request_policy.permits_replay(method, response.status):
                 self.invalidate(handle)
@@ -348,9 +526,16 @@ class SessionManager:
             )
             if retried.status == _UNAUTHORIZED_STATUS:
                 self.invalidate(refreshed)
+            elif response_signals_session_expiry(retried):
+                slot.last_health_check_at = None
             return retried
 
-    def ensure_healthy(self, handle: SessionHandle) -> SessionHandle:
+    def ensure_healthy(
+        self,
+        handle: SessionHandle,
+        *,
+        force: bool = False,
+    ) -> SessionHandle:
         slot = self._slot_for_handle(handle)
         with slot.lock:
             self._require_open()
@@ -360,9 +545,21 @@ class SessionManager:
                 return self._handle_locked(slot)
             if slot.profile.health_check is None:
                 return self._handle_locked(slot)
+            if not force and self._health_cache_fresh_locked(slot, handle.session):
+                return self._handle_locked(slot)
             if self._is_healthy_locked(slot, handle.session):
                 return self._handle_locked(slot)
             return self._login_locked(slot)
+
+    def invalidate_health_cache(self, handle: SessionHandle) -> bool:
+        """Force the next ``ensure_healthy`` call to run an active check."""
+        slot = self._slot_for_handle(handle)
+        with slot.lock:
+            self._require_open()
+            if not self._matches_locked(slot, handle):
+                return False
+            slot.last_health_check_at = None
+            return True
 
     def relogin(self, handle: SessionHandle) -> SessionHandle:
         """Refresh once for the handle's generation, coalescing other callers."""
@@ -386,6 +583,7 @@ class SessionManager:
             slot.session = None
             slot.lifecycle = SessionLifecycle.INVALIDATED
             slot.last_failure = ""
+            slot.last_health_check_at = None
             return True
 
     def is_current(self, handle: SessionHandle) -> bool:
@@ -432,6 +630,7 @@ class SessionManager:
                 slot.session = None
                 slot.lifecycle = SessionLifecycle.CLOSED
                 slot.last_failure = ""
+                slot.last_health_check_at = None
 
     def __enter__(self) -> Self:
         with self.__manager_lock:
@@ -522,6 +721,7 @@ class SessionManager:
             slot.session = None
             slot.lifecycle = SessionLifecycle.FAILED
             slot.last_failure = "authentication_failed"
+            slot.last_health_check_at = None
             raise AuthenticationError(
                 f"authentication failed for identity {slot.profile.name!r}"
             ) from None
@@ -531,7 +731,30 @@ class SessionManager:
         slot.generation += 1
         slot.lifecycle = SessionLifecycle.READY
         slot.last_failure = ""
+        slot.last_health_check_at = self.__clock()
         return self._handle_locked(slot)
+
+    def _health_cache_fresh_locked(
+        self,
+        slot: _IdentitySlot,
+        session: ProbeSession,
+    ) -> bool:
+        ttl = (
+            slot.profile.health_check_ttl_seconds
+            if slot.profile.health_check_ttl_seconds is not None
+            else self.__health_check_ttl_seconds
+        )
+        if ttl <= 0.0 or slot.last_health_check_at is None:
+            return False
+        if _session_bearer_jwt_expired(
+            session,
+            token_header_name=slot.profile.token_header_name,
+            token_prefix=slot.profile.token_prefix,
+        ):
+            slot.last_health_check_at = None
+            return False
+        elapsed = self.__clock() - slot.last_health_check_at
+        return 0.0 <= elapsed < ttl
 
     def _is_healthy_locked(
         self,
@@ -545,10 +768,12 @@ class SessionManager:
             healthy = self._health_result(health_check(session))
         except Exception:
             slot.last_failure = "health_check_failed"
+            slot.last_health_check_at = None
             raise HealthCheckError(
                 f"health check failed for identity {slot.profile.name!r}"
             ) from None
         slot.last_failure = "" if healthy else "session_expired"
+        slot.last_health_check_at = self.__clock() if healthy else None
         return healthy
 
     @staticmethod

@@ -26,16 +26,22 @@ ravage tools check
 Run the agent:
 
 ```bash
-ravage attack examples/labs/ravage-perimeter-box/brief.yaml \
+ravage attack examples/labs/ravage-perimeter-box/brief.active.yaml \
   --model-profile hosted-openai \
   --model-tier low \
   --tool-runtime auto \
   --allow-paid-models
 ```
 
-The default brief is strict black-box: target URLs, rules, win condition, and
+`brief.active.yaml` is the strict black-box active lab brief
+(`roe.no_destructive_actions: false`) for active verification probes,
+state-changing requests, and differential replay. The default `brief.yaml` is
+the passive (`roe.no_destructive_actions: true`) variant for read-only surface
+discovery and passive checks (for example,
+`ravage scan examples/labs/ravage-perimeter-box/brief.yaml --probe surface_map`).
+In both black-box modes, the agent gets target URLs, rules, win condition, and
 live observations only. Do not provide `OPERATOR_NOTES.md`, source code,
-expected flag locations, or vulnerability classes to the agent in this mode.
+expected flag locations, or vulnerability classes to the agent in these modes.
 
 Use the assisted brief only when modeling a real client engagement where the
 rules of engagement provide the seed ops account:

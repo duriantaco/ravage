@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import re
 import sqlite3
 import subprocess
@@ -28,6 +29,7 @@ from ravage.live_dashboard_security import (
 from ravage.live_dashboard_view import (
     _activity,
     _agents,
+    _autonomous_graph_state,
     _collect_flags,
     _command_output,
     _command_request,
@@ -71,7 +73,13 @@ LOGO_PATH = (
     else _PACKAGE_RESOURCES_DIR / "assets" / "ravage_logo.png"
 )
 
+CONTROL_SIGNAL_FILENAME = "control-signal.json"
+CONTROL_SIGNAL_ACTIONS = frozenset({"pause", "resume", "cancel"})
+_MAX_CONTROL_BODY_BYTES = 4096
+
 __all__ = [
+    "CONTROL_SIGNAL_ACTIONS",
+    "CONTROL_SIGNAL_FILENAME",
     "CockpitServer",
     "DashboardSettings",
     "_StreamCursor",
@@ -82,6 +90,7 @@ __all__ = [
     "settings_from_run_dir",
     "start_cockpit",
     "teardown_active_run",
+    "write_control_signal",
 ]
 
 
@@ -134,6 +143,9 @@ class _DashboardPaths:
     working_state_path: Path
     terminal_dir: Path
     docker_log_path: Path | None
+    graph_state_path: Path
+    graph_events_path: Path
+    control_signal_path: Path
 
 
 @dataclass(frozen=True)
@@ -148,6 +160,9 @@ class _DashboardSources:
     terminal: list[dict[str, Any]]
     lab: dict[str, Any]
     docker: dict[str, Any]
+    graph_state: dict[str, Any]
+    graph_events: list[dict[str, Any]]
+    control_signal: dict[str, Any] | None
 
 
 @dataclass(frozen=True)
@@ -159,6 +174,7 @@ class _DashboardDerived:
     stage_flow: list[dict[str, str]]
     kill_chain: list[dict[str, Any]]
     viewer: dict[str, Any]
+    autonomous_graph: dict[str, Any]
 
 
 def _resolve_active(
@@ -226,6 +242,24 @@ def _dashboard_mode(manifest: RunManifest | None) -> str:
 
 def _dashboard_paths(settings: DashboardSettings) -> _DashboardPaths:
     workspace_dir = settings.workspace_dir
+    graph_dir = workspace_dir / "autonomous-route" / "agent-graph"
+    primary_graph_state = graph_dir / "graph-state.json"
+    graph_state_path = (
+        _first_existing(
+            primary_graph_state,
+            graph_dir / "remote-graph-state.json",
+            workspace_dir / "remote-graph-state.json",
+        )
+        or primary_graph_state
+    )
+    primary_graph_events = graph_dir / "graph-events.jsonl"
+    graph_events_path = (
+        _first_existing(
+            primary_graph_events,
+            graph_dir / "events.jsonl",
+        )
+        or primary_graph_events
+    )
     return _DashboardPaths(
         workspace_dir=workspace_dir,
         events_path=workspace_dir / "events.jsonl",
@@ -233,6 +267,9 @@ def _dashboard_paths(settings: DashboardSettings) -> _DashboardPaths:
         working_state_path=workspace_dir / "working_state.json",
         terminal_dir=workspace_dir / "terminal",
         docker_log_path=settings.docker_log_path or _derived_docker_log_path(settings),
+        graph_state_path=graph_state_path,
+        graph_events_path=graph_events_path,
+        control_signal_path=workspace_dir / CONTROL_SIGNAL_FILENAME,
     )
 
 
@@ -251,6 +288,9 @@ def _read_dashboard_sources(
     terminal = _read_terminal_sessions(paths.terminal_dir, limit=settings.max_terminal_events)
     lab = _read_lab_manifest(settings.lab_manifest_path)
     docker = _docker_runtime_state(settings=settings, lab=lab, docker_log_lines=docker_log_lines)
+    graph_state = _read_json_file(paths.graph_state_path)
+    graph_events = _read_jsonl(paths.graph_events_path, limit=settings.max_events)
+    control_signal = _read_control_signal(paths.control_signal_path)
     return _DashboardSources(
         events=events,
         transcript=transcript,
@@ -262,6 +302,9 @@ def _read_dashboard_sources(
         terminal=terminal,
         lab=lab,
         docker=docker,
+        graph_state=graph_state,
+        graph_events=graph_events,
+        control_signal=control_signal,
     )
 
 
@@ -288,6 +331,11 @@ def _derive_dashboard_state(
         manifest=manifest,
         mode=mode,
     )
+    autonomous_graph = _autonomous_graph_state(
+        sources.graph_state,
+        sources.graph_events,
+        control_signal=sources.control_signal,
+    )
     return _DashboardDerived(
         flags=flags,
         metrics=metrics,
@@ -296,6 +344,7 @@ def _derive_dashboard_state(
         stage_flow=stage_flow,
         kill_chain=kill_chain,
         viewer=viewer,
+        autonomous_graph=autonomous_graph,
     )
 
 
@@ -320,6 +369,12 @@ def _dashboard_payload(
         "warnings": _warnings(derived.metrics, derived.selection),
         "lab": sources.lab,
         "working_state": _mask_sensitive(sources.working_state),
+        "autonomous_graph": derived.autonomous_graph,
+        "control_signal": (
+            _object_dict(_mask_sensitive(sources.control_signal))
+            if sources.control_signal is not None
+            else None
+        ),
         "events": _masked_items(sources.events),
         "transcript": _masked_items(sources.transcript),
         "audit_rows": _masked_items(sources.audit_rows),
@@ -353,6 +408,9 @@ def _dashboard_path_payload(
         "events": str(paths.events_path),
         "transcript": str(paths.transcript_path),
         "working_state": str(paths.working_state_path),
+        "graph_state": str(paths.graph_state_path),
+        "graph_events": str(paths.graph_events_path),
+        "control_signal": str(paths.control_signal_path),
         "db": _optional_path_text(settings.db_path),
         "stdout": _optional_path_text(settings.stdout_path),
         "docker_log": _optional_path_text(paths.docker_log_path),
@@ -370,6 +428,9 @@ def _dashboard_exists_payload(
         "events": paths.events_path.exists(),
         "transcript": paths.transcript_path.exists(),
         "working_state": paths.working_state_path.exists(),
+        "graph_state": paths.graph_state_path.exists(),
+        "graph_events": paths.graph_events_path.exists(),
+        "control_signal": paths.control_signal_path.exists(),
         "terminal": paths.terminal_dir.exists(),
         "audit_db": _optional_path_exists(settings.db_path),
         "stdout": _optional_path_exists(settings.stdout_path),
@@ -570,6 +631,75 @@ def teardown_active_run(settings: DashboardSettings, run_id: str = "") -> dict[s
     return {"ok": True, "removed": removed, "run_id": manifest.run_id}
 
 
+def write_control_signal(
+    settings: DashboardSettings,
+    action: str,
+    *,
+    reason: str = "operator_requested",
+) -> dict[str, Any]:
+    """Atomically persist an operator HITL control signal to ``workspace_dir/control-signal.json``."""
+    normalized = action.strip().lower()
+    if normalized not in CONTROL_SIGNAL_ACTIONS:
+        msg = f"unsupported control action {action!r}; expected pause, resume, or cancel"
+        raise ValueError(msg)
+    resolved, manifest = _resolve_active(settings)
+    if manifest is None:
+        return {"ok": False, "error": "no active run to control"}
+    workspace_dir = resolved.workspace_dir
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+    clean_reason = " ".join(str(reason or "").split())[:200] or "operator_requested"
+    updated_at = datetime.now(UTC).isoformat()
+    payload = {
+        "action": normalized,
+        "updated_at": updated_at,
+        "reason": clean_reason,
+    }
+    signal_path = workspace_dir / CONTROL_SIGNAL_FILENAME
+    _atomic_write_private_json(signal_path, payload)
+    return {
+        "ok": True,
+        "action": normalized,
+        "updated_at": updated_at,
+        "reason": clean_reason,
+        "path": str(signal_path),
+        "run_id": manifest.run_id,
+    }
+
+
+def _atomic_write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
+    encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    temp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
+    os.replace(temp_path, path)
+
+
+def _read_control_signal(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    data = _read_json_file(path)
+    action = str(data.get("action") or "").strip().lower()
+    if action not in CONTROL_SIGNAL_ACTIONS:
+        return None
+    return {
+        "action": action,
+        "updated_at": str(data.get("updated_at") or ""),
+        "reason": str(data.get("reason") or ""),
+    }
+
+
 def settings_from_run_dir(
     run_dir: Path,
     *,
@@ -615,7 +745,7 @@ def _docker_runtime_state(
         "project_hint": project_hint,
         "available": bool(containers or docker_log_lines),
         "containers": containers,
-        "logs": docker_log_lines,
+        "logs": _masked_lines(docker_log_lines),
     }
 
 
@@ -795,11 +925,37 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             return
         if not self._authorized():
             return
+        control_action = _control_action(path)
+        if control_action is not None:
+            reason = self._read_optional_control_reason()
+            self._send_json(write_control_signal(self.settings, control_action, reason=reason))
+            return
         run_id = _teardown_run_id(path)
         if run_id is not None:
             self._send_json(teardown_active_run(self.settings, run_id))
             return
         self.send_error(HTTPStatus.NOT_FOUND)
+
+    def _read_optional_control_reason(self) -> str:
+        raw_length = self.headers.get("Content-Length")
+        if not raw_length:
+            return "operator_requested"
+        try:
+            length = int(raw_length)
+        except ValueError:
+            return "operator_requested"
+        if length <= 0 or length > _MAX_CONTROL_BODY_BYTES:
+            return "operator_requested"
+        try:
+            raw_body = self.rfile.read(length)
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return "operator_requested"
+        if isinstance(parsed, dict) and isinstance(parsed.get("reason"), str):
+            cleaned = " ".join(parsed["reason"].split())[:200]
+            if cleaned:
+                return cleaned
+        return "operator_requested"
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002, ARG002
         return
@@ -929,6 +1085,16 @@ def _handler(settings: DashboardSettings, access: CockpitAccess) -> type[BaseHTT
     return DashboardHandler
 
 
+def _control_action(path: str) -> str | None:
+    prefix = "/api/control/"
+    if not path.startswith(prefix):
+        return None
+    action = path.removeprefix(prefix)
+    if action in CONTROL_SIGNAL_ACTIONS:
+        return action
+    return None
+
+
 def _teardown_run_id(path: str) -> str | None:
     if path == "/api/teardown":
         return ""
@@ -965,8 +1131,12 @@ def _safe_static_path(root: Path, request_path: str) -> Path | None:
 def _read_jsonl(path: Path, *, limit: int) -> list[dict[str, Any]]:
     if not path.exists():
         return []
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return []
     rows: list[dict[str, Any]] = []
-    for raw_line in path.read_text(encoding="utf-8").splitlines()[-limit:]:
+    for raw_line in raw_text.splitlines()[-limit:]:
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -987,6 +1157,8 @@ def _read_json_file(path: Path) -> dict[str, Any]:
         return {}
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return {}
     except json.JSONDecodeError:
         return {"error": "malformed json", "path": str(path)}
     if isinstance(value, dict):

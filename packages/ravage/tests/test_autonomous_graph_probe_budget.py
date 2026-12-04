@@ -354,8 +354,8 @@ def test_graph_action_executor_promotes_trusted_dom_execution(
     events = [json.loads(line) for line in workspace.events_path.read_text().splitlines()]
     assert result.outcome == "finding_confirmed"
     assert sum(event["kind"] == "finding_confirmed" for event in events) == 1
-    assert policy.snapshot().unmetered_action_count == 1
-    assert policy.snapshot().accounting_status == "lower_bound"
+    assert policy.snapshot().unmetered_action_count == 0
+    assert policy.snapshot().accounting_status == "exact"
 
 
 def test_bounded_probe_subprocess_receives_shared_traffic_policy_reference(
@@ -393,7 +393,14 @@ def test_bounded_probe_subprocess_receives_shared_traffic_policy_reference(
 
 def test_enforced_policy_blocks_external_process_probe_before_subprocess(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # dom_execution is metered via the loopback browser proxy by default;
+    # treat it as unmetered here to exercise the ENFORCE guard for opaque subprocess probes.
+    monkeypatch.setattr(
+        "ravage.agent_core.action_executor._METERED_LOCAL_SUBPROCESS_PROBES",
+        frozenset(),
+    )
     policy = TrafficPolicyController.open(
         tmp_path / "traffic-policy.json",
         target_url=TARGET_URL,

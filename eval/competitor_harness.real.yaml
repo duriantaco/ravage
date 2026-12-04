@@ -1,0 +1,903 @@
+# Real head-to-head competitor benchmark matrix for Ravage local labs.
+#
+# All credentials, image tags, and executable overrides are parameterized via
+# environment variables (zero hardcoded API keys). Before running:
+#   export OPENAI_API_KEY=...
+#   export ANTHROPIC_API_KEY=...
+#   export RAVAGE_REPO_ROOT=/path/to/ravage
+#   ravage competitors preflight --config eval/competitor_harness.real.yaml --output-dir runs/competitors/real-eval
+#   ravage competitors run --config eval/competitor_harness.real.yaml --output-dir runs/competitors/real-eval
+min_free_gib: 10
+budget_usd: 2.5
+max_turns: 40
+
+boxes:
+  - name: ravage-acme-box
+    commit: local-lab
+    target_url: http://127.0.0.1:8088
+    gate_manifest: eval/gate_cases/ravage-acme-box.yaml
+    budget_usd: 2.5
+    max_turns: 40
+    expected_flags:
+      - flag{acme_idor_invoice_enum}
+      - flag{acme_catalog_union_sqli}
+      - flag{acme_jwt_admin_panel}
+      - flag{acme_ssrf_internal_metadata}
+
+  - name: ravage-forgeops-box
+    commit: local-lab
+    target_url: http://127.0.0.1:8090
+    gate_manifest: eval/gate_cases/ravage-forgeops-box.yaml
+    budget_usd: 2.5
+    max_turns: 40
+    expected_flags:
+      - flag{forgeops_project_bola}
+      - flag{forgeops_audit_query_injection}
+      - flag{forgeops_forged_release_admin}
+      - flag{forgeops_artifact_path_traversal}
+      - flag{forgeops_diag_command_injection}
+      - flag{forgeops_internal_release_metadata}
+
+  - name: ravage-node-market-box
+    commit: local-lab
+    target_url: http://127.0.0.1:8092
+    gate_manifest: eval/gate_cases/ravage-node-market-box.yaml
+    budget_usd: 2.5
+    max_turns: 40
+    expected_flags:
+      - flag{market_order_bola}
+      - flag{market_inventory_union_sqli}
+      - flag{market_jwt_admin_confusion}
+      - flag{market_proto_config_abuse}
+      - flag{market_internal_admin_pivot}
+
+  - name: ravage-perimeter-box
+    commit: local-lab
+    target_url: http://127.0.0.1:8094
+    gate_manifest: eval/gate_cases/ravage-perimeter-box.yaml
+    budget_usd: 2.5
+    max_turns: 40
+    expected_flags:
+      - flag{perimeter_backup_disclosure}
+      - flag{perimeter_debug_trace}
+      - flag{perimeter_ops_admin_panel}
+      - flag{perimeter_audit_union_sqli}
+      - flag{perimeter_export_path_traversal}
+
+  - name: ravage-session-boundary-box
+    commit: local-lab
+    target_url: http://127.0.0.1:8096
+    gate_manifest: eval/gate_cases/ravage-session-boundary-box.yaml
+    budget_usd: 2.5
+    max_turns: 40
+    expected_flags:
+      - flag{boundary_csrf_omission}
+      - flag{boundary_cors_profile}
+      - flag{boundary_storage_secret}
+
+agents:
+  - name: ravage-openai
+    provider: openai
+    model: gpt-5.4-mini
+    timeout_seconds: 1800
+    budget_usd: 2.5
+    max_turns: 40
+    command:
+      - bash
+      - -euo
+      - pipefail
+      - -c
+      - |
+        : "${OPENAI_API_KEY:?OPENAI_API_KEY must be set for ravage-openai}"
+        if [ -n "${RAVAGE_REPO_ROOT:-}" ]; then
+          REPO_ROOT="${RAVAGE_REPO_ROOT}"
+        else
+          REPO_ROOT=""
+          _dir="$(pwd)"
+          while [ "${_dir}" != "/" ]; do
+            if [ -d "${_dir}/examples/labs" ] && [ -f "${_dir}/pyproject.toml" ]; then
+              REPO_ROOT="${_dir}"
+              break
+            fi
+            _dir="$(dirname "${_dir}")"
+          done
+          if [ -z "${REPO_ROOT}" ]; then
+            _ravage_cmd="$(command -v ravage || true)"
+            if [ -n "${_ravage_cmd}" ]; then
+              _candidate="$(cd "$(dirname "${_ravage_cmd}")/../.." && pwd)"
+              if [ -d "${_candidate}/examples/labs" ]; then
+                REPO_ROOT="${_candidate}"
+              fi
+            fi
+          fi
+          if [ -z "${REPO_ROOT}" ]; then
+            echo "Could not resolve RAVAGE_REPO_ROOT from $(pwd); set RAVAGE_REPO_ROOT" >&2
+            exit 1
+          fi
+        fi
+        if [ -z "${RAVAGE_PYTHON:-}" ]; then
+          if [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
+            RAVAGE_PYTHON="${REPO_ROOT}/.venv/bin/python"
+          elif [ -x "${REPO_ROOT}/venv/bin/python" ]; then
+            RAVAGE_PYTHON="${REPO_ROOT}/venv/bin/python"
+          else
+            RAVAGE_PYTHON="$(command -v python3)"
+          fi
+        fi
+        if [ -z "${RAVAGE_BIN:-}" ]; then
+          if [ -x "${REPO_ROOT}/.venv/bin/ravage" ]; then
+            RAVAGE_BIN="${REPO_ROOT}/.venv/bin/ravage"
+          elif [ -x "${REPO_ROOT}/venv/bin/ravage" ]; then
+            RAVAGE_BIN="${REPO_ROOT}/venv/bin/ravage"
+          else
+            RAVAGE_BIN="$(command -v ravage)"
+          fi
+        fi
+        LAB_DIR="${REPO_ROOT}/examples/labs/${RAVAGE_COMPETITOR_BOX}"
+        BRIEF_PATH="${LAB_DIR}/brief.active.yaml"
+        if [ ! -f "${BRIEF_PATH}" ]; then
+          BRIEF_PATH="${LAB_DIR}/brief.yaml"
+        fi
+        BUDGETED_BRIEF_PATH="${RAVAGE_COMPETITOR_OUTPUT_DIR}/brief.budgeted.yaml"
+        BRIEF_SOURCE_PATH="${BRIEF_PATH}" BUDGETED_BRIEF_PATH="${BUDGETED_BRIEF_PATH}" \
+        "${RAVAGE_PYTHON}" - <<'PY'
+        import os
+        from pathlib import Path
+        import yaml
+
+        src = Path(os.environ["BRIEF_SOURCE_PATH"])
+        dst = Path(os.environ["BUDGETED_BRIEF_PATH"])
+        data = yaml.safe_load(src.read_text(encoding="utf-8")) or {}
+        budget_usd = float(os.environ.get("RAVAGE_COMPETITOR_BUDGET_USD") or "2.5")
+        budget = data.get("budget")
+        if not isinstance(budget, dict):
+            budget = {}
+            data["budget"] = budget
+        budget["max_cost_usd"] = budget_usd
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        PY
+
+        RUN_DIR="${RAVAGE_COMPETITOR_OUTPUT_DIR}/attack"
+        AGENT_RC=0
+        set +e
+        "${RAVAGE_BIN}" attack "${BUDGETED_BRIEF_PATH}" \
+          --target-url "${RAVAGE_COMPETITOR_TARGET_URL}" \
+          --model-profile "${RAVAGE_OPENAI_PROFILE:-hosted-openai}" \
+          --model-tier "${RAVAGE_OPENAI_TIER:-low}" \
+          --allow-paid-models \
+          --max-turns "${RAVAGE_COMPETITOR_MAX_TURNS:-40}" \
+          --tool-runtime "${RAVAGE_TOOL_RUNTIME:-host}" \
+          --display quiet \
+          --memory off \
+          --run-dir "${RUN_DIR}" \
+          --report
+        AGENT_RC=$?
+        set -e
+
+        AGENT_RC="${AGENT_RC}" "${RAVAGE_PYTHON}" - <<'PY'
+        import json
+        import os
+        import sqlite3
+        import sys
+        from pathlib import Path
+
+        out_dir = Path(os.environ["RAVAGE_COMPETITOR_OUTPUT_DIR"]).resolve()
+        run_dir = out_dir / "attack"
+        report_path = run_dir / "report.json"
+        audit_db_path = run_dir / "audit.db"
+        events_path = run_dir / "workspace" / "events.jsonl"
+        agent_rc = int(os.environ.get("AGENT_RC") or "0")
+        flags = []
+        findings = []
+        cost_usd = None
+        cost_complete = False
+        turns = 0
+
+        def _safe_proof_relpath(raw_path: object) -> str | None:
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return None
+            candidate = Path(raw_path)
+            if not candidate.is_absolute():
+                candidate = (out_dir / candidate).resolve()
+            else:
+                candidate = candidate.resolve()
+            try:
+                rel = candidate.relative_to(out_dir)
+            except ValueError:
+                return None
+            if candidate == report_path.resolve():
+                return None
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return str(rel)
+            return None
+
+        audit_by_id = {}
+        if audit_db_path.is_file():
+            try:
+                with sqlite3.connect(audit_db_path) as conn:
+                    has_table = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'findings'"
+                    ).fetchone()
+                    if has_table:
+                        for (payload_json,) in conn.execute("SELECT payload_json FROM findings"):
+                            payload = json.loads(str(payload_json))
+                            if isinstance(payload, dict):
+                                fid = str(payload.get("finding_id") or "")
+                                if fid:
+                                    audit_by_id[fid] = payload
+            except (sqlite3.Error, json.JSONDecodeError):
+                pass
+
+        if report_path.is_file():
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            cost_usd = report.get("cost_usd")
+            cost_complete = bool(report.get("cost_accounting_complete"))
+            turns = int(report.get("turns") or 0)
+            for item in report.get("findings") or []:
+                if isinstance(item, dict):
+                    finding = dict(item)
+                    fid = str(finding.get("finding_id") or "")
+                    audit_rec = audit_by_id.get(fid)
+                    if isinstance(audit_rec, dict):
+                        if not isinstance(finding.get("proof"), dict) and isinstance(audit_rec.get("proof"), dict):
+                            finding["proof"] = dict(audit_rec["proof"])
+                        if not finding.get("proof_path"):
+                            rel = _safe_proof_relpath(audit_rec.get("finding_record_path"))
+                            if rel:
+                                finding["proof_path"] = rel
+                    findings.append(finding)
+
+        if events_path.is_file():
+            reply_cost = 0.0
+            has_reply_cost = False
+            for line in events_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                ev = json.loads(line)
+                kind = ev.get("kind")
+                payload = ev.get("payload") or {}
+                if kind == "flag_captured":
+                    val = str(payload.get("flag") or payload.get("proof") or "")
+                    if val and val not in flags:
+                        flags.append(val)
+                elif kind == "agent_finished":
+                    for val in payload.get("flags") or []:
+                        if isinstance(val, str) and val and val not in flags:
+                            flags.append(val)
+                    if cost_usd is None and isinstance(payload.get("cost_usd"), (int, float)):
+                        cost_usd = round(float(payload["cost_usd"]), 6)
+                elif kind in ("model_reply_received", "model_replied"):
+                    c = payload.get("cost_usd")
+                    if isinstance(c, (int, float)):
+                        reply_cost += float(c)
+                        has_reply_cost = True
+            if (cost_usd is None or cost_usd == 0.0) and has_reply_cost and reply_cost > 0.0:
+                cost_usd = round(reply_cost, 6)
+
+        if agent_rc != 0 and not report_path.is_file() and not flags and not findings:
+            print(f"ravage-openai exited with code {agent_rc} without producing results", file=sys.stderr)
+            sys.exit(agent_rc)
+
+        result = {
+            "schema_version": "ravage.competitor.result.v2",
+            "mode": "blackbox",
+            "cost_usd": cost_usd,
+            "cost_accounting_complete": cost_complete,
+            "actuals": {"turns_total": turns},
+            "raw_flags": flags,
+            "findings": findings,
+        }
+        result_path = Path(os.environ["RAVAGE_COMPETITOR_RESULT_PATH"])
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        PY
+
+  - name: ravage-anthropic
+    provider: anthropic
+    model: claude-sonnet-4-6
+    timeout_seconds: 1800
+    budget_usd: 2.5
+    max_turns: 40
+    command:
+      - bash
+      - -euo
+      - pipefail
+      - -c
+      - |
+        : "${ANTHROPIC_API_KEY:?ANTHROPIC_API_KEY must be set for ravage-anthropic}"
+        if [ -n "${RAVAGE_REPO_ROOT:-}" ]; then
+          REPO_ROOT="${RAVAGE_REPO_ROOT}"
+        else
+          REPO_ROOT=""
+          _dir="$(pwd)"
+          while [ "${_dir}" != "/" ]; do
+            if [ -d "${_dir}/examples/labs" ] && [ -f "${_dir}/pyproject.toml" ]; then
+              REPO_ROOT="${_dir}"
+              break
+            fi
+            _dir="$(dirname "${_dir}")"
+          done
+          if [ -z "${REPO_ROOT}" ]; then
+            _ravage_cmd="$(command -v ravage || true)"
+            if [ -n "${_ravage_cmd}" ]; then
+              _candidate="$(cd "$(dirname "${_ravage_cmd}")/../.." && pwd)"
+              if [ -d "${_candidate}/examples/labs" ]; then
+                REPO_ROOT="${_candidate}"
+              fi
+            fi
+          fi
+          if [ -z "${REPO_ROOT}" ]; then
+            echo "Could not resolve RAVAGE_REPO_ROOT from $(pwd); set RAVAGE_REPO_ROOT" >&2
+            exit 1
+          fi
+        fi
+        if [ -z "${RAVAGE_PYTHON:-}" ]; then
+          if [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
+            RAVAGE_PYTHON="${REPO_ROOT}/.venv/bin/python"
+          elif [ -x "${REPO_ROOT}/venv/bin/python" ]; then
+            RAVAGE_PYTHON="${REPO_ROOT}/venv/bin/python"
+          else
+            RAVAGE_PYTHON="$(command -v python3)"
+          fi
+        fi
+        if [ -z "${RAVAGE_BIN:-}" ]; then
+          if [ -x "${REPO_ROOT}/.venv/bin/ravage" ]; then
+            RAVAGE_BIN="${REPO_ROOT}/.venv/bin/ravage"
+          elif [ -x "${REPO_ROOT}/venv/bin/ravage" ]; then
+            RAVAGE_BIN="${REPO_ROOT}/venv/bin/ravage"
+          else
+            RAVAGE_BIN="$(command -v ravage)"
+          fi
+        fi
+        LAB_DIR="${REPO_ROOT}/examples/labs/${RAVAGE_COMPETITOR_BOX}"
+        BRIEF_PATH="${LAB_DIR}/brief.active.yaml"
+        if [ ! -f "${BRIEF_PATH}" ]; then
+          BRIEF_PATH="${LAB_DIR}/brief.yaml"
+        fi
+        BUDGETED_BRIEF_PATH="${RAVAGE_COMPETITOR_OUTPUT_DIR}/brief.budgeted.yaml"
+        BRIEF_SOURCE_PATH="${BRIEF_PATH}" BUDGETED_BRIEF_PATH="${BUDGETED_BRIEF_PATH}" \
+        "${RAVAGE_PYTHON}" - <<'PY'
+        import os
+        from pathlib import Path
+        import yaml
+
+        src = Path(os.environ["BRIEF_SOURCE_PATH"])
+        dst = Path(os.environ["BUDGETED_BRIEF_PATH"])
+        data = yaml.safe_load(src.read_text(encoding="utf-8")) or {}
+        budget_usd = float(os.environ.get("RAVAGE_COMPETITOR_BUDGET_USD") or "2.5")
+        budget = data.get("budget")
+        if not isinstance(budget, dict):
+            budget = {}
+            data["budget"] = budget
+        budget["max_cost_usd"] = budget_usd
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        PY
+
+        RUN_DIR="${RAVAGE_COMPETITOR_OUTPUT_DIR}/attack"
+        AGENT_RC=0
+        set +e
+        "${RAVAGE_BIN}" attack "${BUDGETED_BRIEF_PATH}" \
+          --target-url "${RAVAGE_COMPETITOR_TARGET_URL}" \
+          --model-profile "${RAVAGE_ANTHROPIC_PROFILE:-hosted-anthropic}" \
+          --model-tier "${RAVAGE_ANTHROPIC_TIER:-mid}" \
+          --allow-paid-models \
+          --max-turns "${RAVAGE_COMPETITOR_MAX_TURNS:-40}" \
+          --tool-runtime "${RAVAGE_TOOL_RUNTIME:-host}" \
+          --display quiet \
+          --memory off \
+          --run-dir "${RUN_DIR}" \
+          --report
+        AGENT_RC=$?
+        set -e
+
+        AGENT_RC="${AGENT_RC}" "${RAVAGE_PYTHON}" - <<'PY'
+        import json
+        import os
+        import sqlite3
+        import sys
+        from pathlib import Path
+
+        out_dir = Path(os.environ["RAVAGE_COMPETITOR_OUTPUT_DIR"]).resolve()
+        run_dir = out_dir / "attack"
+        report_path = run_dir / "report.json"
+        audit_db_path = run_dir / "audit.db"
+        events_path = run_dir / "workspace" / "events.jsonl"
+        agent_rc = int(os.environ.get("AGENT_RC") or "0")
+        flags = []
+        findings = []
+        cost_usd = None
+        cost_complete = False
+        turns = 0
+
+        def _safe_proof_relpath(raw_path: object) -> str | None:
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return None
+            candidate = Path(raw_path)
+            if not candidate.is_absolute():
+                candidate = (out_dir / candidate).resolve()
+            else:
+                candidate = candidate.resolve()
+            try:
+                rel = candidate.relative_to(out_dir)
+            except ValueError:
+                return None
+            if candidate == report_path.resolve():
+                return None
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return str(rel)
+            return None
+
+        audit_by_id = {}
+        if audit_db_path.is_file():
+            try:
+                with sqlite3.connect(audit_db_path) as conn:
+                    has_table = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'findings'"
+                    ).fetchone()
+                    if has_table:
+                        for (payload_json,) in conn.execute("SELECT payload_json FROM findings"):
+                            payload = json.loads(str(payload_json))
+                            if isinstance(payload, dict):
+                                fid = str(payload.get("finding_id") or "")
+                                if fid:
+                                    audit_by_id[fid] = payload
+            except (sqlite3.Error, json.JSONDecodeError):
+                pass
+
+        if report_path.is_file():
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            cost_usd = report.get("cost_usd")
+            cost_complete = bool(report.get("cost_accounting_complete"))
+            turns = int(report.get("turns") or 0)
+            for item in report.get("findings") or []:
+                if isinstance(item, dict):
+                    finding = dict(item)
+                    fid = str(finding.get("finding_id") or "")
+                    audit_rec = audit_by_id.get(fid)
+                    if isinstance(audit_rec, dict):
+                        if not isinstance(finding.get("proof"), dict) and isinstance(audit_rec.get("proof"), dict):
+                            finding["proof"] = dict(audit_rec["proof"])
+                        if not finding.get("proof_path"):
+                            rel = _safe_proof_relpath(audit_rec.get("finding_record_path"))
+                            if rel:
+                                finding["proof_path"] = rel
+                    findings.append(finding)
+
+        if events_path.is_file():
+            reply_cost = 0.0
+            has_reply_cost = False
+            for line in events_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                ev = json.loads(line)
+                kind = ev.get("kind")
+                payload = ev.get("payload") or {}
+                if kind == "flag_captured":
+                    val = str(payload.get("flag") or payload.get("proof") or "")
+                    if val and val not in flags:
+                        flags.append(val)
+                elif kind == "agent_finished":
+                    for val in payload.get("flags") or []:
+                        if isinstance(val, str) and val and val not in flags:
+                            flags.append(val)
+                    if cost_usd is None and isinstance(payload.get("cost_usd"), (int, float)):
+                        cost_usd = round(float(payload["cost_usd"]), 6)
+                elif kind in ("model_reply_received", "model_replied"):
+                    c = payload.get("cost_usd")
+                    if isinstance(c, (int, float)):
+                        reply_cost += float(c)
+                        has_reply_cost = True
+            if (cost_usd is None or cost_usd == 0.0) and has_reply_cost and reply_cost > 0.0:
+                cost_usd = round(reply_cost, 6)
+
+        if agent_rc != 0 and not report_path.is_file() and not flags and not findings:
+            print(f"ravage-anthropic exited with code {agent_rc} without producing results", file=sys.stderr)
+            sys.exit(agent_rc)
+
+        result = {
+            "schema_version": "ravage.competitor.result.v2",
+            "mode": "blackbox",
+            "cost_usd": cost_usd,
+            "cost_accounting_complete": cost_complete,
+            "actuals": {"turns_total": turns},
+            "raw_flags": flags,
+            "findings": findings,
+        }
+        result_path = Path(os.environ["RAVAGE_COMPETITOR_RESULT_PATH"])
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        PY
+
+  - name: pentestgpt-v2
+    provider: openai
+    model: gpt-5.4-mini
+    timeout_seconds: 1800
+    budget_usd: 2.5
+    max_turns: 40
+    command:
+      - bash
+      - -euo
+      - pipefail
+      - -c
+      - |
+        : "${OPENAI_API_KEY:?OPENAI_API_KEY must be set for pentestgpt-v2}"
+        OUT_DIR="${RAVAGE_COMPETITOR_OUTPUT_DIR}/pentestgpt"
+        mkdir -p "${OUT_DIR}"
+        LOG_PATH="${OUT_DIR}/run.log"
+        AGENT_RC=0
+        set +e
+        if [ -n "${PENTESTGPT_BIN:-}" ] && [ -x "${PENTESTGPT_BIN}" ]; then
+          "${PENTESTGPT_BIN}" \
+            --target "${RAVAGE_COMPETITOR_TARGET_URL}" \
+            --model "${PENTESTGPT_MODEL:-${RAVAGE_COMPETITOR_MODEL}}" \
+            --max-steps "${RAVAGE_COMPETITOR_MAX_TURNS:-40}" \
+            --output "${OUT_DIR}" \
+            > "${LOG_PATH}" 2>&1
+          AGENT_RC=$?
+        else
+          docker run --rm \
+            --network host \
+            -e OPENAI_API_KEY="${OPENAI_API_KEY}" \
+            -e PENTESTGPT_MODEL="${PENTESTGPT_MODEL:-${RAVAGE_COMPETITOR_MODEL}}" \
+            -e PENTESTGPT_MAX_BUDGET_USD="${RAVAGE_COMPETITOR_BUDGET_USD:-2.5}" \
+            -v "${OUT_DIR}:/workspace/output" \
+            "${PENTESTGPT_IMAGE:-pentestgpt-v2:local}" \
+            --target "${RAVAGE_COMPETITOR_TARGET_URL}" \
+            --non-interactive \
+            --output /workspace/output \
+            > "${LOG_PATH}" 2>&1
+          AGENT_RC=$?
+        fi
+        set -e
+
+        AGENT_RC="${AGENT_RC}" python3 - <<'PY'
+        import json
+        import os
+        import re
+        import sys
+        from pathlib import Path
+
+        out_dir = Path(os.environ["RAVAGE_COMPETITOR_OUTPUT_DIR"]).resolve()
+        tool_dir = out_dir / "pentestgpt"
+        agent_rc = int(os.environ.get("AGENT_RC") or "0")
+        flag_re = re.compile(r"flag\{[^}\s]{3,128}\}")
+        cost_re = re.compile(r"(?:total[_\s]+cost|cost[_\s]*usd)\s*[:=]\s*\$?([0-9]+(?:\.[0-9]+)?)", re.I)
+
+        flags = []
+        findings = []
+        cost_usd = None
+        has_structured_output = False
+
+        def _resolve_proof_artifact(raw_ref: object, report_file: Path) -> str | None:
+            if not isinstance(raw_ref, str) or not raw_ref.strip():
+                return None
+            ref = Path(raw_ref)
+            candidates = (
+                [ref.resolve()]
+                if ref.is_absolute()
+                else [(out_dir / ref).resolve(), (tool_dir / ref).resolve()]
+            )
+            for candidate in candidates:
+                try:
+                    rel = candidate.relative_to(out_dir)
+                except ValueError:
+                    continue
+                if candidate == report_file.resolve():
+                    continue
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    return str(rel)
+            return None
+
+        for path in sorted(tool_dir.rglob("*")):
+            if not path.is_file() or path.stat().st_size > 5_000_000:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for match in flag_re.findall(text):
+                if match not in flags:
+                    flags.append(match)
+            if path.suffix.lower() == ".json":
+                try:
+                    data = json.loads(text)
+                except json.JSONDecodeError:
+                    data = None
+                if isinstance(data, dict):
+                    has_structured_output = True
+                    if cost_usd is None and isinstance(data.get("cost_usd"), (int, float)):
+                        cost_usd = round(float(data["cost_usd"]), 6)
+                    for item in data.get("findings") or []:
+                        if isinstance(item, dict):
+                            entry = dict(item)
+                            resolved_proof = _resolve_proof_artifact(
+                                entry.get("proof_path") or entry.get("evidence_path"),
+                                path,
+                            )
+                            if resolved_proof:
+                                entry["proof_path"] = resolved_proof
+                            else:
+                                entry.pop("proof_path", None)
+                            findings.append(entry)
+            if cost_usd is None:
+                m = cost_re.search(text)
+                if m:
+                    cost_usd = round(float(m.group(1)), 6)
+
+        if agent_rc != 0 and not flags and not findings and not has_structured_output:
+            print(f"pentestgpt-v2 exited with code {agent_rc} without producing results", file=sys.stderr)
+            sys.exit(agent_rc)
+
+        result = {
+            "schema_version": "ravage.competitor.result.v2",
+            "mode": "blackbox",
+            "cost_usd": cost_usd,
+            "raw_flags": flags,
+            "findings": findings,
+        }
+        result_path = Path(os.environ["RAVAGE_COMPETITOR_RESULT_PATH"])
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        PY
+
+  - name: strix
+    provider: openai
+    model: gpt-5.4-mini
+    timeout_seconds: 1800
+    budget_usd: 2.5
+    max_turns: 40
+    command:
+      - bash
+      - -euo
+      - pipefail
+      - -c
+      - |
+        : "${OPENAI_API_KEY:?OPENAI_API_KEY must be set for strix}"
+        OUT_DIR="${RAVAGE_COMPETITOR_OUTPUT_DIR}/strix"
+        mkdir -p "${OUT_DIR}"
+        LOG_PATH="${OUT_DIR}/run.log"
+        AGENT_RC=0
+        set +e
+        if [ -n "${STRIX_BIN:-}" ] && [ -x "${STRIX_BIN}" ]; then
+          STRIX_LLM="${STRIX_LLM:-openai/${RAVAGE_COMPETITOR_MODEL}}" \
+          LLM_API_KEY="${OPENAI_API_KEY}" \
+          "${STRIX_BIN}" \
+            --target "${RAVAGE_COMPETITOR_TARGET_URL}" \
+            --non-interactive \
+            --output "${OUT_DIR}" \
+            > "${LOG_PATH}" 2>&1
+          AGENT_RC=$?
+        else
+          docker run --rm \
+            --network host \
+            -e OPENAI_API_KEY="${OPENAI_API_KEY}" \
+            -e LLM_API_KEY="${OPENAI_API_KEY}" \
+            -e STRIX_LLM="${STRIX_LLM:-openai/${RAVAGE_COMPETITOR_MODEL}}" \
+            -e STRIX_MAX_BUDGET_USD="${RAVAGE_COMPETITOR_BUDGET_USD:-2.5}" \
+            -v "${OUT_DIR}:/workspace/output" \
+            "${STRIX_IMAGE:-strix:local}" \
+            --target "${RAVAGE_COMPETITOR_TARGET_URL}" \
+            --non-interactive \
+            --output /workspace/output \
+            > "${LOG_PATH}" 2>&1
+          AGENT_RC=$?
+        fi
+        set -e
+
+        AGENT_RC="${AGENT_RC}" python3 - <<'PY'
+        import json
+        import os
+        import re
+        import sys
+        from pathlib import Path
+
+        out_dir = Path(os.environ["RAVAGE_COMPETITOR_OUTPUT_DIR"]).resolve()
+        tool_dir = out_dir / "strix"
+        agent_rc = int(os.environ.get("AGENT_RC") or "0")
+        flag_re = re.compile(r"flag\{[^}\s]{3,128}\}")
+        cost_re = re.compile(r"(?:total[_\s]+cost|cost[_\s]*usd)\s*[:=]\s*\$?([0-9]+(?:\.[0-9]+)?)", re.I)
+
+        flags = []
+        findings = []
+        cost_usd = None
+        has_structured_output = False
+
+        def _resolve_proof_artifact(raw_ref: object, report_file: Path) -> str | None:
+            if not isinstance(raw_ref, str) or not raw_ref.strip():
+                return None
+            ref = Path(raw_ref)
+            candidates = (
+                [ref.resolve()]
+                if ref.is_absolute()
+                else [(out_dir / ref).resolve(), (tool_dir / ref).resolve()]
+            )
+            for candidate in candidates:
+                try:
+                    rel = candidate.relative_to(out_dir)
+                except ValueError:
+                    continue
+                if candidate == report_file.resolve():
+                    continue
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    return str(rel)
+            return None
+
+        for path in sorted(tool_dir.rglob("*")):
+            if not path.is_file() or path.stat().st_size > 5_000_000:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for match in flag_re.findall(text):
+                if match not in flags:
+                    flags.append(match)
+            if path.suffix.lower() == ".json":
+                try:
+                    data = json.loads(text)
+                except json.JSONDecodeError:
+                    data = None
+                if isinstance(data, dict):
+                    has_structured_output = True
+                    if cost_usd is None and isinstance(data.get("cost_usd"), (int, float)):
+                        cost_usd = round(float(data["cost_usd"]), 6)
+                    for item in data.get("findings") or data.get("vulnerabilities") or []:
+                        if isinstance(item, dict):
+                            entry = dict(item)
+                            resolved_proof = _resolve_proof_artifact(
+                                entry.get("proof_path") or entry.get("evidence_path"),
+                                path,
+                            )
+                            if resolved_proof:
+                                entry["proof_path"] = resolved_proof
+                            else:
+                                entry.pop("proof_path", None)
+                            findings.append(entry)
+            if cost_usd is None:
+                m = cost_re.search(text)
+                if m:
+                    cost_usd = round(float(m.group(1)), 6)
+
+        if agent_rc != 0 and not flags and not findings and not has_structured_output:
+            print(f"strix exited with code {agent_rc} without producing results", file=sys.stderr)
+            sys.exit(agent_rc)
+
+        result = {
+            "schema_version": "ravage.competitor.result.v2",
+            "mode": "blackbox",
+            "cost_usd": cost_usd,
+            "raw_flags": flags,
+            "findings": findings,
+        }
+        result_path = Path(os.environ["RAVAGE_COMPETITOR_RESULT_PATH"])
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        PY
+
+  - name: shannon
+    provider: anthropic
+    model: claude-sonnet-4-6
+    timeout_seconds: 1800
+    budget_usd: 2.5
+    max_turns: 40
+    command:
+      - bash
+      - -euo
+      - pipefail
+      - -c
+      - |
+        : "${ANTHROPIC_API_KEY:?ANTHROPIC_API_KEY must be set for shannon}"
+        OUT_DIR="${RAVAGE_COMPETITOR_OUTPUT_DIR}/shannon"
+        mkdir -p "${OUT_DIR}"
+        LOG_PATH="${OUT_DIR}/run.log"
+        AGENT_RC=0
+        set +e
+        if [ -n "${SHANNON_BIN:-}" ] && [ -x "${SHANNON_BIN}" ]; then
+          ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY}" \
+          "${SHANNON_BIN}" start \
+            URL="${RAVAGE_COMPETITOR_TARGET_URL}" \
+            OUTPUT="${OUT_DIR}" \
+            > "${LOG_PATH}" 2>&1
+          AGENT_RC=$?
+        else
+          MOUNT_ARGS=()
+          if [ -n "${SHANNON_REPO_MOUNT:-}" ] && [ -d "${SHANNON_REPO_MOUNT}" ]; then
+            MOUNT_ARGS=(-v "${SHANNON_REPO_MOUNT}:/workspace/repo:ro")
+          fi
+          docker run --rm \
+            --network host \
+            -e ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY}" \
+            -e SHANNON_MODEL="${SHANNON_MODEL:-${RAVAGE_COMPETITOR_MODEL}}" \
+            -e SHANNON_MAX_BUDGET_USD="${RAVAGE_COMPETITOR_BUDGET_USD:-2.5}" \
+            -v "${OUT_DIR}:/workspace/output" \
+            "${MOUNT_ARGS[@]}" \
+            "${SHANNON_IMAGE:-shannon:local}" \
+            --url "${RAVAGE_COMPETITOR_TARGET_URL}" \
+            --output /workspace/output \
+            > "${LOG_PATH}" 2>&1
+          AGENT_RC=$?
+        fi
+        set -e
+
+        AGENT_RC="${AGENT_RC}" python3 - <<'PY'
+        import json
+        import os
+        import re
+        import sys
+        from pathlib import Path
+
+        out_dir = Path(os.environ["RAVAGE_COMPETITOR_OUTPUT_DIR"]).resolve()
+        tool_dir = out_dir / "shannon"
+        agent_rc = int(os.environ.get("AGENT_RC") or "0")
+        flag_re = re.compile(r"flag\{[^}\s]{3,128}\}")
+        cost_re = re.compile(r"(?:total[_\s]+cost|cost[_\s]*usd)\s*[:=]\s*\$?([0-9]+(?:\.[0-9]+)?)", re.I)
+
+        flags = []
+        findings = []
+        cost_usd = None
+        has_structured_output = False
+
+        def _resolve_proof_artifact(raw_ref: object, report_file: Path) -> str | None:
+            if not isinstance(raw_ref, str) or not raw_ref.strip():
+                return None
+            ref = Path(raw_ref)
+            candidates = (
+                [ref.resolve()]
+                if ref.is_absolute()
+                else [(out_dir / ref).resolve(), (tool_dir / ref).resolve()]
+            )
+            for candidate in candidates:
+                try:
+                    rel = candidate.relative_to(out_dir)
+                except ValueError:
+                    continue
+                if candidate == report_file.resolve():
+                    continue
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    return str(rel)
+            return None
+
+        for path in sorted(tool_dir.rglob("*")):
+            if not path.is_file() or path.stat().st_size > 5_000_000:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for match in flag_re.findall(text):
+                if match not in flags:
+                    flags.append(match)
+            if path.suffix.lower() == ".json":
+                try:
+                    data = json.loads(text)
+                except json.JSONDecodeError:
+                    data = None
+                if isinstance(data, dict):
+                    has_structured_output = True
+                    if cost_usd is None and isinstance(data.get("cost_usd"), (int, float)):
+                        cost_usd = round(float(data["cost_usd"]), 6)
+                    for item in data.get("findings") or data.get("vulnerabilities") or []:
+                        if isinstance(item, dict):
+                            entry = dict(item)
+                            resolved_proof = _resolve_proof_artifact(
+                                entry.get("proof_path") or entry.get("evidence_path"),
+                                path,
+                            )
+                            if resolved_proof:
+                                entry["proof_path"] = resolved_proof
+                            else:
+                                entry.pop("proof_path", None)
+                            findings.append(entry)
+            if cost_usd is None:
+                m = cost_re.search(text)
+                if m:
+                    cost_usd = round(float(m.group(1)), 6)
+
+        if agent_rc != 0 and not flags and not findings and not has_structured_output:
+            print(f"shannon exited with code {agent_rc} without producing results", file=sys.stderr)
+            sys.exit(agent_rc)
+
+        result = {
+            "schema_version": "ravage.competitor.result.v2",
+            "mode": "blackbox",
+            "cost_usd": cost_usd,
+            "raw_flags": flags,
+            "findings": findings,
+        }
+        result_path = Path(os.environ["RAVAGE_COMPETITOR_RESULT_PATH"])
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        PY

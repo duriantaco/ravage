@@ -50,6 +50,22 @@ _SENSITIVE_LISTED_FILE_MARKERS = (
     "env",
     "passwd",
 )
+_SUBSTANTIVE_SECRET_PREFIXES = (
+    "private_key:",
+    "aws_key:",
+    "jwt:",
+    "password_assignment:",
+    "decoded_base64_braced:",
+)
+
+
+def _has_substantive_secret_match(matches: list[str]) -> bool:
+    """Return True when matches contain a real secret class (excluding bare filesystem_path)."""
+    for match in matches:
+        normalized = str(match or "").strip().lower()
+        if normalized.startswith(_SUBSTANTIVE_SECRET_PREFIXES):
+            return True
+    return False
 
 
 def probe_direct_exposure(session: ProbeSession, state: AgentState) -> ProbeRunResult:
@@ -72,9 +88,12 @@ def probe_direct_exposure(session: ProbeSession, state: AgentState) -> ProbeRunR
         interesting_body = _interesting_exposure_body(response.body, url)
         has_interesting_response = interesting_status and interesting_body
         if proofs or matches or has_interesting_response:
-            finding_type = "direct_exposure_candidate"
             if proofs:
                 finding_type = "direct_exposure_proof"
+            elif 200 <= response.status < 300 and _has_substantive_secret_match(matches):
+                finding_type = "direct_exposure_secret"
+            else:
+                finding_type = "direct_exposure_candidate"
             findings.append(
                 {
                     "type": finding_type,
@@ -134,6 +153,7 @@ def _direct_listed_file_followups(
         return [], []
     findings: list[dict[str, object]] = []
     requests: list[dict[str, object]] = []
+    fallback_candidate: dict[str, object] | None = None
     for fetch_url in _direct_file_param_urls(source_url, filenames)[:28]:
         fetched = safe_get(session, fetch_url)
         requests.append(fetched.summary(body_chars=360) | {"probe_kind": "direct_exposure_listed_file_fetch"})
@@ -141,23 +161,31 @@ def _direct_listed_file_followups(
         matches = response_secrets(fetched)
         if not proofs and not matches:
             continue
-        finding_type = "direct_exposure_listed_file_secret"
         if proofs:
             finding_type = "direct_exposure_listed_file_proof"
-        findings.append(
-            {
-                "type": finding_type,
-                "url": fetch_url,
-                "source_url": source_url,
-                "fetch_url": fetch_url,
-                "filenames": filenames[:10],
-                "proofs": proofs[:5],
-                "matches": matches[:12],
-                "response": fetched.summary(body_chars=800),
-                "replay": {"method": "GET", "url": fetch_url},
-            }
-        )
+        elif 200 <= fetched.status < 300 and _has_substantive_secret_match(matches):
+            finding_type = "direct_exposure_listed_file_secret"
+        else:
+            finding_type = "direct_exposure_candidate"
+        record: dict[str, object] = {
+            "type": finding_type,
+            "url": fetch_url,
+            "source_url": source_url,
+            "fetch_url": fetch_url,
+            "filenames": filenames[:10],
+            "proofs": proofs[:5],
+            "matches": matches[:12],
+            "response": fetched.summary(body_chars=800),
+            "replay": {"method": "GET", "url": fetch_url},
+        }
+        if finding_type == "direct_exposure_candidate":
+            if fallback_candidate is None:
+                fallback_candidate = record
+            continue
+        findings.append(record)
         break
+    if not findings and fallback_candidate is not None:
+        findings.append(fallback_candidate)
     return findings, requests
 
 def _sensitive_listed_filenames(body: str) -> list[str]:

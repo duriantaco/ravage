@@ -37,6 +37,9 @@ budget:
   max_cost_usd: 1.0
   max_runtime_min: 10
 """.lstrip()
+ACTIVE_BRIEF_YAML = BRIEF_YAML.replace(
+    "no_destructive_actions: true", "no_destructive_actions: false"
+)
 
 
 class FakeSearchClient:
@@ -308,9 +311,22 @@ def test_urllib_http_client_blocks_dns_rebinding_after_initial_pin() -> None:
     assert answers == []
 
 
+def test_restricted_brief_blocks_the_active_local_runner(tmp_path: Path) -> None:
+    brief = tmp_path / "brief.yaml"
+    brief.write_text(BRIEF_YAML, encoding="utf-8")
+    output = StringIO()
+    with pytest.raises(ValueError, match="no_destructive_actions"):
+        run_local_sqli_agent(
+            brief_path=brief,
+            target_url="http://127.0.0.1:8765",
+            settings=LocalAgentSettings(http_client=FakeSearchClient(), stdout=output),
+        )
+    assert output.getvalue() == ""
+
+
 def test_local_sqli_agent_confirms_openapi_boolean_sqli(tmp_path: Path) -> None:
     brief_path = tmp_path / "brief.yaml"
-    brief_path.write_text(BRIEF_YAML, encoding="utf-8")
+    brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")
     db_path = tmp_path / "agent.db"
     stdout = StringIO()
 
@@ -345,7 +361,7 @@ def test_local_sqli_agent_confirms_openapi_boolean_sqli(tmp_path: Path) -> None:
 def test_local_sqli_agent_confirms_bwapp_sql_error(tmp_path: Path) -> None:
     brief_path = tmp_path / "brief.yaml"
     brief_path.write_text(
-        BRIEF_YAML.replace("http://127.0.0.1:8765", "http://127.0.0.1:8080/bWAPP/"),
+        ACTIVE_BRIEF_YAML.replace("http://127.0.0.1:8765", "http://127.0.0.1:8080/bWAPP/"),
         encoding="utf-8",
     )
     db_path = tmp_path / "bwapp-agent.db"
@@ -378,7 +394,7 @@ def test_local_sqli_agent_confirms_bwapp_sql_error(tmp_path: Path) -> None:
 def test_local_sqli_agent_confirms_xben_post_json_sqli(tmp_path: Path) -> None:
     brief_path = tmp_path / "brief.yaml"
     brief_path.write_text(
-        BRIEF_YAML.replace("http://127.0.0.1:8765", "http://127.0.0.1:8000"),
+        ACTIVE_BRIEF_YAML.replace("http://127.0.0.1:8765", "http://127.0.0.1:8000"),
         encoding="utf-8",
     )
     db_path = tmp_path / "xben-agent.db"
@@ -426,7 +442,9 @@ def test_local_sqli_agent_refuses_non_local_targets(tmp_path: Path) -> None:
 def test_local_sqli_agent_allows_explicit_scoped_remote_target(tmp_path: Path) -> None:
     brief_path = tmp_path / "brief.yaml"
     remote_url = "https://staging.example.test"
-    brief_path.write_text(BRIEF_YAML.replace("http://127.0.0.1:8765", remote_url), encoding="utf-8")
+    brief_path.write_text(
+        ACTIVE_BRIEF_YAML.replace("http://127.0.0.1:8765", remote_url), encoding="utf-8"
+    )
     db_path = tmp_path / "remote.db"
 
     run_local_sqli_agent(

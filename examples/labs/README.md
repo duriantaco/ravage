@@ -34,12 +34,31 @@ up to 60 seconds for the configured health endpoint before returning. Pass
 Each lab directory contains:
 
 - `ravage-lab.yaml`: operator manifest and expected flag count;
-- `brief.yaml`: strict description-only black-box brief;
+- `brief.yaml`: strict description-only black-box brief with
+  `roe.no_destructive_actions: true` (passive/read-only safe default);
+- `brief.active.yaml`: strict black-box brief with
+  `roe.no_destructive_actions: false` for active verification probes, state-changing
+  HTTP requests, and replay validation against the local lab;
 - `brief.assisted.yaml`, when present: an explicitly assisted engagement brief;
 - `OPERATOR_NOTES.md`: harness/operator material that must not be given to a
   strict black-box agent;
 - Docker Compose and application source for local target construction;
 - a lab-specific README.
+
+### Passive vs. Active Lab Runs
+
+The default `brief.yaml` keeps `roe.no_destructive_actions: true`, which enforces
+read-only/passive posture (safe surface mapping and passive checks). To run active
+verification probes, POST/form interactions, and differential replay against a
+local lab, explicitly pass `brief.active.yaml`:
+
+```bash
+# Safe passive/read-only run (default brief)
+ravage scan examples/labs/ravage-acme-box/brief.yaml --probe surface_map
+
+# Active local lab verification run (no_destructive_actions: false)
+ravage attack examples/labs/ravage-acme-box/brief.active.yaml
+```
 
 Flags and credentials are synthetic and local to these fixtures. A reported
 finding still requires live target evidence; source files and expected flag
