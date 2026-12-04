@@ -1649,3 +1649,490 @@ def test_enforced_policy_route_never_constructs_or_attaches_process_runtime(
         "kind": "disabled",
         "reason": "whole_run_low_noise_enforced",
     }
+
+
+def test_persistent_action_call_concurrent_state_merges_are_race_free(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    state = AgentState(surface_graph=SurfaceGraphState.for_target(TARGET_URL))
+    objective = GraphObjective.create(
+        family="web_application_assessment",
+        instruction="Concurrent probe execution",
+        endpoint="/api",
+        strategy="concurrent_merge",
+        expected_signal="distinct observations merged cleanly",
+    )
+    coordinator = SimpleNamespace(
+        state=SimpleNamespace(
+            model_requests_started=2,
+            nodes={
+                "worker-a": SimpleNamespace(objective=objective),
+                "worker-b": SimpleNamespace(objective=objective),
+            },
+        )
+    )
+    barrier = threading.Barrier(2)
+    oast_sentinel = object()
+    seen_oast: list[object] = []
+
+    def concurrent_execute_action(
+        action: dict[str, object],
+        **kwargs: object,
+    ) -> ActionResult:
+        working_state = kwargs["state"]
+        assert isinstance(working_state, AgentState)
+        assert working_state is not state
+        seen_oast.append(kwargs.get("oast_client"))
+        # Both workers must be inside execute_action concurrently (unlocked I/O).
+        barrier.wait(timeout=5.0)
+        tag = str(action["tag"])
+        working_state.last_observation = {"observation_id": f"obs-{tag}"}
+        working_state.signals[f"signal_{tag}"] = [f"value-{tag}"]
+        working_state.facts.append(f"fact-{tag}")
+        working_state.flags.append(f"FLAG{{{tag}}}")
+        working_state.primitives[f"prim_{tag}"] = 1
+        working_state.surface_graph.add(
+            url=f"{TARGET_URL}/api/{tag}",
+            method="GET",
+            source_kind="agent_http_response",
+        )
+        return ActionResult(ok=True, observation=f"observed {tag}")
+
+    monkeypatch.setattr(production, "execute_action", concurrent_execute_action)
+    workspace = AgentWorkspace.open(tmp_path / "concurrent-workspace")
+    state_lock = threading.RLock()
+    action_call = PersistentAgentActionCall(
+        target_url=TARGET_URL,
+        base_model_requests=0,
+        coordinator=coordinator,
+        runtime=VerifiedFakeToolRuntime(),
+        state=state,
+        workspace=workspace,
+        audit=object(),  # type: ignore[arg-type]
+        engagement_id=ENGAGEMENT_ID,
+        proof_recognition_enabled=True,
+        state_lock=state_lock,
+        oast_client=oast_sentinel,
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future_a = pool.submit(
+            action_call,
+            node_id="worker-a",
+            action={"action": "oast_callback", "tag": "alpha"},
+            action_id="act-a",
+        )
+        future_b = pool.submit(
+            action_call,
+            node_id="worker-b",
+            action={"action": "oast_callback", "tag": "beta"},
+            action_id="act-b",
+        )
+        exec_a = future_a.result(timeout=5.0)
+        exec_b = future_b.result(timeout=5.0)
+
+    assert exec_a.observation_id == "obs-alpha"
+    assert exec_b.observation_id == "obs-beta"
+    assert seen_oast == [oast_sentinel, oast_sentinel]
+    assert state.signals["signal_alpha"] == ["value-alpha"]
+    assert state.signals["signal_beta"] == ["value-beta"]
+    assert {"fact-alpha", "fact-beta"} <= set(state.facts)
+    assert {"FLAG{alpha}", "FLAG{beta}"} <= set(state.flags)
+    assert state.primitives["prim_alpha"] == 1
+    assert state.primitives["prim_beta"] == 1
+    assert len(state.surface_graph.operations) == 2
+    assert len(state.actions) == 2
+
+
+def test_direct_entry_sparse_target_synthesizes_objectives_only_when_base_requests_zero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ravage.agent_core.autonomous_graph.seed_portfolio import SeedPortfolio
+
+    brief_path = tmp_path / "brief.yaml"
+    _write_brief(brief_path, no_destructive_actions=False)
+    empty_state_path = tmp_path / "empty-base-state.json"
+    save_agent_state(empty_state_path, target_url=f"{TARGET_URL}/app", state=AgentState())
+    digest = hashlib.sha256(empty_state_path.read_bytes()).hexdigest()
+    monkeypatch.setattr(
+        production,
+        "build_seed_portfolio",
+        lambda *_args, **_kwargs: SeedPortfolio(objectives=(), ranking=()),
+    )
+
+    nonzero_base = BaseRouteOutcome(
+        target_url=f"{TARGET_URL}/app",
+        termination=BaseRouteTermination.REQUEST_BUDGET_EXHAUSTED,
+        model_requests=5,
+        state_digest=digest,
+        state_ref=str(empty_state_path),
+        cost_usd=0.1,
+    )
+    with pytest.raises(production.GraphProductionError, match="produced no graph objectives"):
+        run_autonomous_graph_route(
+            brief_path=brief_path,
+            target_url=f"{TARGET_URL}/app",
+            base=nonzero_base,
+            settings=AIWebAgentSettings(
+                workspace_dir=tmp_path / "base-ws-nonzero",
+                tool_runtime=VerifiedFakeToolRuntime(),
+                model_client=GraphFixtureClient(),
+            ),
+            workspace_dir=tmp_path / "graph-route-nonzero",
+        )
+
+    zero_base = BaseRouteOutcome(
+        target_url=f"{TARGET_URL}/app",
+        termination=BaseRouteTermination.REQUEST_BUDGET_EXHAUSTED,
+        model_requests=0,
+        state_digest=digest,
+        state_ref=str(empty_state_path),
+        cost_usd=0.0,
+    )
+    client = GraphFixtureClient()
+    process_runtimes: list[FakeProcessRuntime] = []
+    _install_fakes(monkeypatch, client=client, process_runtimes=process_runtimes)
+
+    result = run_autonomous_graph_route(
+        brief_path=brief_path,
+        target_url=f"{TARGET_URL}/app",
+        base=zero_base,
+        settings=AIWebAgentSettings(
+            workspace_dir=tmp_path / "base-ws-zero",
+            tool_runtime=VerifiedFakeToolRuntime(),
+            model_client=client,
+        ),
+        workspace_dir=tmp_path / "graph-route-zero",
+    )
+
+    seeded_nodes = [
+        node for node in result.graph.nodes.values() if node.parent_id is not None
+    ]
+    assert len(seeded_nodes) == 1
+    assert seeded_nodes[0].objective.family == "capture_flag"
+    assert seeded_nodes[0].objective.endpoint == "/app"
+    assert seeded_nodes[0].objective.strategy == "initial_surface_discovery"
+
+
+def test_oast_tool_gated_on_oast_client_and_policy_flags() -> None:
+    default_tools = production._graph_execution_tools(True)  # noqa: SLF001
+    oast_tools = production._graph_execution_tools(True, allow_oast=True)  # noqa: SLF001
+    auth_oast = production._graph_execution_tools(  # noqa: SLF001
+        True,
+        authenticated=True,
+        allow_oast=True,
+    )
+    enforced_oast = production._graph_execution_tools(  # noqa: SLF001
+        True,
+        traffic_policy_enforced=True,
+        allow_oast=True,
+    )
+
+    assert "oast_callback" not in default_tools
+    assert "oast_callback" in oast_tools
+    assert "oast_callback" not in auth_oast
+    assert "oast_callback" not in enforced_oast
+
+
+def test_persistent_action_call_monotonically_merges_auth_recon_metadata_and_surface(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = AgentState(
+        surface={
+            "auth_epoch": 2,
+            "post_auth_recon_epoch": 1,
+            "authenticated": True,
+            "post_auth_unlocked_paths": ["/existing-unlocked"],
+            "auth_credential_digests": ["digest-0"],
+            "source_informed_signal_lineage": [
+                {
+                    "kind": "endpoints",
+                    "value": "/api/a",
+                    "source_kind": "source_informed_agent_http_response",
+                    "evidence_refs": ["obs-0"],
+                }
+            ],
+            "pages": [
+                {
+                    "url": f"{TARGET_URL}/admin",
+                    "final_url": f"{TARGET_URL}/login",
+                    "status": 302,
+                    "forms": [],
+                    "links": [],
+                }
+            ],
+            "forms": [
+                {"method": "POST", "action": f"{TARGET_URL}/login", "id": "login-form"},
+            ],
+            "request_templates": [
+                {
+                    "method": "GET",
+                    "url": f"{TARGET_URL}/api/existing",
+                    "selector": "",
+                    "fields": {"page": "1"},
+                }
+            ],
+        },
+        surface_graph=SurfaceGraphState.for_target(TARGET_URL),
+    )
+    objective = GraphObjective.create(
+        family="web_application_assessment",
+        instruction="Post-auth recon and discovery",
+        endpoint="/admin",
+        strategy="post_auth_discovery",
+        expected_signal="unlocked surface",
+    )
+    coordinator = SimpleNamespace(
+        state=SimpleNamespace(
+            model_requests_started=1,
+            nodes={"worker-1": SimpleNamespace(objective=objective)},
+        )
+    )
+    phase = {"step": 0}
+
+    def fake_execute_action(
+        action: dict[str, object],
+        **kwargs: object,
+    ) -> ActionResult:
+        del action
+        working_state = kwargs["state"]
+        assert isinstance(working_state, AgentState)
+        assert working_state is not state
+        phase["step"] += 1
+        if phase["step"] == 1:
+            working_state.surface["auth_epoch"] = 3
+            working_state.surface["post_auth_recon_epoch"] = 2
+            working_state.surface["authenticated"] = True
+            working_state.surface["post_auth_unlocked_paths"] = [
+                "/existing-unlocked",
+                *[f"/unlocked-{i}" for i in range(70)],
+                "/unlocked-69",
+            ]
+            working_state.surface["auth_credential_digests"] = [
+                "digest-0",
+                *[f"digest-{i}" for i in range(1, 40)],
+                "digest-39",
+            ]
+            working_state.surface["source_informed_signal_lineage"] = [
+                {
+                    "kind": "endpoints",
+                    "value": "/api/a",
+                    "source_kind": "source_informed_agent_http_response",
+                    "evidence_refs": ["obs-0", "obs-1"],
+                },
+                {
+                    "kind": "parameters",
+                    "value": "account_id",
+                    "source_kind": "source_informed_agent_http_response",
+                    "evidence_refs": ["obs-2"],
+                },
+            ]
+            working_state.surface["pages"] = [
+                {
+                    "url": f"{TARGET_URL}/admin",
+                    "final_url": f"{TARGET_URL}/admin",
+                    "status": 200,
+                    "forms": [{"action": "/admin/update", "method": "POST"}],
+                    "links": ["/admin/users"],
+                },
+                {
+                    "url": f"{TARGET_URL}/admin/users",
+                    "final_url": f"{TARGET_URL}/admin/users",
+                    "status": 200,
+                    "forms": [],
+                    "links": [],
+                },
+            ]
+            working_state.surface["forms"] = [
+                {"method": "POST", "action": f"{TARGET_URL}/login", "id": "login-form"},
+                {"method": "POST", "action": f"{TARGET_URL}/admin/update", "id": "admin-form"},
+            ]
+            working_state.surface["request_templates"] = [
+                {
+                    "method": "POST",
+                    "url": f"{TARGET_URL}/api/admin/export",
+                    "selector": "",
+                    "fields": {"format": "csv"},
+                }
+            ]
+            working_state.last_observation = {"observation_id": "obs-step-1"}
+            return ActionResult(ok=True, observation="post-auth recon completed")
+
+        # Step 2: simulate a stale worker finishing later with lower epochs & 302 stub.
+        working_state.surface["auth_epoch"] = 1
+        working_state.surface["post_auth_recon_epoch"] = 0
+        working_state.surface["authenticated"] = False
+        working_state.surface["pages"] = [
+            {
+                "url": f"{TARGET_URL}/admin",
+                "final_url": f"{TARGET_URL}/login",
+                "status": 302,
+                "forms": [],
+                "links": [],
+            }
+        ]
+        working_state.surface["forms"] = [
+            {"method": "POST", "action": f"{TARGET_URL}/admin/update", "id": "admin-form"},
+            {"method": "POST", "action": f"{TARGET_URL}/profile/edit", "id": "profile-form"},
+        ]
+        working_state.surface["request_templates"] = [
+            {
+                "method": "POST",
+                "url": f"{TARGET_URL}/api/admin/export",
+                "selector": "",
+                "fields": {"scope": "all"},
+            }
+        ]
+        working_state.last_observation = {"observation_id": "obs-step-2"}
+        return ActionResult(ok=True, observation="stale worker completed")
+
+    monkeypatch.setattr(production, "execute_action", fake_execute_action)
+    workspace = AgentWorkspace.open(tmp_path / "auth-merge-workspace")
+    action_call = PersistentAgentActionCall(
+        target_url=TARGET_URL,
+        base_model_requests=0,
+        coordinator=coordinator,
+        runtime=VerifiedFakeToolRuntime(),
+        state=state,
+        workspace=workspace,
+        audit=object(),  # type: ignore[arg-type]
+        engagement_id=ENGAGEMENT_ID,
+        proof_recognition_enabled=True,
+    )
+
+    action_call(node_id="worker-1", action={"action": "run_probe"}, action_id="act-1")
+    action_call(node_id="worker-1", action={"action": "run_probe"}, action_id="act-2")
+
+    assert state.surface["auth_epoch"] == 3
+    assert state.surface["post_auth_recon_epoch"] == 2
+    assert state.surface["authenticated"] is True
+
+    unlocked = state.surface["post_auth_unlocked_paths"]
+    assert isinstance(unlocked, list)
+    assert len(unlocked) == 64
+    assert len(set(unlocked)) == 64
+    assert unlocked[-1] == "/unlocked-69"
+
+    digests = state.surface["auth_credential_digests"]
+    assert isinstance(digests, list)
+    assert len(digests) == 32
+    assert len(set(digests)) == 32
+    assert digests[-1] == "digest-39"
+
+    lineage = state.surface["source_informed_signal_lineage"]
+    assert isinstance(lineage, list)
+    assert len(lineage) == 2
+    by_pair = {(item["kind"], item["value"]): item for item in lineage}
+    assert by_pair[("endpoints", "/api/a")]["evidence_refs"] == ["obs-0", "obs-1"]
+    assert by_pair[("parameters", "account_id")]["evidence_refs"] == ["obs-2"]
+
+    pages = state.surface["pages"]
+    assert isinstance(pages, list)
+    pages_by_url = {page["url"]: page for page in pages}
+    assert pages_by_url[f"{TARGET_URL}/admin"]["status"] == 200
+    assert f"{TARGET_URL}/admin/users" in pages_by_url
+
+    forms = state.surface["forms"]
+    assert isinstance(forms, list)
+    assert {form["id"] for form in forms} == {"login-form", "admin-form", "profile-form"}
+    assert len(forms) == 3
+
+    templates = state.surface["request_templates"]
+    assert isinstance(templates, list)
+    export_templates = [
+        item for item in templates if item["url"] == f"{TARGET_URL}/api/admin/export"
+    ]
+    assert len(export_templates) == 1
+    assert export_templates[0]["fields"] == {"format": "csv", "scope": "all"}
+
+
+def test_persistent_action_call_probe_scope_merges_auth_metadata_without_leaking_scoped_surface(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = AgentState(
+        surface={
+            "pages": [{"url": f"{TARGET_URL}/dashboard", "status": 200}],
+            "endpoints": [{"url": f"{TARGET_URL}/dashboard", "sources": ["recon"]}],
+            "forms": [{"method": "GET", "action": f"{TARGET_URL}/dashboard", "id": "dash-form"}],
+        },
+        surface_graph=SurfaceGraphState.for_target(TARGET_URL),
+    )
+    objective = GraphObjective.create(
+        family="sql_injection",
+        instruction="Test SQL differential on search",
+        endpoint=f"{TARGET_URL}/search",
+        inputs=("query",),
+        strategy="sqli_differential",
+        expected_signal="SQL differential",
+    )
+    coordinator = SimpleNamespace(
+        state=SimpleNamespace(
+            model_requests_started=1,
+            nodes={"worker-sqli": SimpleNamespace(objective=objective)},
+        )
+    )
+
+    def fake_execute_action(
+        action: dict[str, object],
+        **kwargs: object,
+    ) -> ActionResult:
+        del action
+        working_state = kwargs["state"]
+        assert isinstance(working_state, AgentState)
+        # Confirm probe scoping was applied to working_state.
+        assert working_state.surface["pages"] == []
+        assert working_state.surface["endpoints"][0]["sources"] == ["graph_objective"]
+        working_state.surface["auth_epoch"] = 4
+        working_state.surface["post_auth_recon_epoch"] = 4
+        working_state.surface["authenticated"] = True
+        working_state.surface["post_auth_unlocked_paths"] = ["/scoped-unlocked"]
+        working_state.surface["auth_credential_digests"] = ["scoped-digest"]
+        working_state.surface["source_informed_signal_lineage"] = [
+            {
+                "kind": "endpoints",
+                "value": "/search",
+                "source_kind": "source_informed_agent_http_response",
+                "evidence_refs": ["obs-scoped"],
+            }
+        ]
+        working_state.last_observation = {"observation_id": "obs-scoped"}
+        return ActionResult(ok=True, observation="scoped probe finished")
+
+    monkeypatch.setattr(production, "execute_action", fake_execute_action)
+    workspace = AgentWorkspace.open(tmp_path / "scoped-auth-workspace")
+    action_call = PersistentAgentActionCall(
+        target_url=TARGET_URL,
+        base_model_requests=0,
+        coordinator=coordinator,
+        runtime=VerifiedFakeToolRuntime(),
+        state=state,
+        workspace=workspace,
+        audit=object(),  # type: ignore[arg-type]
+        engagement_id=ENGAGEMENT_ID,
+        proof_recognition_enabled=True,
+    )
+
+    action_call(
+        node_id="worker-sqli",
+        action={"action": "run_probe", "probe": "sqli_differential"},
+        action_id="act-sqli",
+    )
+
+    assert state.surface["auth_epoch"] == 4
+    assert state.surface["post_auth_recon_epoch"] == 4
+    assert state.surface["authenticated"] is True
+    assert state.surface["post_auth_unlocked_paths"] == ["/scoped-unlocked"]
+    assert state.surface["auth_credential_digests"] == ["scoped-digest"]
+    assert len(state.surface["source_informed_signal_lineage"]) == 1
+    # Synthetic probe-scoped surface entries must NOT leak back into state.surface.
+    assert state.surface["pages"] == [{"url": f"{TARGET_URL}/dashboard", "status": 200}]
+    assert state.surface["endpoints"] == [{"url": f"{TARGET_URL}/dashboard", "sources": ["recon"]}]
+    assert state.surface["forms"] == [
+        {"method": "GET", "action": f"{TARGET_URL}/dashboard", "id": "dash-form"}
+    ]

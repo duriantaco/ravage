@@ -1792,26 +1792,27 @@ def test_authenticated_prompt_exposes_only_managed_http_lanes(
             brief_path=brief_path,
             target_url=_TARGET,
             state=state,
-            settings=AIWebAgentSettings(authentication=owner),
+            settings=AIWebAgentSettings(authentication=owner, use_native_tools=False),
             route=_route(),
         )
     finally:
         owner.close()
 
     system = messages[0]["content"]
+    static_ref = ai_agent._parse_static_reference(system)
     user = json.loads(messages[1]["content"])
     assert "managed HTTP probe or managed verification replay" in system
-    assert "run_command" not in user["action_schema"]
-    assert "run_python" not in user["action_schema"]
-    assert user["managed_http_identity"] == {
+    assert "run_command" not in static_ref["action_schema"]
+    assert "run_python" not in static_ref["action_schema"]
+    assert static_ref["managed_http_identity"] == {
         "control_actions": ["final"],
         "identity_alias": "service",
         "managed_http_actions": ["http_request", "run_probe", "validate_poc"],
         "mode": "identity:service",
         "request_lane": "managed_http",
     }
-    assert user["managed_http_identity"] != "[REDACTED]"
-    guidance = "\n".join(str(item).casefold() for item in user["tool_guidance"])
+    assert static_ref["managed_http_identity"] != "[REDACTED]"
+    guidance = "\n".join(str(item).casefold() for item in static_ref["tool_guidance"])
     for forbidden in ("run_command", "run_python", "curl", "python", "docker", "ssh"):
         assert forbidden not in guidance
     assert "http validate_poc supports sql_injection" in guidance
@@ -1823,7 +1824,7 @@ def test_authenticated_prompt_exposes_only_managed_http_lanes(
         "run_probe surface_map to fetch common paths and summarize notable pages."
     ]
     probe_modes = {
-        str(item["name"]): str(item["session_mode"]) for item in user["available_probes"]
+        str(item["name"]): str(item["session_mode"]) for item in static_ref["available_probes"]
     }
     assert probe_modes["surface_map"] == "identity:service"
     assert probe_modes["default_credentials"] == "anonymous:probe-required"
@@ -1831,7 +1832,7 @@ def test_authenticated_prompt_exposes_only_managed_http_lanes(
     assert probe_modes["stateful_session"] == "anonymous:probe-required"
     assert "captcha_form_state" not in probe_modes
     assert "dom_execution" not in probe_modes
-    assert user["unavailable_authenticated_probes"] == [
+    assert static_ref["unavailable_authenticated_probes"] == [
         {
             "name": "browser_boundary",
             "reason": (

@@ -224,6 +224,7 @@ class _RouteFact:
     query_facts: tuple[_QueryFact, ...] = ()
     supporting_requirements: tuple[_SourceRequirement, ...] = ()
     owner: tuple[str, ...] = ()
+    handler_line: int | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -332,6 +333,17 @@ class _ServerCallback:
     required_lines: frozenset[int]
 
 
+@dataclass(frozen=True, slots=True)
+class SourceNavigationRoute:
+    """Read-only route handler location derived from structural route facts."""
+
+    method: str
+    route: str
+    relative_file: str
+    start_line: int
+    end_line: int | None = None
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class SourceNavigationPolicy:
     """Exact route facts derived from one immutable repository snapshot."""
@@ -347,6 +359,41 @@ class SourceNavigationPolicy:
     @property
     def query_name_count(self) -> int:
         return len({query.name for fact in self._facts for query in fact.query_facts})
+
+    def route_locations(self) -> tuple[SourceNavigationRoute, ...]:
+        """Return sorted, deduplicated route handler locations from structural facts."""
+        seen: set[SourceNavigationRoute] = set()
+        for fact in self._facts:
+            if type(fact.handler_line) is int and fact.handler_line >= 1:
+                start_line = fact.handler_line
+                end_line: int | None = None
+            elif fact.handler_line is None and fact.required_lines:
+                start_line = min(fact.required_lines)
+                max_line = max(fact.required_lines)
+                end_line = max_line if max_line > start_line else None
+            else:
+                continue
+            seen.add(
+                SourceNavigationRoute(
+                    method=fact.method,
+                    route=fact.path,
+                    relative_file=fact.source_file,
+                    start_line=start_line,
+                    end_line=end_line,
+                )
+            )
+        return tuple(
+            sorted(
+                seen,
+                key=lambda item: (
+                    item.relative_file,
+                    item.start_line,
+                    item.end_line if item.end_line is not None else 0,
+                    item.route,
+                    item.method,
+                ),
+            )
+        )
 
     def authorized_http_routes(
         self,
@@ -1143,6 +1190,7 @@ def _python_direct_route_facts(
                 required_lines=fragment.required_lines,
                 query_facts=fragment.query_facts,
                 owner=("python-direct", fragment.source_file, fragment.receiver_name),
+                handler_line=fragment.function_line,
             )
             for method in fragment.methods
         )
@@ -2828,6 +2876,7 @@ def _append_python_composed_facts(
             required_lines=primary,
             query_facts=fragment.query_facts,
             supporting_requirements=supporting,
+            handler_line=fragment.function_line,
         )
         for method in fragment.methods
     )
@@ -5171,6 +5220,7 @@ def _script_registered_routes(  # noqa: PLR0913
                     queries,
                 ),
                 owner=("script", source_file, receiver.value),
+                handler_line=receiver.line,
             )
         )
     return facts
@@ -5439,6 +5489,7 @@ def _script_pathname_routes(  # noqa: C901, PLR0913
                     function_bodies=function_bodies,
                 ),
                 owner=("script-native", source_file, str(callback.body_start)),
+                handler_line=route_argument.line,
             )
         )
     return facts
@@ -5952,5 +6003,6 @@ def _safe_query_name(value: object) -> str:
 __all__ = [
     "SourceNavigationEvidence",
     "SourceNavigationPolicy",
+    "SourceNavigationRoute",
     "build_source_navigation_policy",
 ]

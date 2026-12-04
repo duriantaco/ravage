@@ -903,7 +903,9 @@ class ScopedGraphHttpExecutor:
         self._pins = pins
         self._session_dirty = session_dirty
         self._pin_lock = threading.Lock()
-        self._execution_lock = threading.Lock()
+        self._auth_session_lock = threading.Lock()
+        self._state_file_lock = threading.Lock()
+        self._last_persisted_request_count = request_count
         self._clock = clock
         self._gate = _RequestGate(
             profile,
@@ -922,35 +924,41 @@ class ScopedGraphHttpExecutor:
     @property
     def session_dirty(self) -> bool:
         """Whether an anonymous cookie jar changed since its last clean start."""
-        return self._session_dirty
+        with self._state_file_lock:
+            return self._session_dirty
 
     def mark_session_dirty(self) -> None:
-        if self._session_dirty:
-            return
-        self._session_dirty = True
-        self._persist_state(self.request_count)
+        count = self.request_count
+        with self._state_file_lock:
+            if self._session_dirty:
+                return
+            self._session_dirty = True
+            self._persist_state_locked(count)
 
     def clear_session_dirty(self) -> None:
-        if not self._session_dirty:
-            return
-        self._session_dirty = False
-        self._persist_state(self.request_count)
+        count = self.request_count
+        with self._state_file_lock:
+            if not self._session_dirty:
+                return
+            self._session_dirty = False
+            self._persist_state_locked(count)
 
     def close(self) -> None:
-        transport = self.transport
-        if isinstance(transport, ManagedAuthenticationScopedHttpTransport):
-            try:
-                transport.close()
-            except BaseException as exc:
+        with self._auth_session_lock:
+            transport = self.transport
+            if isinstance(transport, ManagedAuthenticationScopedHttpTransport):
+                try:
+                    transport.close()
+                except BaseException as exc:
+                    if self.authentication is not None:
+                        _cleanup_preserving(
+                            exc,
+                            lambda: self.authentication.configure_request_gate(None),
+                            message="managed authentication gate cleanup also failed",
+                        )
+                    raise
                 if self.authentication is not None:
-                    _cleanup_preserving(
-                        exc,
-                        lambda: self.authentication.configure_request_gate(None),
-                        message="managed authentication gate cleanup also failed",
-                    )
-                raise
-            if self.authentication is not None:
-                self.authentication.configure_request_gate(None)
+                    self.authentication.configure_request_gate(None)
 
     def __call__(
         self,
@@ -961,14 +969,22 @@ class ScopedGraphHttpExecutor:
         source_informed: bool = False,
         _deadline_monotonic: float | None = None,
     ) -> ActionExecution:
-        with self._execution_lock:
-            return self._execute(
-                node_id=node_id,
-                arguments=arguments,
-                action_id=action_id,
-                source_informed=source_informed,
-                _deadline_monotonic=_deadline_monotonic,
-            )
+        if self.authentication is not None:
+            with self._auth_session_lock:
+                return self._execute(
+                    node_id=node_id,
+                    arguments=arguments,
+                    action_id=action_id,
+                    source_informed=source_informed,
+                    _deadline_monotonic=_deadline_monotonic,
+                )
+        return self._execute(
+            node_id=node_id,
+            arguments=arguments,
+            action_id=action_id,
+            source_informed=source_informed,
+            _deadline_monotonic=_deadline_monotonic,
+        )
 
     def _execute(  # noqa: C901, PLR0912, PLR0915 - redirect/retry lifecycle.
         self,
@@ -1047,7 +1063,7 @@ class ScopedGraphHttpExecutor:
                     self._verify_dns_pin(url)
                 attempt_index = 0
                 while True:
-                    request_count_before = self.request_count
+                    dispatch_committed = [False]
                     try:
                         dispatch = self._dispatch_request(
                             method=method,
@@ -1058,6 +1074,7 @@ class ScopedGraphHttpExecutor:
                             attempt_index=attempt_index,
                             action_budget=action_budget,
                             _deadline_monotonic=_deadline_monotonic,
+                            _dispatch_committed=dispatch_committed,
                         )
                     except BaseException as exc:
                         # The gate commits at the physical dispatch boundary. If
@@ -1065,7 +1082,7 @@ class ScopedGraphHttpExecutor:
                         # matching traffic half before preserving the interrupt.
                         if (
                             self.authentication is None
-                            and self.request_count > request_count_before
+                            and dispatch_committed[0]
                         ):
                             interrupted = ScopedHttpTransportResponse(
                                 status=None,
@@ -1281,9 +1298,10 @@ class ScopedGraphHttpExecutor:
         attempt_index: int,
         action_budget: _ActionRequestBudget,
         _deadline_monotonic: float | None,
+        _dispatch_committed: list[bool] | None = None,
     ) -> _ScopedDispatch:
-        self._managed_request_acquisitions.clear()
         if self.authentication is not None:
+            self._managed_request_acquisitions.clear()
             request_timeout = _deadline_bounded_timeout(
                 timeout,
                 _deadline_monotonic,
@@ -1308,11 +1326,14 @@ class ScopedGraphHttpExecutor:
                 attempt_index=attempt_index,
                 action_budget=action_budget,
                 _deadline_monotonic=_deadline_monotonic,
+                _dispatch_committed=_dispatch_committed,
             )
         action_budget.require_available()
         sequence, delay = self._gate.acquire(
             _deadline_monotonic=_deadline_monotonic,
         )
+        if _dispatch_committed is not None:
+            _dispatch_committed[0] = True
         action_budget.commit()
         request_timeout = _deadline_bounded_timeout(
             timeout,
@@ -1340,6 +1361,7 @@ class ScopedGraphHttpExecutor:
         attempt_index: int,
         action_budget: _ActionRequestBudget,
         _deadline_monotonic: float | None,
+        _dispatch_committed: list[bool] | None = None,
     ) -> _ScopedDispatch:
         policy = self.traffic_policy
         if policy is None:
@@ -1430,6 +1452,12 @@ class ScopedGraphHttpExecutor:
             )
             raise
         action_budget.commit()
+
+        def _commit_gate_after_interrupt() -> None:
+            self._gate.acquire(pace=False)
+            if _dispatch_committed is not None:
+                _dispatch_committed[0] = True
+
         try:
             request_timeout = _deadline_bounded_timeout(
                 timeout,
@@ -1447,7 +1475,7 @@ class ScopedGraphHttpExecutor:
             )
             _cleanup_preserving(
                 exc,
-                lambda: self._gate.acquire(pace=False),
+                _commit_gate_after_interrupt,
                 message="graph HTTP state could not close expired dispatch",
             )
             raise
@@ -1466,7 +1494,7 @@ class ScopedGraphHttpExecutor:
             )
             _cleanup_preserving(
                 exc,
-                lambda: self._gate.acquire(pace=False),
+                _commit_gate_after_interrupt,
                 message="graph HTTP state could not record dispatch",
             )
             raise
@@ -1483,7 +1511,7 @@ class ScopedGraphHttpExecutor:
             )
             _cleanup_preserving(
                 exc,
-                lambda: self._gate.acquire(pace=False),
+                _commit_gate_after_interrupt,
                 message="graph HTTP state could not record dispatch",
             )
             raise
@@ -1655,11 +1683,16 @@ class ScopedGraphHttpExecutor:
                     f"remote HTTP DNS resolution rejected an address: {exc}"
                 ) from exc
         key = (host.lower(), port)
+        pin_added = False
         with self._pin_lock:
-            pinned = self._pins.setdefault(key, addresses)
-            if addresses != pinned:
+            pinned = self._pins.get(key)
+            if pinned is None:
+                self._pins[key] = addresses
+                pin_added = True
+            elif addresses != pinned:
                 raise ScopedHttpError("remote HTTP DNS resolution changed after pinning")
-        self._persist_state(self.request_count)
+        if pin_added and self.state_path is not None:
+            self._persist_state(self.request_count)
 
     def _validated_transport_pins(self, host: str, port: int) -> tuple[str, ...]:
         key = (host.lower(), port)
@@ -1752,6 +1785,14 @@ class ScopedGraphHttpExecutor:
     def _persist_state(self, request_count: int) -> None:
         if self.state_path is None:
             return
+        with self._state_file_lock:
+            self._persist_state_locked(request_count)
+
+    def _persist_state_locked(self, request_count: int) -> None:
+        if self.state_path is None:
+            return
+        effective_count = max(request_count, self._last_persisted_request_count)
+        self._last_persisted_request_count = effective_count
         with self._pin_lock:
             pins = [
                 {
@@ -1765,7 +1806,7 @@ class ScopedGraphHttpExecutor:
             "version": _HTTP_STATE_VERSION,
             "target_identity": self._target_identity,
             "profile": self.profile.to_json(),
-            "request_count": request_count,
+            "request_count": effective_count,
             "dns_pins": pins,
             "session_dirty": self._session_dirty,
         }

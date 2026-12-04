@@ -1215,6 +1215,10 @@ def _command_label(record: dict[str, Any]) -> str:
         status = payload.get("status")
         suffix = _status_suffix(status)
         return f"{method} {path}{suffix}".strip()
+    if kind == "tool_oast_callback":
+        operation = str(payload.get("operation") or "").strip().lower()
+        if operation in {"allocate", "poll"}:
+            return f"OAST {operation}"
     return _STEP_LABELS.get(kind) or _tool_label(kind)
 
 
@@ -1249,6 +1253,16 @@ def _command_detail(record: dict[str, Any]) -> str:
         flag = payload.get("flag")
         if isinstance(flag, str):
             return flag
+    if kind == "tool_oast_callback":
+        operation = str(payload.get("operation") or "").strip().lower()
+        if operation == "allocate":
+            protocol = str(payload.get("protocol") or "").strip().lower()
+            if protocol in {"http", "dns"}:
+                return protocol
+        elif operation == "poll":
+            hit_count = payload.get("hit_count")
+            if isinstance(hit_count, int) and not isinstance(hit_count, bool) and hit_count >= 0:
+                return f"{hit_count} hit" if hit_count == 1 else f"{hit_count} hits"
     return ""
 
 
@@ -1271,6 +1285,8 @@ _STEP_LABELS = {
     "tool_run_python": "Run Python helper",
     "tool_run_probe": "Run probe",
     "tool_validate_poc": "Validate proof of concept",
+    "tool_oast_callback": "OAST callback",
+    "oast_callback_observed": "Observe OAST callback",
 }
 
 _WORKSPACE_STEP_KINDS = frozenset({"action_started", "http_step", "agent_final"})

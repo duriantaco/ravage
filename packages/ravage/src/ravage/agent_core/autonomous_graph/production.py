@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
+import inspect
 import json
 import os
 import threading
@@ -14,6 +16,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ravage.agent_core.agent_state import (
@@ -62,10 +65,12 @@ from ravage.agent_core.autonomous_graph.model_bridge import (
     graph_role_model_policy_key,
     graph_route_instructions,
     select_graph_model_portfolio,
+    select_graph_role_model_portfolios,
 )
 from ravage.agent_core.autonomous_graph.models import (
     GraphAgentRole,
     GraphNodeStatus,
+    GraphObjective,
     GraphStatus,
 )
 from ravage.agent_core.autonomous_graph.operational_profile import (
@@ -136,7 +141,7 @@ if TYPE_CHECKING:
     from ravage.agent_core.action_executor import ActionResult
     from ravage.agent_core.ai_agent import AIWebAgentSettings
     from ravage.agent_core.autonomous_graph.model_bridge import GraphModelEndpoint
-    from ravage.agent_core.autonomous_graph.models import GraphObjective, GraphState
+    from ravage.agent_core.autonomous_graph.models import GraphState
     from ravage.agent_core.autonomous_graph.seed_portfolio import SeedPortfolio
     from ravage.agent_core.autonomous_graph.worker import GraphComplete
     from ravage.agent_core.frontier_route import (
@@ -151,6 +156,13 @@ _MAX_TRANSCRIPT_CHARS = 80_000
 _MAX_STATE_ACTIONS = 200
 _MAX_STATE_ATTEMPTS = 200
 _MAX_SURFACE_GRAPH_ERRORS = 32
+_MAX_POST_AUTH_UNLOCKED_PATHS = 64
+_MAX_AUTH_CREDENTIAL_DIGESTS = 32
+_MAX_SOURCE_INFORMED_SIGNAL_LINEAGE = 256
+_MAX_LINEAGE_EVIDENCE_REFS = 16
+_MAX_SURFACE_PAGES = 64
+_MAX_SURFACE_MAPPINGS = 256
+_MAX_SURFACE_ENDPOINTS = 512
 _WORKSPACE_RUN_ID = "workspace:autonomous-graph"
 _GRAPH_EXECUTION_TOOLS = frozenset(
     {
@@ -372,6 +384,8 @@ class PersistentAgentActionCall:
         allowed_action_tools: frozenset[str] | None = None,
         authentication: ManagedAttackAuthentication | None = None,
         traffic_policy: TrafficPolicyController | None = None,
+        state_lock: threading.RLock | None = None,
+        oast_client: Any = None,
     ) -> None:
         self.target_url = target_url
         self.base_model_requests = base_model_requests
@@ -385,6 +399,8 @@ class PersistentAgentActionCall:
         self.allowed_action_tools = allowed_action_tools
         self.authentication = authentication
         self.traffic_policy = traffic_policy
+        self._state_lock = state_lock if state_lock is not None else threading.RLock()
+        self.oast_client = oast_client
 
     def __call__(
         self,
@@ -399,13 +415,20 @@ class PersistentAgentActionCall:
             raise GraphProductionError(detail)
         graph_state = cast("GraphState", getattr(self.coordinator, "state", None))
         graph_requests = int(getattr(graph_state, "model_requests_started", 0))
-        self.state.turn = self.base_model_requests + graph_requests
         objective = graph_state.nodes[node_id].objective
-        probe_scope = scope_graph_probe_state(
-            self.state,
-            objective=objective,
-            action=action,
-        )
+        with self._state_lock:
+            self.state.turn = self.base_model_requests + graph_requests
+            probe_scope = scope_graph_probe_state(
+                self.state,
+                objective=objective,
+                action=action,
+            )
+            working_state = (
+                probe_scope.state
+                if probe_scope.applied
+                else AgentState.from_json(self.state.to_json())
+            )
+            working_state.surface = copy.deepcopy(working_state.surface)
         if probe_scope.applied:
             self.workspace.record_event(
                 kind="graph_probe_scope",
@@ -422,7 +445,7 @@ class PersistentAgentActionCall:
             payload={
                 "node_id": node_id,
                 "action_id": action_id,
-                "action_kind": str(action.get("action") or ""),
+                "action_kind": action_kind,
             },
         )
         try:
@@ -430,7 +453,7 @@ class PersistentAgentActionCall:
                 action,
                 target_url=self.target_url,
                 runtime=self.runtime,
-                state=probe_scope.state,
+                state=working_state,
                 workspace=self.workspace,
                 audit=self.audit,  # type: ignore[arg-type]
                 engagement_id=self.engagement_id,
@@ -441,6 +464,7 @@ class PersistentAgentActionCall:
                 action_id=action_id,
                 authentication=self.authentication,
                 traffic_policy=self.traffic_policy,
+                oast_client=self.oast_client,
             )
         except BaseException as exc:
             with suppress(BaseException):
@@ -449,38 +473,50 @@ class PersistentAgentActionCall:
                     payload={
                         "node_id": node_id,
                         "action_id": action_id,
-                        "action_kind": str(action.get("action") or ""),
+                        "action_kind": action_kind,
                         "error_type": type(exc).__name__,
                     },
                 )
             raise
-        if probe_scope.applied:
-            self.state.last_observation = dict(probe_scope.state.last_observation)
-            merge_signals(self.state, probe_scope.state.signals)
-            self.state.surface_graph.merge_snapshot(probe_scope.state.surface_graph)
+        with self._state_lock:
+            self.state.last_observation = dict(working_state.last_observation)
+            merge_signals(self.state, working_state.signals)
+            self.state.surface_graph.merge_snapshot(working_state.surface_graph)
+            _merge_working_surface_into_state(
+                self.state.surface,
+                working_state.surface,
+                merge_non_graph_entries=not probe_scope.applied,
+            )
             self.state.surface = project_surface_graph(
                 self.state.surface_graph,
                 self.state.surface,
             )
-        _remember_graph_action(
-            state=self.state,
-            node_id=node_id,
-            action=action,
-            result=result,
-            action_id=action_id,
-        )
-        save_agent_state(
-            self.workspace.state_path,
-            target_url=self.target_url,
-            state=self.state,
-        )
-        observation_id = str(probe_scope.state.last_observation.get("observation_id") or "").strip()
+            for flag in working_state.flags:
+                append_unique(self.state.flags, flag, limit=20)
+            for fact in working_state.facts:
+                append_unique(self.state.facts, fact, limit=80)
+            for primitive, count in working_state.primitives.items():
+                if count > self.state.primitives.get(primitive, 0):
+                    self.state.primitives[primitive] = count
+            _remember_graph_action(
+                state=self.state,
+                node_id=node_id,
+                action=action,
+                result=result,
+                action_id=action_id,
+            )
+            save_agent_state(
+                self.workspace.state_path,
+                target_url=self.target_url,
+                state=self.state,
+            )
+        observation_id = str(working_state.last_observation.get("observation_id") or "").strip()
         self.workspace.record_event(
             kind="autonomous_graph_action_finished",
             payload={
                 "node_id": node_id,
                 "action_id": action_id,
-                "action_kind": str(action.get("action") or ""),
+                "action_kind": action_kind,
                 "outcome": result.outcome,
                 "ok": result.ok,
                 "timed_out": result.timed_out,
@@ -554,6 +590,13 @@ def run_autonomous_graph_route(  # noqa: PLR0913 - public route boundary.
         _graph_objective(objective, flag_objective=flag_objective)
         for objective in frontier_objectives
     )
+    if not graph_objectives and base.model_requests == 0:
+        graph_objectives = _brief_initial_discovery_objectives(
+            brief=brief,
+            target_url=target_url,
+            limit=route_config.max_seeded_objectives,
+            flag_objective=flag_objective,
+        )
     if not graph_objectives:
         raise GraphProductionError("frozen base produced no graph objectives")
     root_objective = coordinator_objective(
@@ -562,6 +605,7 @@ def run_autonomous_graph_route(  # noqa: PLR0913 - public route boundary.
     )
 
     model_endpoints = select_graph_model_portfolio(settings)
+    role_endpoints = _select_role_model_endpoints(settings)
     return asyncio.run(
         _run_graph_route(
             brief=brief,
@@ -573,6 +617,7 @@ def run_autonomous_graph_route(  # noqa: PLR0913 - public route boundary.
             root_objective=root_objective,
             graph_objectives=graph_objectives,
             model_endpoints=model_endpoints,
+            role_endpoints=role_endpoints,
             base_state=base_state,
             seed_portfolio=seed_portfolio,
             flag_objective=flag_objective,
@@ -603,54 +648,63 @@ class _SurfaceGraphTrafficBinding:
     traffic: GraphTrafficLifecycle
     state: AgentState
     record_event: Callable[..., object] | None = None
+    state_lock: threading.RLock = field(default_factory=threading.RLock)
     errors: list[str] = field(default_factory=list)
     dirty: bool = False
     finalized: bool = False
 
     def ingest(self, exchange: CapturedHttpExchange) -> None:
-        if self.finalized:
-            return
-        try:
-            ingest_captured_exchanges(self.state.surface_graph, (exchange,))
-        except Exception as exc:  # noqa: BLE001 - graph enrichment cannot break capture.
-            self.remember("exchange", exc)
-        else:
-            self.dirty = True
+        with self.state_lock:
+            if self.finalized:
+                return
+            try:
+                ingest_captured_exchanges(self.state.surface_graph, (exchange,))
+            except Exception as exc:  # noqa: BLE001 - graph enrichment cannot break capture.
+                self.remember("exchange", exc)
+            else:
+                self.dirty = True
 
     def project(self, *, stage: str) -> None:
-        if not self.dirty:
-            return
-        try:
-            self.state.surface = project_surface_graph(
-                self.state.surface_graph,
-                self.state.surface,
-            )
-        except Exception as exc:  # noqa: BLE001 - preserve the canonical graph for later repair.
-            self.remember(stage, exc)
-        else:
-            self.dirty = False
+        with self.state_lock:
+            if not self.dirty:
+                return
+            try:
+                self.state.surface = project_surface_graph(
+                    self.state.surface_graph,
+                    self.state.surface,
+                )
+            except Exception as exc:  # noqa: BLE001 - preserve the canonical graph for later repair.
+                self.remember(stage, exc)
+            else:
+                self.dirty = False
 
     def finalize(self) -> None:
-        if self.finalized:
-            return
+        with self.state_lock:
+            if self.finalized:
+                return
         with suppress(Exception):
             self.traffic.recorder.set_exchange_sink(None)
-        self.project(stage="final_projection")
-        self.finalized = True
+        with self.state_lock:
+            if self.finalized:
+                return
+            self.project(stage="final_projection")
+            self.finalized = True
+            errors = tuple(self.errors)
         callback = self.record_event
-        if self.errors and callable(callback):
+        if errors and callable(callback):
             with suppress(Exception):
                 callback(
                     kind="surface_graph_ingest_warning",
                     payload={
-                        "error_count": len(self.errors),
-                        "error_kinds": sorted(set(self.errors)),
+                        "error_count": len(errors),
+                        "error_kinds": sorted(set(errors)),
                     },
                 )
 
     def remember(self, stage: str, error: Exception) -> None:
-        if len(self.errors) < _MAX_SURFACE_GRAPH_ERRORS:
-            self.errors.append(f"{stage}:{type(error).__name__}")
+        with self.state_lock:
+            if len(self.errors) < _MAX_SURFACE_GRAPH_ERRORS:
+                self.errors.append(f"{stage}:{type(error).__name__}")
 
 
 def _bind_surface_graph_traffic(
@@ -659,30 +713,34 @@ def _bind_surface_graph_traffic(
     state: AgentState,
     target_url: str,
     record_event: Callable[..., object] | None = None,
+    state_lock: threading.RLock | None = None,
 ) -> _SurfaceGraphTrafficBinding:
     """Bind managed exchanges after validating graph identity and batch projection."""
+    lock = state_lock if state_lock is not None else threading.RLock()
     expected = SurfaceGraphState.for_target(target_url)
-    if (
-        state.surface_graph.target_origin
-        and state.surface_graph.target_origin != expected.target_origin
-    ):
-        raise GraphProductionError("surface graph belongs to a different target origin")
-    if not state.surface_graph.target_origin:
-        state.surface_graph = expected
-    binding = _SurfaceGraphTrafficBinding(
-        traffic=traffic,
-        state=state,
-        record_event=record_event,
-    )
-    captured = SurfaceGraphState.for_target(target_url)
-    for exchange in traffic.store.exchanges():
-        try:
-            ingest_captured_exchanges(captured, (exchange,))
-        except Exception as exc:  # noqa: BLE001 - one malformed exchange cannot break resume.
-            binding.remember("resume_exchange", exc)
-    state.surface_graph.merge_snapshot(captured)
-    binding.dirty = bool(state.surface_graph.operations)
-    binding.project(stage="resume_projection")
+    with lock:
+        if (
+            state.surface_graph.target_origin
+            and state.surface_graph.target_origin != expected.target_origin
+        ):
+            raise GraphProductionError("surface graph belongs to a different target origin")
+        if not state.surface_graph.target_origin:
+            state.surface_graph = expected
+        binding = _SurfaceGraphTrafficBinding(
+            traffic=traffic,
+            state=state,
+            record_event=record_event,
+            state_lock=lock,
+        )
+        captured = SurfaceGraphState.for_target(target_url)
+        for exchange in traffic.store.exchanges():
+            try:
+                ingest_captured_exchanges(captured, (exchange,))
+            except Exception as exc:  # noqa: BLE001 - one malformed exchange cannot break resume.
+                binding.remember("resume_exchange", exc)
+        state.surface_graph.merge_snapshot(captured)
+        binding.dirty = bool(state.surface_graph.operations)
+        binding.project(stage="resume_projection")
     traffic.recorder.set_exchange_sink(binding.ingest)
     return binding
 
@@ -698,6 +756,7 @@ async def _run_graph_route(  # noqa: PLR0913, PLR0915 - integration boundary.
     root_objective: GraphObjective,
     graph_objectives: tuple[GraphObjective, ...],
     model_endpoints: tuple[GraphModelEndpoint, ...],
+    role_endpoints: Mapping[str, tuple[GraphModelEndpoint, ...]] | None,
     base_state: AgentState,
     seed_portfolio: SeedPortfolio | None,
     flag_objective: bool,
@@ -774,11 +833,16 @@ async def _run_graph_route(  # noqa: PLR0913, PLR0915 - integration boundary.
                     authenticated=_graph_authentication(settings) is not None,
                     traffic_policy_enforced=traffic_policy_enforced,
                 )
+                allow_oast = (
+                    getattr(settings, "oast_client", None) is not None
+                    and not brief.roe.no_destructive_actions
+                )
                 runtime_profile_key, tool_policies, role_policies = (
                     _production_runtime_policy_components(
                         flag_objective=flag_objective,
                         authenticated=_graph_authentication(settings) is not None,
                         traffic_policy_enforced=traffic_policy_enforced,
+                        allow_oast=allow_oast,
                     )
                 )
                 bind_runtime_manifest(
@@ -786,12 +850,16 @@ async def _run_graph_route(  # noqa: PLR0913, PLR0915 - integration boundary.
                     expected=GraphRuntimeManifest.create(
                         graph_id=graph_id,
                         execution_mode="local-target-scoped",
-                        model_policies=graph_role_endpoint_portfolios(model_endpoints),
+                        model_policies=graph_role_endpoint_portfolios(
+                            model_endpoints,
+                            role_endpoints=role_endpoints,
+                        ),
                         capabilities=tuple(
                             _graph_execution_tools(
                                 flag_objective,
                                 authenticated=_graph_authentication(settings) is not None,
                                 traffic_policy_enforced=traffic_policy_enforced,
+                                allow_oast=allow_oast,
                             )
                         ),
                         policy_payload=_runtime_policy_payload(
@@ -828,6 +896,7 @@ async def _run_graph_route(  # noqa: PLR0913, PLR0915 - integration boundary.
                         graph_objectives=graph_objectives,
                         tool_runtime=tool_runtime,
                         model_endpoints=model_endpoints,
+                        role_endpoints=role_endpoints,
                         base_state=base_state,
                         run_store=run_store,
                         ownership=ownership,
@@ -835,6 +904,7 @@ async def _run_graph_route(  # noqa: PLR0913, PLR0915 - integration boundary.
                         flag_objective=flag_objective,
                         traffic=traffic_lifecycle,
                         traffic_policy=route_traffic_policy,
+                        allow_oast=allow_oast,
                     )
                 )
                 process_cleanup = process_receipt.to_json()
@@ -927,6 +997,7 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
     graph_objectives: tuple[GraphObjective, ...],
     tool_runtime: ToolRuntime,
     model_endpoints: tuple[GraphModelEndpoint, ...],
+    role_endpoints: Mapping[str, tuple[GraphModelEndpoint, ...]] | None,
     base_state: AgentState,
     run_store: RunStore,
     ownership: RunOwnershipGuard,
@@ -934,6 +1005,7 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
     flag_objective: bool,
     traffic: GraphTrafficLifecycle,
     traffic_policy: TrafficPolicyController | None,
+    allow_oast: bool = False,
 ) -> tuple[GraphRouteResult, RuntimeCleanupReceipt, GraphTrafficTerminal]:
     context = await GraphRouteContext.open(
         base=base,
@@ -957,11 +1029,13 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
         base_state=base_state,
         target_url=target_url,
     )
+    state_lock = threading.RLock()
     surface_graph_binding = _bind_surface_graph_traffic(
         traffic,
         state=state,
         target_url=target_url,
         record_event=workspace.record_event,
+        state_lock=state_lock,
     )
     _assert_graph_state_authentication(
         state,
@@ -1008,11 +1082,29 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
                     flag_objective,
                     authenticated=authentication is not None,
                     traffic_policy_enforced=traffic_policy_enforced,
+                    allow_oast=allow_oast,
                 )
             )
         )
+        _runtime_profile_key, tool_policies, role_policies = _production_runtime_policy_components(
+            flag_objective=flag_objective,
+            authenticated=authentication is not None,
+            traffic_policy_enforced=traffic_policy_enforced,
+            allow_oast=allow_oast,
+        )
+        role_allowed_tools = {
+            role_policy.model_policy_key: tuple(
+                sorted(tool_policies[role_policy.tool_policy_key])
+            )
+            for role_policy in role_policies.values()
+        }
+        max_tool_calls_per_turn = max(
+            1,
+            min(int(getattr(settings, "max_tool_calls_per_turn", 4) or 1), 8),
+        )
         model_policies = accounted_graph_role_model_policies(
             endpoints=model_endpoints,
+            role_endpoints=role_endpoints,
             audit=audit,
             engagement_id=brief.engagement_id,
             route_instructions=graph_route_instructions(
@@ -1035,11 +1127,16 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
             enable_native_tools=bool(getattr(settings, "use_native_tools", True)),
             flag_objective=flag_objective,
             allowed_tools=execution_tools,
+            expose_direct_tools=True,
+            role_allowed_tools=role_allowed_tools,
+            allow_oast=allow_oast,
+            max_tool_calls_per_turn=max_tool_calls_per_turn,
         )
         allowed_action_tools = _allowed_graph_action_tools(
             flag_objective=flag_objective,
             authenticated=authentication is not None,
             traffic_policy_enforced=traffic_policy_enforced,
+            allow_oast=allow_oast,
         )
         action_call = PersistentAgentActionCall(
             target_url=target_url,
@@ -1054,6 +1151,8 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
             allowed_action_tools=allowed_action_tools,
             authentication=cast("ManagedAttackAuthentication | None", authentication),
             traffic_policy=traffic_policy,
+            state_lock=state_lock,
+            oast_client=getattr(settings, "oast_client", None) if allow_oast else None,
         )
         closure_router = GraphClosureRouter(
             blackboard=context.blackboard,
@@ -1096,6 +1195,7 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
             flag_objective=flag_objective,
             authenticated=authentication is not None,
             traffic_policy_enforced=traffic_policy_enforced,
+            allow_oast=allow_oast,
         )
         default_model = model_policies[graph_role_model_policy_key(GraphAgentRole.COORDINATOR)]
         graph_started_payload = {
@@ -1134,6 +1234,7 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
                     flag_objective,
                     authenticated=authentication is not None,
                     traffic_policy_enforced=traffic_policy_enforced,
+                    allow_oast=allow_oast,
                 )
             )
         await asyncio.to_thread(
@@ -1157,11 +1258,12 @@ async def _run_owned_graph_route(  # noqa: C901, PLR0912, PLR0913, PLR0915 - int
         traffic_terminal = _require_graph_traffic_terminal(
             await asyncio.to_thread(traffic.finalize)
         )
-        save_agent_state(
-            workspace.state_path,
-            target_url=target_url,
-            state=state,
-        )
+        with state_lock:
+            save_agent_state(
+                workspace.state_path,
+                target_url=target_url,
+                state=state,
+            )
         graph_finished_payload = {
             "graph_id": result.graph.graph_id,
             "status": result.graph.status.value,
@@ -1265,12 +1367,14 @@ def _production_runtime_resolver(
     flag_objective: bool = True,
     authenticated: bool = False,
     traffic_policy_enforced: bool = False,
+    allow_oast: bool = False,
 ) -> GraphRuntimeResolver:
     """Compose credential-free role policy IDs with live production callbacks."""
     runtime_profile_key, tool_policies, role_policies = _production_runtime_policy_components(
         flag_objective=flag_objective,
         authenticated=authenticated,
         traffic_policy_enforced=traffic_policy_enforced,
+        allow_oast=allow_oast,
     )
     coordinator_model = model_policies.get(graph_role_model_policy_key(GraphAgentRole.COORDINATOR))
     if coordinator_model is None:
@@ -1293,10 +1397,13 @@ def _graph_execution_tools(
     *,
     authenticated: bool = False,
     traffic_policy_enforced: bool = False,
+    allow_oast: bool = False,
 ) -> frozenset[str]:
     tools = _GRAPH_EXECUTION_TOOLS
+    if allow_oast:
+        tools = tools | frozenset({"oast_callback"})
     if traffic_policy_enforced:
-        tools -= _OPAQUE_NETWORK_TOOLS
+        tools -= _OPAQUE_NETWORK_TOOLS | frozenset({"oast_callback"})
     if authenticated:
         # Only structured HTTP is connected to configured authentication. Keep
         # every subprocess, process, probe-runner, and PoC replay route out of
@@ -1313,14 +1420,21 @@ def _allowed_graph_action_tools(
     flag_objective: bool,
     authenticated: bool,
     traffic_policy_enforced: bool,
+    allow_oast: bool = False,
 ) -> frozenset[str] | None:
+    action_tools = (
+        _ACTION_EXECUTION_TOOLS | frozenset({"oast_callback"})
+        if allow_oast
+        else _ACTION_EXECUTION_TOOLS
+    )
     if not authenticated and not traffic_policy_enforced:
-        return None
+        return None if allow_oast else _ACTION_EXECUTION_TOOLS
     return _graph_execution_tools(
         flag_objective,
         authenticated=authenticated,
         traffic_policy_enforced=traffic_policy_enforced,
-    ).intersection(_ACTION_EXECUTION_TOOLS)
+        allow_oast=allow_oast,
+    ).intersection(action_tools)
 
 
 def _production_runtime_policy_components(
@@ -1328,6 +1442,7 @@ def _production_runtime_policy_components(
     flag_objective: bool = True,
     authenticated: bool = False,
     traffic_policy_enforced: bool = False,
+    allow_oast: bool = False,
 ) -> tuple[
     str,
     dict[str, frozenset[str]],
@@ -1339,6 +1454,7 @@ def _production_runtime_policy_components(
         flag_objective,
         authenticated=authenticated,
         traffic_policy_enforced=traffic_policy_enforced,
+        allow_oast=allow_oast,
     )
     discovery_tools = execution_tools - frozenset({"validate_poc"})
     critic_tools = execution_tools
@@ -1366,6 +1482,61 @@ def _production_runtime_policy_components(
         for role in GraphAgentRole
     }
     return runtime_profile_key, tool_policies, role_policies
+
+
+def _select_role_model_endpoints(
+    settings: AIWebAgentSettings,
+) -> dict[str, tuple[GraphModelEndpoint, ...]] | None:
+    try:
+        parameters = inspect.signature(select_graph_model_portfolio).parameters
+    except (TypeError, ValueError):
+        return None
+    if "role" not in parameters:
+        return None
+    return select_graph_role_model_portfolios(settings)
+
+
+def _brief_initial_discovery_objectives(
+    *,
+    brief: EngagementBrief,
+    target_url: str,
+    limit: int,
+    flag_objective: bool,
+) -> tuple[GraphObjective, ...]:
+    endpoint = urlsplit(target_url).path or "/"
+    description = " ".join(str(brief.context.get("description") or "").split())[:240]
+    families = [
+        item.strip()
+        for item in dict.fromkeys(str(raw) for raw in brief.objectives)
+        if item.strip()
+    ]
+    if not families:
+        families = ["capture_flag" if flag_objective else "web_application_assessment"]
+    objectives: list[GraphObjective] = []
+    for family in families[: max(limit, 1)]:
+        brief_note = f" Brief: {description}" if description else ""
+        expected_signal = (
+            f"target-observed surface endpoints, forms, parameters, or proof for {family}"
+            if flag_objective
+            else (
+                "target-observed surface endpoints, forms, parameters, or confirmed findings "
+                f"for {family}"
+            )
+        )
+        objectives.append(
+            GraphObjective.create(
+                family=family,
+                instruction=(
+                    f"Perform initial discovery on {endpoint} for the authorized {family} "
+                    "objective, map live routes and inputs, and run bounded evidence-led "
+                    f"checks.{brief_note}"
+                ),
+                endpoint=endpoint,
+                strategy="initial_surface_discovery",
+                expected_signal=expected_signal,
+            )
+        )
+    return tuple(objectives)
 
 
 def _runtime_policy_payload(
@@ -1999,6 +2170,368 @@ def _remember_graph_action(
     elif state.primitives:
         state.phase = "exploit"
     state.summary = summarize_state(state)
+
+
+def _merge_working_surface_into_state(
+    target_surface: dict[str, object],
+    working_surface: Mapping[str, object],
+    *,
+    merge_non_graph_entries: bool,
+) -> None:
+    """Monotonically merge auth/recon metadata and optional non-graph surface entries."""
+    for epoch_key in ("auth_epoch", "post_auth_recon_epoch"):
+        incoming_epoch = working_surface.get(epoch_key)
+        if isinstance(incoming_epoch, int) and not isinstance(incoming_epoch, bool):
+            existing_epoch = target_surface.get(epoch_key)
+            if isinstance(existing_epoch, int) and not isinstance(existing_epoch, bool):
+                target_surface[epoch_key] = max(existing_epoch, incoming_epoch)
+            else:
+                target_surface[epoch_key] = incoming_epoch
+
+    if working_surface.get("authenticated") is True:
+        target_surface["authenticated"] = True
+
+    for list_key, limit in (
+        ("post_auth_unlocked_paths", _MAX_POST_AUTH_UNLOCKED_PATHS),
+        ("auth_credential_digests", _MAX_AUTH_CREDENTIAL_DIGESTS),
+    ):
+        _merge_surface_string_list(
+            target_surface,
+            working_surface,
+            key=list_key,
+            limit=limit,
+        )
+
+    _merge_source_informed_signal_lineage(target_surface, working_surface)
+
+    if not merge_non_graph_entries:
+        return
+
+    _merge_non_graph_surface_entries(target_surface, working_surface)
+
+
+def _merge_surface_string_list(
+    target_surface: dict[str, object],
+    working_surface: Mapping[str, object],
+    *,
+    key: str,
+    limit: int,
+) -> None:
+    raw_incoming = working_surface.get(key)
+    if not isinstance(raw_incoming, list) or not raw_incoming:
+        return
+    raw_existing = target_surface.get(key)
+    merged: list[str] = (
+        [item for item in raw_existing if isinstance(item, str) and item]
+        if isinstance(raw_existing, list)
+        else []
+    )
+    for item in raw_incoming:
+        if isinstance(item, str) and item:
+            append_unique(merged, item, limit=limit)
+    if merged:
+        target_surface[key] = merged
+
+
+def _merge_source_informed_signal_lineage(  # noqa: C901, PLR0912 - structured lineage merge.
+    target_surface: dict[str, object],
+    working_surface: Mapping[str, object],
+) -> None:
+    key = "source_informed_signal_lineage"
+    raw_incoming = working_surface.get(key)
+    if not raw_incoming:
+        return
+    if isinstance(raw_incoming, list):
+        raw_existing = target_surface.get(key)
+        records: list[object] = []
+        by_pair: dict[tuple[str, str], dict[str, object]] = {}
+        seen_fallback: set[str] = set()
+
+        def _ingest_record(raw_item: object) -> None:
+            if isinstance(raw_item, Mapping):
+                kind = str(raw_item.get("kind") or "")
+                value = str(raw_item.get("value") or "")
+                if kind and value:
+                    pair = (kind, value)
+                    current = by_pair.get(pair)
+                    incoming_refs = raw_item.get("evidence_refs")
+                    if current is None:
+                        copied = copy.deepcopy(dict(raw_item))
+                        if isinstance(incoming_refs, list):
+                            deduped_refs: list[str] = []
+                            for ref in incoming_refs:
+                                text = str(ref)
+                                if text:
+                                    append_unique(
+                                        deduped_refs,
+                                        text,
+                                        limit=_MAX_LINEAGE_EVIDENCE_REFS,
+                                    )
+                            copied["evidence_refs"] = deduped_refs
+                        records.append(copied)
+                        by_pair[pair] = copied
+                        return
+                    if isinstance(incoming_refs, list):
+                        existing_refs = current.get("evidence_refs")
+                        merged_refs = (
+                            [str(ref) for ref in existing_refs if str(ref)]
+                            if isinstance(existing_refs, list)
+                            else []
+                        )
+                        for ref in incoming_refs:
+                            text = str(ref)
+                            if text:
+                                append_unique(
+                                    merged_refs,
+                                    text,
+                                    limit=_MAX_LINEAGE_EVIDENCE_REFS,
+                                )
+                        current["evidence_refs"] = merged_refs
+                    for field_name, field_value in raw_item.items():
+                        field_key = str(field_name)
+                        if field_key == "evidence_refs":
+                            continue
+                        if field_key not in current or not current[field_key]:
+                            current[field_key] = copy.deepcopy(field_value)
+                    return
+                fingerprint = json.dumps(raw_item, sort_keys=True, default=str)
+                if fingerprint not in seen_fallback:
+                    seen_fallback.add(fingerprint)
+                    records.append(copy.deepcopy(dict(raw_item)))
+                return
+            fingerprint = json.dumps(raw_item, sort_keys=True, default=str)
+            if fingerprint not in seen_fallback:
+                seen_fallback.add(fingerprint)
+                records.append(copy.deepcopy(raw_item))
+
+        if isinstance(raw_existing, list):
+            for item in raw_existing[-_MAX_SOURCE_INFORMED_SIGNAL_LINEAGE:]:
+                _ingest_record(item)
+        for item in raw_incoming:
+            _ingest_record(item)
+        if records:
+            target_surface[key] = records[-_MAX_SOURCE_INFORMED_SIGNAL_LINEAGE:]
+        return
+
+    if isinstance(raw_incoming, Mapping):
+        raw_existing = target_surface.get(key)
+        merged_map: dict[str, object] = (
+            copy.deepcopy(dict(raw_existing)) if isinstance(raw_existing, Mapping) else {}
+        )
+        for raw_field, raw_value in raw_incoming.items():
+            field_key = str(raw_field)
+            existing_value = merged_map.get(field_key)
+            if isinstance(existing_value, list) and isinstance(raw_value, list):
+                combined = list(existing_value)
+                seen_items = {json.dumps(item, sort_keys=True, default=str) for item in combined}
+                for item in raw_value:
+                    token = json.dumps(item, sort_keys=True, default=str)
+                    if token not in seen_items:
+                        seen_items.add(token)
+                        combined.append(copy.deepcopy(item))
+                merged_map[field_key] = combined[-_MAX_SOURCE_INFORMED_SIGNAL_LINEAGE:]
+            elif isinstance(existing_value, Mapping) and isinstance(raw_value, Mapping):
+                nested = copy.deepcopy(dict(existing_value))
+                for nested_key, nested_val in raw_value.items():
+                    nested[str(nested_key)] = copy.deepcopy(nested_val)
+                merged_map[field_key] = nested
+            else:
+                merged_map[field_key] = copy.deepcopy(raw_value)
+        target_surface[key] = merged_map
+
+
+def _merge_non_graph_surface_entries(
+    target_surface: dict[str, object],
+    working_surface: Mapping[str, object],
+) -> None:
+    _merge_surface_pages(target_surface, working_surface)
+    _merge_surface_mapping_list(
+        target_surface,
+        working_surface,
+        key="forms",
+        key_fn=lambda item: (
+            str(item.get("method") or ""),
+            str(item.get("action") or ""),
+            str(item.get("id") or ""),
+        ),
+        limit=_MAX_SURFACE_MAPPINGS,
+    )
+    _merge_surface_mapping_list(
+        target_surface,
+        working_surface,
+        key="request_templates",
+        key_fn=lambda item: (
+            str(item.get("method") or "GET").upper(),
+            str(item.get("url") or ""),
+            str(item.get("selector") or ""),
+        ),
+        limit=_MAX_SURFACE_MAPPINGS,
+    )
+    _merge_surface_mapping_list(
+        target_surface,
+        working_surface,
+        key="endpoints",
+        key_fn=lambda item: (str(item.get("url") or ""),),
+        limit=_MAX_SURFACE_ENDPOINTS,
+    )
+    _merge_surface_mapping_list(
+        target_surface,
+        working_surface,
+        key="parameters",
+        key_fn=lambda item: (str(item.get("name") or ""),),
+        limit=_MAX_SURFACE_ENDPOINTS,
+    )
+    _merge_surface_mapping_list(
+        target_surface,
+        working_surface,
+        key="cookies",
+        key_fn=lambda item: (str(item.get("name") or ""),),
+        limit=_MAX_SURFACE_MAPPINGS,
+    )
+    _merge_surface_mapping_list(
+        target_surface,
+        working_surface,
+        key="reflections",
+        key_fn=lambda item: (
+            str(item.get("page") or ""),
+            str(item.get("name") or ""),
+        ),
+        limit=_MAX_SURFACE_MAPPINGS,
+    )
+    _merge_surface_mapping_list(
+        target_surface,
+        working_surface,
+        key="candidate_workflows",
+        key_fn=lambda item: (
+            str(item.get("name") or ""),
+            str(item.get("kind") or ""),
+        ),
+        limit=_MAX_SURFACE_PAGES,
+    )
+    for list_key, limit in (
+        ("markers", 64),
+        ("assets", 128),
+        ("technologies", 64),
+    ):
+        _merge_surface_string_list(
+            target_surface,
+            working_surface,
+            key=list_key,
+            limit=limit,
+        )
+
+
+def _merge_surface_pages(
+    target_surface: dict[str, object],
+    working_surface: Mapping[str, object],
+) -> None:
+    raw_incoming = working_surface.get("pages")
+    if not isinstance(raw_incoming, list) or not raw_incoming:
+        return
+    pages_by_url: dict[str, dict[str, object]] = {}
+    raw_existing = target_surface.get("pages")
+    if isinstance(raw_existing, list):
+        for page in raw_existing:
+            if not isinstance(page, Mapping):
+                continue
+            url = str(page.get("url") or page.get("final_url") or "").strip()
+            if not url:
+                url = f"__json__:{json.dumps(page, sort_keys=True, default=str)}"
+            pages_by_url[url] = copy.deepcopy(dict(page))
+    for page in raw_incoming:
+        if not isinstance(page, Mapping):
+            continue
+        url = str(page.get("url") or page.get("final_url") or "").strip()
+        if not url:
+            url = f"__json__:{json.dumps(page, sort_keys=True, default=str)}"
+        existing = pages_by_url.get(url)
+        if existing is None or _surface_page_is_strictly_richer(existing, page):
+            pages_by_url[url] = copy.deepcopy(dict(page))
+    if pages_by_url:
+        target_surface["pages"] = list(pages_by_url.values())[:_MAX_SURFACE_PAGES]
+
+
+def _surface_page_is_strictly_richer(
+    existing: Mapping[str, object],
+    candidate: Mapping[str, object],
+) -> bool:
+    def _is_clean_2xx(page: Mapping[str, object]) -> bool:
+        status = page.get("status")
+        if not (isinstance(status, int) and not isinstance(status, bool) and 200 <= status < 300):
+            return False
+        url_path = urlsplit(str(page.get("url") or "")).path.rstrip("/") or "/"
+        final_url = str(page.get("final_url") or "")
+        final_path = (urlsplit(final_url).path.rstrip("/") or "/") if final_url else url_path
+        return url_path == final_path
+
+    def _is_gated(page: Mapping[str, object]) -> bool:
+        status = page.get("status")
+        if status in {301, 302, 303, 307, 308, 401, 403}:
+            return True
+        url_path = urlsplit(str(page.get("url") or "")).path.rstrip("/") or "/"
+        final_url = str(page.get("final_url") or "")
+        final_path = (urlsplit(final_url).path.rstrip("/") or "/") if final_url else url_path
+        return url_path != final_path
+
+    if _is_gated(existing) and _is_clean_2xx(candidate):
+        return True
+    if _is_clean_2xx(existing) and _is_gated(candidate):
+        return False
+    existing_score = sum(
+        len(existing.get(k)) if isinstance(existing.get(k), list) else 0
+        for k in ("scripts", "forms", "request_templates", "links")
+    )
+    candidate_score = sum(
+        len(candidate.get(k)) if isinstance(candidate.get(k), list) else 0
+        for k in ("scripts", "forms", "request_templates", "links")
+    )
+    return candidate_score > existing_score
+
+
+def _merge_surface_mapping_list(  # noqa: C901 - bounded mapping deduplication.
+    target_surface: dict[str, object],
+    working_surface: Mapping[str, object],
+    *,
+    key: str,
+    key_fn: Callable[[Mapping[str, object]], tuple[str, ...]],
+    limit: int,
+) -> None:
+    raw_incoming = working_surface.get(key)
+    if not isinstance(raw_incoming, list) or not raw_incoming:
+        return
+    merged: dict[tuple[str, ...], dict[str, object]] = {}
+    for source in (target_surface.get(key), raw_incoming):
+        if not isinstance(source, list):
+            continue
+        for item in source:
+            if not isinstance(item, Mapping):
+                continue
+            item_key = key_fn(item)
+            if not any(item_key):
+                item_key = ("__json__", json.dumps(item, sort_keys=True, default=str))
+            if item_key not in merged:
+                merged[item_key] = copy.deepcopy(dict(item))
+                continue
+            current = merged[item_key]
+            for field_name, field_val in item.items():
+                name = str(field_name)
+                existing_val = current.get(name)
+                if isinstance(field_val, list) and isinstance(existing_val, list):
+                    if all(isinstance(x, str) for x in field_val) and all(
+                        isinstance(x, str) for x in existing_val
+                    ):
+                        current[name] = sorted(set(existing_val) | set(field_val))
+                elif isinstance(field_val, Mapping) and isinstance(existing_val, Mapping):
+                    updated_map = copy.deepcopy(dict(existing_val))
+                    for sub_key, sub_val in field_val.items():
+                        sub_name = str(sub_key)
+                        if sub_name not in updated_map or not updated_map[sub_name]:
+                            updated_map[sub_name] = copy.deepcopy(sub_val)
+                    current[name] = updated_map
+                elif name not in current or not current[name]:
+                    current[name] = copy.deepcopy(field_val)
+    if merged:
+        target_surface[key] = list(merged.values())[:limit]
 
 
 def _write_route_receipt(  # noqa: PLR0913 - receipt fields stay explicit.

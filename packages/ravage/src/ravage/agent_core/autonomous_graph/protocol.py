@@ -13,6 +13,7 @@ from ravage.agent_core.autonomous_graph.models import (
     GraphStateError,
     Hypothesis,
 )
+from ravage.model_core.client import strip_think_blocks
 
 _JSON_FENCE = re.compile(
     r"\A\s*```(?:json)?\s*(?P<body>\{.*\})\s*```\s*\Z",
@@ -184,7 +185,7 @@ class GraphWorkerAction:
 
 def parse_worker_action(content: str) -> GraphWorkerAction:
     """Parse one JSON action; surrounding model prose is rejected."""
-    stripped = content.strip()
+    stripped = strip_think_blocks(content.strip()).strip()
     fenced = _JSON_FENCE.fullmatch(stripped)
     candidate = fenced.group("body") if fenced is not None else stripped
     try:

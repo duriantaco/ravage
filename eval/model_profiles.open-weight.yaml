@@ -1,0 +1,144 @@
+# Open-weight & self-hosted vLLM model profiles for vendor-independent Ravage runs.
+#
+# All endpoints and credentials use environment variables (zero hardcoded secrets).
+# Usage examples:
+#   ravage attack ... --model-config eval/model_profiles.open-weight.yaml --model-profile open-weight-vllm --autonomous-graph
+#   ravage attack ... --model-config eval/model_profiles.open-weight.yaml --model-profile open-weight-deepseek --autonomous-graph
+#   ravage attack ... --model-config eval/model_profiles.open-weight.yaml --model-profile open-weight-hosted-failover --autonomous-graph
+profiles:
+  open-weight-vllm:
+    default_tier: mid
+    role_tiers:
+      reflection: low
+      summary: low
+      recon: mid
+      execution: mid
+      recovery: high
+      coordinator: high
+    routes:
+      high:
+        - provider: vllm
+          model: Qwen/Qwen2.5-Coder-32B-Instruct
+          base_url: http://127.0.0.1:8000/v1
+          max_output_tokens: 4096
+          notes: Self-hosted vLLM open-weight endpoint (zero third-party policy drift).
+      mid:
+        - provider: vllm
+          model: Qwen/Qwen2.5-Coder-32B-Instruct
+          base_url: http://127.0.0.1:8000/v1
+          max_output_tokens: 4096
+      low:
+        - provider: vllm
+          model: Qwen/Qwen2.5-Coder-32B-Instruct
+          base_url: http://127.0.0.1:8000/v1
+          max_output_tokens: 2048
+
+  open-weight-deepseek:
+    default_tier: mid
+    role_tiers:
+      reflection: low
+      summary: low
+      recon: mid
+      execution: mid
+      recovery: high
+      coordinator: high
+    routes:
+      high:
+        - provider: deepseek
+          model: deepseek-reasoner
+          api_key_env: DEEPSEEK_API_KEY
+          max_output_tokens: 4096
+          input_cost_per_1m_tokens: 0.55
+          cached_input_cost_per_1m_tokens: 0.14
+          output_cost_per_1m_tokens: 2.19
+        - provider: deepseek
+          model: deepseek-chat
+          api_key_env: DEEPSEEK_API_KEY
+          max_output_tokens: 4096
+          input_cost_per_1m_tokens: 0.27
+          cached_input_cost_per_1m_tokens: 0.07
+          output_cost_per_1m_tokens: 1.10
+      mid:
+        - provider: deepseek
+          model: deepseek-chat
+          api_key_env: DEEPSEEK_API_KEY
+          max_output_tokens: 4096
+          input_cost_per_1m_tokens: 0.27
+          cached_input_cost_per_1m_tokens: 0.07
+          output_cost_per_1m_tokens: 1.10
+      low:
+        - provider: deepseek
+          model: deepseek-chat
+          api_key_env: DEEPSEEK_API_KEY
+          max_output_tokens: 2048
+          input_cost_per_1m_tokens: 0.27
+          cached_input_cost_per_1m_tokens: 0.07
+          output_cost_per_1m_tokens: 1.10
+
+  open-weight-hosted-failover:
+    default_tier: mid
+    role_tiers:
+      reflection: low
+      summary: low
+      recon: mid
+      execution: mid
+      recovery: high
+      coordinator: high
+    routes:
+      high:
+        - provider: deepseek
+          model: deepseek-chat
+          api_key_env: DEEPSEEK_API_KEY
+          max_output_tokens: 4096
+          input_cost_per_1m_tokens: 0.27
+          cached_input_cost_per_1m_tokens: 0.07
+          output_cost_per_1m_tokens: 1.10
+        - provider: fireworks
+          model: accounts/fireworks/models/qwen2p5-coder-32b-instruct
+          api_key_env: FIREWORKS_API_KEY
+          max_output_tokens: 4096
+          input_cost_per_1m_tokens: 0.90
+          cached_input_cost_per_1m_tokens: 0.90
+          output_cost_per_1m_tokens: 0.90
+        - provider: together
+          model: Qwen/Qwen2.5-Coder-32B-Instruct
+          api_key_env: TOGETHER_API_KEY
+          max_output_tokens: 4096
+          input_cost_per_1m_tokens: 0.80
+          cached_input_cost_per_1m_tokens: 0.80
+          output_cost_per_1m_tokens: 0.80
+        - provider: vllm
+          model: Qwen/Qwen2.5-Coder-32B-Instruct
+          base_url: http://127.0.0.1:8000/v1
+          max_output_tokens: 4096
+      mid:
+        - provider: deepseek
+          model: deepseek-chat
+          api_key_env: DEEPSEEK_API_KEY
+          max_output_tokens: 4096
+          input_cost_per_1m_tokens: 0.27
+          cached_input_cost_per_1m_tokens: 0.07
+          output_cost_per_1m_tokens: 1.10
+        - provider: fireworks
+          model: accounts/fireworks/models/qwen2p5-coder-32b-instruct
+          api_key_env: FIREWORKS_API_KEY
+          max_output_tokens: 4096
+          input_cost_per_1m_tokens: 0.90
+          cached_input_cost_per_1m_tokens: 0.90
+          output_cost_per_1m_tokens: 0.90
+        - provider: vllm
+          model: Qwen/Qwen2.5-Coder-32B-Instruct
+          base_url: http://127.0.0.1:8000/v1
+          max_output_tokens: 4096
+      low:
+        - provider: deepseek
+          model: deepseek-chat
+          api_key_env: DEEPSEEK_API_KEY
+          max_output_tokens: 2048
+          input_cost_per_1m_tokens: 0.27
+          cached_input_cost_per_1m_tokens: 0.07
+          output_cost_per_1m_tokens: 1.10
+        - provider: vllm
+          model: Qwen/Qwen2.5-Coder-32B-Instruct
+          base_url: http://127.0.0.1:8000/v1
+          max_output_tokens: 2048

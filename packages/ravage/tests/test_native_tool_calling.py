@@ -43,6 +43,7 @@ from ravage.agent_core.source_context import SOURCE_CONTEXT_ACTION
 from ravage.run_data.workspace import AgentWorkspace
 from ravage.agent_core.tool_schemas import (
     CORE_TOOL_SCHEMAS,
+    GRAPH_PROCESS_TOOL_SCHEMAS,
     GRAPH_TOOL_SCHEMAS,
     build_agent_tool_schemas,
     graph_worker_tool_schemas,
@@ -1373,3 +1374,217 @@ def test_initial_state_loads_seed_state_without_marking_resumed(tmp_path: Path) 
     )
     assert resumed_state is False
     assert "seeded from openapi spec" in loaded.facts
+
+
+def test_typed_graph_tool_schemas_tightened_spawn_process_and_direct_exposure() -> None:
+    # 1. Tightened spawn schema: objective required/closed + explicit hypothesis properties/closed.
+    spawn_props = GRAPH_TOOL_SCHEMAS["spawn"]["parameters"]["properties"]
+    objective_schema = spawn_props["objective"]
+    assert objective_schema["required"] == ["family", "instruction"]
+    assert objective_schema["additionalProperties"] is False
+
+    hypothesis_schema = spawn_props["hypothesis"]
+    assert hypothesis_schema["additionalProperties"] is False
+    assert set(hypothesis_schema["properties"]) == {
+        "claim",
+        "support_signal",
+        "falsification_signal",
+        "next_discriminating_test",
+        "required_capabilities",
+        "basis_evidence_refs",
+    }
+
+    # 2. Process tool schemas match runtime_tools.py and round-trip cleanly.
+    assert set(GRAPH_PROCESS_TOOL_SCHEMAS) == {
+        "process_start",
+        "process_read",
+        "process_write",
+        "process_stop",
+    }
+    for proc_name, proc_schema in GRAPH_PROCESS_TOOL_SCHEMAS.items():
+        props = proc_schema["parameters"]["properties"]
+        assert "name" in props
+        assert "expected_signal" in props
+        assert "rationale" in props
+        assert proc_schema["parameters"]["additionalProperties"] is False
+        assert proc_schema["name"] == proc_name
+
+    assert set(GRAPH_PROCESS_TOOL_SCHEMAS["process_start"]["parameters"]["required"]) == {
+        "name",
+        "command",
+    }
+    assert "timeout_seconds" in GRAPH_PROCESS_TOOL_SCHEMAS["process_start"]["parameters"]["properties"]
+    assert "max_bytes" in GRAPH_PROCESS_TOOL_SCHEMAS["process_read"]["parameters"]["properties"]
+    assert set(GRAPH_PROCESS_TOOL_SCHEMAS["process_write"]["parameters"]["required"]) == {
+        "name",
+        "data",
+    }
+    assert "reason" in GRAPH_PROCESS_TOOL_SCHEMAS["process_stop"]["parameters"]["properties"]
+
+    proc_call = ToolCall(
+        id="p1",
+        name="process_start",
+        arguments={
+            "name": "listener",
+            "command": "python3 -m http.server 8000",
+            "timeout_seconds": 30,
+            "expected_signal": "server listening on port 8000",
+            "rationale": "start diagnostic listener",
+        },
+    )
+    parsed_proc = parse_worker_action(
+        json.dumps(tool_call_to_graph_action_dict(proc_call), sort_keys=True)
+    )
+    assert parsed_proc.kind is GraphActionKind.EXECUTE
+    assert parsed_proc.payload["tool"] == "process_start"
+    assert parsed_proc.payload["arguments"] == {
+        "name": "listener",
+        "command": "python3 -m http.server 8000",
+        "timeout_seconds": 30,
+    }
+
+    # 3. expose_direct_tools=False preserves 100% legacy behavior.
+    legacy = graph_worker_tool_schemas(
+        flag_objective=True,
+        allowed_tools=["http_request", "run_probe"],
+        expose_direct_tools=False,
+    )
+    assert [s["name"] for s in legacy] == [
+        "execute",
+        "spawn",
+        "message",
+        "wait",
+        "handoff",
+        "finish",
+        "submit_proof",
+    ]
+
+    # 4. expose_direct_tools=True appends typed direct schemas for permitted tools.
+    direct = graph_worker_tool_schemas(
+        flag_objective=True,
+        allowed_tools=[
+            "http_request",
+            "run_probe",
+            "oast_callback",
+            "process_start",
+            "capture_flag",
+        ],
+        expose_direct_tools=True,
+        allow_oast=True,
+        probe_names=["sqli_differential", "http2_framing"],
+    )
+    direct_names = [s["name"] for s in direct]
+    assert direct_names == [
+        "execute",
+        "spawn",
+        "message",
+        "wait",
+        "handoff",
+        "finish",
+        "submit_proof",
+        "http_request",
+        "run_probe",
+        "capture_flag",
+        "oast_callback",
+        "process_start",
+    ]
+    for tool_name in ("http_request", "run_probe", "capture_flag", "oast_callback", "process_start"):
+        tool_schema = next(s for s in direct if s["name"] == tool_name)
+        assert "expected_signal" in tool_schema["parameters"]["properties"]
+        assert "rationale" in tool_schema["parameters"]["properties"]
+    probe_desc = next(s for s in direct if s["name"] == "run_probe")["parameters"]["properties"][
+        "probe"
+    ]["description"]
+    assert "sqli_differential" in probe_desc
+    assert "http2_framing" in probe_desc
+
+    # allow_oast=False omits oast_callback even if present in allowed_tools.
+    no_oast = graph_worker_tool_schemas(
+        flag_objective=False,
+        allowed_tools=["http_request", "oast_callback"],
+        expose_direct_tools=True,
+        allow_oast=False,
+    )
+    assert "oast_callback" not in [s["name"] for s in no_oast]
+    assert "capture_flag" not in [s["name"] for s in no_oast]
+    assert "submit_proof" not in [s["name"] for s in no_oast]
+
+    # 5. authenticated=True restricts direct http_request keys and omits non-HTTP/process tools.
+    auth_direct = graph_worker_tool_schemas(
+        flag_objective=False,
+        authenticated=True,
+        allowed_tools=["http_request", "run_probe", "run_command", "process_start", "oast_callback"],
+        expose_direct_tools=True,
+        allow_oast=True,
+    )
+    auth_names = [s["name"] for s in auth_direct]
+    assert auth_names == [
+        "execute",
+        "spawn",
+        "message",
+        "wait",
+        "handoff",
+        "finish",
+        "http_request",
+    ]
+    auth_http_props = set(
+        next(s for s in auth_direct if s["name"] == "http_request")["parameters"]["properties"]
+    )
+    assert auth_http_props == {
+        "method",
+        "url",
+        "path",
+        "headers",
+        "form",
+        "json",
+        "body",
+        "timeout_seconds",
+        "expected_signal",
+        "rationale",
+    }
+
+    # 6. Coordinator (allowed_tools=()) omits execute and all execution tools.
+    coordinator_schemas = graph_worker_tool_schemas(
+        flag_objective=True,
+        allowed_tools=(),
+        expose_direct_tools=True,
+        allow_oast=True,
+    )
+    assert [s["name"] for s in coordinator_schemas] == [
+        "spawn",
+        "message",
+        "wait",
+        "handoff",
+        "finish",
+        "submit_proof",
+    ]
+
+    # 7. All schemas stay flat (no $ref, $defs, oneOf, allOf) and use neutral AppSec wording.
+    forbidden_schema_keys = {"$ref", "$defs", "oneOf", "allOf"}
+    disallowed_words = ("exploit", "attack", "pwn", "hack", "payload", "proof-of-concept")
+
+    def _audit_schema(node: object) -> None:
+        if isinstance(node, dict):
+            assert not (forbidden_schema_keys & set(node)), f"non-flat schema key in {node!r}"
+            desc = node.get("description")
+            if isinstance(desc, str):
+                lowered = desc.lower()
+                for word in disallowed_words:
+                    assert word not in lowered, f"unexpected {word!r} in description: {desc!r}"
+            for value in node.values():
+                _audit_schema(value)
+        elif isinstance(node, list):
+            for item in node:
+                _audit_schema(item)
+
+    _audit_schema(list(GRAPH_TOOL_SCHEMAS.values()))
+    _audit_schema(list(GRAPH_PROCESS_TOOL_SCHEMAS.values()))
+    _audit_schema(direct)
+    _audit_schema(auth_direct)
+    _audit_schema(
+        graph_worker_tool_schemas(
+            flag_objective=True,
+            expose_direct_tools=True,
+            allow_oast=True,
+        )
+    )

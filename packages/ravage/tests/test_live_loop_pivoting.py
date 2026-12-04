@@ -645,14 +645,32 @@ def test_assessment_mode_display_label_phase_and_neutral_appsec_prompt(tmp_path:
         settings=AIWebAgentSettings(agent_mode="assessment", proof_recognition_enabled=False),
         route=_dummy_route(),
     )
-    system_prompt = messages[0]["content"].lower()
+    system_full = messages[0]["content"]
+    system_preamble = system_full.split(ai_agent_module.STATIC_REFERENCE_DELIMITER, 1)[0].lower()
     for disallowed in ("exploit", "attack", "pwn", "hack", "capture flag", "capture_flag"):
-        assert disallowed not in system_prompt, f"unexpected {disallowed!r} in system prompt"
-    assert "authorized" in system_prompt
-    assert "verification" in system_prompt
+        assert disallowed not in system_preamble, f"unexpected {disallowed!r} in system preamble"
+    for disallowed in ("attack", "pwn", "hack", "capture flag", "capture_flag"):
+        assert disallowed not in system_full.lower(), f"unexpected {disallowed!r} in system prompt"
+    assert "authorized" in system_preamble
+    assert "verification" in system_preamble
 
     user_prompt = json.loads(messages[1]["content"])
-    assert "capture_flag" not in user_prompt["action_schema"]
+    assert "action_schema" not in user_prompt
+    assert "capture_flag" not in system_full
+    legacy_messages = _build_messages(
+        brief=assessment_brief,
+        brief_path=assessment_brief_path,
+        target_url=TARGET_URL,
+        state=assessment_state,
+        settings=AIWebAgentSettings(
+            agent_mode="assessment",
+            proof_recognition_enabled=False,
+            use_native_tools=False,
+        ),
+        route=_dummy_route(),
+    )
+    legacy_static = ai_agent_module._parse_static_reference(legacy_messages[0]["content"])
+    assert "capture_flag" not in legacy_static["action_schema"]
     assert user_prompt["locked_primitive"] is None
     recommended_probes = {item["probe"] for item in user_prompt["recommended_specialists"]}
     assert "sqli_differential" not in recommended_probes

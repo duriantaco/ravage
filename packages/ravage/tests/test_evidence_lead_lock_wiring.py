@@ -739,7 +739,22 @@ def test_prompt_and_tools_suppress_run_probe_when_sqli_lead_lock_active(
 
     assert user_prompt["locked_primitive"] is None
     assert user_prompt["recommended_specialists"] == []
-    assert set(user_prompt["action_schema"]) == {"http_request", "validate_poc", "capture_flag"}
+    assert "action_schema" not in user_prompt
+    assert "action_schema" not in ai_agent_module._parse_static_reference(messages[0]["content"])
+    legacy_messages = _build_messages(
+        brief=brief,
+        brief_path=brief_path,
+        target_url="http://127.0.0.1:8765",
+        state=state,
+        settings=AIWebAgentSettings(use_native_tools=False),
+        route=route,
+    )
+    legacy_user_prompt = json.loads(legacy_messages[1]["content"])
+    assert set(legacy_user_prompt["action_schema"]) == {
+        "http_request",
+        "validate_poc",
+        "capture_flag",
+    }
     directives = user_prompt["planner_directives"]
     assert isinstance(directives, list) and directives
     assert "Evidence lead lock active" in directives[0]
@@ -747,9 +762,19 @@ def test_prompt_and_tools_suppress_run_probe_when_sqli_lead_lock_active(
     assert "Do NOT call run_probe" in directives[0]
     assert all("sqli_exploit" not in item.lower() for item in directives)
     assert all("run_probe" not in item.lower() for item in directives[1:])
-    guidance = user_prompt["tool_guidance"]
-    assert all("If locked_primitive is set" not in item for item in guidance)
-    assert all("pick the highest-scored specialist with run_probe" not in item for item in guidance)
+    static_ref = ai_agent_module._parse_static_reference(messages[0]["content"])
+    guidance = static_ref["tool_guidance"]
+    assert isinstance(guidance, list)
+    assert any(
+        "When evidence_lead_lock is present" in str(item) and "ONLY http_request" in str(item)
+        for item in guidance
+    )
+    assert all(
+        "When evidence_lead_lock is absent" in str(item)
+        for item in guidance
+        if "locked_primitive is set" in str(item)
+        or "pick the highest-scored specialist with run_probe" in str(item)
+    )
 
     tools = _agent_tools_for_turn(
         brief=brief,

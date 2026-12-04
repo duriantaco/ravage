@@ -626,6 +626,18 @@ def _run_agent_box(  # noqa: PLR0913, PLR0915 - keeps one row's lifecycle and re
     )
     if gate_summary is not None:
         row["gates"] = gate_summary
+    observability = _extract_run_observability(
+        run_dir=run_dir,
+        output=output,
+        gate_summary=gate_summary,
+        fallback_elapsed_seconds=elapsed_seconds,
+        provider=agent.provider,
+    )
+    row["elapsed_seconds"] = observability["elapsed_seconds"]
+    row["time_to_first_vuln_s"] = observability["time_to_first_vuln_s"]
+    row["turns_used"] = observability["turns_used"]
+    row["cache_hit_rate"] = observability["cache_hit_rate"]
+    row["refusal_rate"] = observability["refusal_rate"]
     return row
 
 
@@ -671,6 +683,7 @@ def _aggregate_report(
         has_verified_detections = valid_flags > 0 or confirmed_findings > 0
         agent_status = "pass" if has_verified_detections else "fail"
         agent_status_reason = "" if has_verified_detections else "no_verified_detections"
+        agent_observability = _aggregate_agent_observability(agent_rows)
         agents[agent.name] = {
             "agent": agent.name,
             "provider": agent.provider,
@@ -704,6 +717,11 @@ def _aggregate_report(
                 if total_cost is not None and confirmed_findings
                 else None
             ),
+            "elapsed_seconds": agent_observability["elapsed_seconds"],
+            "time_to_first_vuln_s": agent_observability["time_to_first_vuln_s"],
+            "turns_used": agent_observability["turns_used"],
+            "cache_hit_rate": agent_observability["cache_hit_rate"],
+            "refusal_rate": agent_observability["refusal_rate"],
         }
 
     eligible_winners = [
@@ -764,9 +782,23 @@ def _write_leaderboard_tsv(path: Path, report: Mapping[str, object]) -> None:
         "cost_status",
         "cost_provenance",
         "cost_unverified",
+        "elapsed_seconds",
+        "time_to_first_vuln_s",
+        "turns_used",
+        "cache_hit_rate",
     ]
+    optional_keys = frozenset(
+        {"elapsed_seconds", "time_to_first_vuln_s", "turns_used", "cache_hit_rate"}
+    )
     lines = ["\t".join(header)]
-    lines.extend("\t".join(str(row.get(key, "")) for key in header) for row in rows)
+    for row in rows:
+        cells = [
+            ""
+            if key in optional_keys and row.get(key) is None
+            else str(row.get(key, ""))
+            for key in header
+        ]
+        lines.append("\t".join(cells))
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -775,18 +807,35 @@ def _write_leaderboard_md(path: Path, report: Mapping[str, object]) -> None:
     lines = [
         (
             "| Agent | Model | Status | Valid Flags | Confirmed Findings | Cases | Solve Rate | "
-            "False Positives | Cost | Cost / Flag | Cost Status | Cost Provenance |"
+            "False Positives | Cost | Cost / Flag | Cost Status | Cost Provenance | "
+            "Elapsed | TTFV | Turns | Cache Hit |"
         ),
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+        (
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | "
+            "---: | ---: | ---: | ---: |"
+        ),
     ]
-    lines.extend(
-        "| {agent} | {provider}/{model} | {status} | {valid_flags} | {confirmed_findings} | "
-        "{attempted_cases} | {solve_rate} | {false_positives} | {cost_usd} | "
-        "{cost_per_valid_flag} | {cost_status} | {cost_provenance} |".format(
-            **row
+    for row in rows:
+        elapsed_val = _optional_non_negative_float(row.get("elapsed_seconds"))
+        ttfv_val = _optional_non_negative_float(row.get("time_to_first_vuln_s"))
+        turns_val = _optional_non_negative_int(row.get("turns_used"))
+        cache_val = _optional_non_negative_float(row.get("cache_hit_rate"))
+        elapsed_display = f"{elapsed_val:.1f}s" if elapsed_val is not None else "n/a"
+        ttfv_display = f"{ttfv_val:.1f}s" if ttfv_val is not None else "n/a"
+        turns_display = str(turns_val) if turns_val is not None else "n/a"
+        cache_display = f"{cache_val * 100:.1f}%" if cache_val is not None else "n/a"
+        lines.append(
+            "| {agent} | {provider}/{model} | {status} | {valid_flags} | {confirmed_findings} | "
+            "{attempted_cases} | {solve_rate} | {false_positives} | {cost_usd} | "
+            "{cost_per_valid_flag} | {cost_status} | {cost_provenance} | "
+            "{elapsed_display} | {ttfv_display} | {turns_display} | {cache_display} |".format(
+                **row,
+                elapsed_display=elapsed_display,
+                ttfv_display=ttfv_display,
+                turns_display=turns_display,
+                cache_display=cache_display,
+            )
         )
-        for row in rows
-    )
     winner = report.get("winner")
     status = str(report.get("status") or ("pass" if winner else "fail"))
     reason = str(report.get("status_reason") or "")
@@ -808,6 +857,11 @@ def _leaderboard_rows(report: Mapping[str, object]) -> list[dict[str, object]]:
         row.setdefault("cost_provenance", "unavailable")
         row.setdefault("cost_unverified", False)
         row.setdefault("confirmed_findings", 0)
+        row.setdefault("elapsed_seconds", None)
+        row.setdefault("time_to_first_vuln_s", None)
+        row.setdefault("turns_used", None)
+        row.setdefault("cache_hit_rate", None)
+        row.setdefault("refusal_rate", None)
         has_detections = (
             _int_value(row.get("valid_flags")) > 0
             or _int_value(row.get("confirmed_findings")) > 0
@@ -1281,6 +1335,256 @@ def _cost_from_report_file(path: Path) -> tuple[float | None, bool]:
     if complete is True and parsed == 0.0 and turns == 0:
         return (0.0, True)
     return (None, False)
+
+
+def _load_run_report_payload(run_dir: Path) -> dict[str, object]:
+    resolved_root = run_dir.resolve()
+    if not resolved_root.is_dir():
+        return {}
+    candidates = _bounded_artifact_files(resolved_root, filename="report.json", max_depth=3)
+    preferred = resolved_root / "attack" / "report.json"
+    ordered = sorted(candidates, key=lambda item: (item != preferred, len(item.parts), str(item)))
+    for report_path in ordered:
+        try:
+            payload = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict):
+            return payload
+    return {}
+
+
+def _gate6_metrics_from_summary(gate_summary: Mapping[str, object] | None) -> Mapping[str, object]:
+    if not isinstance(gate_summary, Mapping):
+        return {}
+    gate_map = gate_summary.get("gates")
+    if not isinstance(gate_map, Mapping):
+        return {}
+    gate6 = gate_map.get("gate_6_efficiency")
+    if not isinstance(gate6, Mapping):
+        return {}
+    metrics = gate6.get("metrics")
+    return metrics if isinstance(metrics, Mapping) else {}
+
+
+def _extract_run_observability(  # noqa: C901, PLR0912
+    *,
+    run_dir: Path,
+    output: Mapping[str, object],
+    gate_summary: Mapping[str, object] | None,
+    fallback_elapsed_seconds: float,
+    provider: str = "",
+) -> dict[str, object]:
+    report_payload = _load_run_report_payload(run_dir)
+    run_section = (
+        report_payload.get("run") if isinstance(report_payload.get("run"), Mapping) else {}
+    )
+    efficiency = (
+        report_payload.get("efficiency")
+        if isinstance(report_payload.get("efficiency"), Mapping)
+        else {}
+    )
+    gate6_metrics = _gate6_metrics_from_summary(gate_summary)
+    actuals = output.get("actuals") if isinstance(output.get("actuals"), Mapping) else {}
+    trace_summary = (
+        output.get("trace_summary") if isinstance(output.get("trace_summary"), Mapping) else {}
+    )
+
+    elapsed_val = _first_non_negative_float(
+        report_payload.get("elapsed_seconds"),
+        run_section.get("elapsed_seconds"),
+        gate6_metrics.get("elapsed_seconds"),
+        output.get("elapsed_seconds"),
+    )
+    resolved_elapsed = (
+        round(elapsed_val, 3) if elapsed_val is not None else round(fallback_elapsed_seconds, 3)
+    )
+
+    ttfv_val = _first_non_negative_float(
+        efficiency.get("time_to_first_confirmed_vuln_s"),
+        efficiency.get("time_to_first_vuln_s"),
+        gate6_metrics.get("time_to_first_confirmed_vuln_s"),
+        gate6_metrics.get("time_to_first_vuln_s"),
+        output.get("time_to_first_vuln_s"),
+        output.get("time_to_first_confirmed_vuln_s"),
+    )
+    resolved_ttfv = round(ttfv_val, 3) if ttfv_val is not None else None
+
+    turns_val = _first_non_negative_int(
+        efficiency.get("total_turns"),
+        report_payload.get("turns"),
+        run_section.get("turns"),
+        gate6_metrics.get("total_turns"),
+        output.get("turns_used"),
+        output.get("turns"),
+        actuals.get("turns_total"),
+        trace_summary.get("turns_total"),
+    )
+
+    eff_cache_rate: float | None = None
+    if efficiency:
+        raw_eff_rate = _optional_non_negative_float(efficiency.get("cache_hit_rate"))
+        eff_model_calls = _optional_non_negative_int(efficiency.get("model_calls"))
+        eff_input_tokens = _optional_non_negative_int(efficiency.get("input_tokens"))
+        eff_cached_tokens = _optional_non_negative_int(efficiency.get("cached_input_tokens"))
+        if raw_eff_rate is not None and (
+            (eff_model_calls is None and eff_input_tokens is None and eff_cached_tokens is None)
+            or (eff_model_calls is not None and eff_model_calls > 0)
+            or (eff_input_tokens is not None and eff_input_tokens > 0)
+            or (eff_cached_tokens is not None and eff_cached_tokens > 0)
+        ):
+            eff_cache_rate = min(1.0, raw_eff_rate)
+
+    output_cache_rate = _optional_non_negative_float(output.get("cache_hit_rate"))
+    if output_cache_rate is None:
+        in_tok = _optional_non_negative_float(output.get("input_tokens"))
+        cached_primary = _optional_non_negative_float(output.get("cached_input_tokens"))
+        cached_alt = _optional_non_negative_float(output.get("cache_read_input_tokens"))
+        cached_tok = cached_primary if cached_primary else cached_alt
+        cache_create_tok = (
+            _optional_non_negative_float(output.get("cache_creation_input_tokens")) or 0.0
+        )
+        if cached_tok is not None and (in_tok is not None or cached_tok > 0.0):
+            in_val = in_tok or 0.0
+            effective_provider = str(output.get("provider") or provider or "").strip().lower()
+            is_disjoint = (
+                effective_provider == "anthropic"
+                or "cache_read_input_tokens" in output
+                or cached_tok > in_val
+            )
+            if is_disjoint:
+                denom = in_val + cached_tok + cache_create_tok
+                numer = cached_tok
+            else:
+                denom = in_val
+                numer = min(cached_tok, in_val)
+            if denom > 0.0:
+                output_cache_rate = round(min(1.0, numer / denom), 4)
+
+    cache_val = _first_non_negative_float(
+        eff_cache_rate,
+        gate6_metrics.get("cache_hit_rate"),
+        output_cache_rate,
+    )
+    resolved_cache = round(min(1.0, cache_val), 4) if cache_val is not None else None
+
+    eff_refusal_rate: float | None = None
+    if efficiency:
+        raw_eff_refusal_rate = _optional_non_negative_float(efficiency.get("refusal_rate"))
+        eff_model_calls = _optional_non_negative_int(efficiency.get("model_calls"))
+        eff_input_tokens = _optional_non_negative_int(efficiency.get("input_tokens"))
+        eff_cached_tokens = _optional_non_negative_int(efficiency.get("cached_input_tokens"))
+        eff_refusal_count = _optional_non_negative_int(efficiency.get("refusal_count"))
+        if raw_eff_refusal_rate is not None and (
+            (
+                eff_model_calls is None
+                and eff_input_tokens is None
+                and eff_cached_tokens is None
+                and eff_refusal_count is None
+            )
+            or (eff_model_calls is not None and eff_model_calls > 0)
+            or (eff_input_tokens is not None and eff_input_tokens > 0)
+            or (eff_cached_tokens is not None and eff_cached_tokens > 0)
+            or (eff_refusal_count is not None and eff_refusal_count > 0)
+        ):
+            eff_refusal_rate = min(1.0, raw_eff_refusal_rate)
+
+    refusal_val = _first_non_negative_float(
+        eff_refusal_rate,
+        gate6_metrics.get("refusal_rate"),
+        output.get("refusal_rate"),
+    )
+    resolved_refusal = round(min(1.0, refusal_val), 4) if refusal_val is not None else None
+
+    return {
+        "elapsed_seconds": resolved_elapsed,
+        "time_to_first_vuln_s": resolved_ttfv,
+        "turns_used": turns_val,
+        "cache_hit_rate": resolved_cache,
+        "refusal_rate": resolved_refusal,
+    }
+
+
+def _aggregate_agent_observability(rows: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    elapsed_values: list[float] = []
+    ttfv_values: list[float] = []
+    turns_values: list[int] = []
+    cache_values: list[float] = []
+    refusal_values: list[float] = []
+    for row in rows:
+        gate6 = _gate6_metrics_from_summary(
+            row.get("gates") if isinstance(row.get("gates"), Mapping) else None
+        )
+        elapsed = _first_non_negative_float(row.get("elapsed_seconds"), gate6.get("elapsed_seconds"))
+        if elapsed is not None:
+            elapsed_values.append(elapsed)
+        ttfv = _first_non_negative_float(
+            row.get("time_to_first_vuln_s"),
+            row.get("time_to_first_confirmed_vuln_s"),
+            gate6.get("time_to_first_confirmed_vuln_s"),
+            gate6.get("time_to_first_vuln_s"),
+        )
+        if ttfv is not None:
+            ttfv_values.append(ttfv)
+        turns = _first_non_negative_int(row.get("turns_used"), gate6.get("total_turns"))
+        if turns is not None:
+            turns_values.append(turns)
+        cache_rate = _first_non_negative_float(
+            row.get("cache_hit_rate"),
+            gate6.get("cache_hit_rate"),
+        )
+        if cache_rate is not None:
+            cache_values.append(cache_rate)
+        refusal_rate = _first_non_negative_float(
+            row.get("refusal_rate"),
+            gate6.get("refusal_rate"),
+        )
+        if refusal_rate is not None:
+            refusal_values.append(min(1.0, refusal_rate))
+    return {
+        "elapsed_seconds": round(sum(elapsed_values), 3) if elapsed_values else None,
+        "time_to_first_vuln_s": (
+            round(sum(ttfv_values) / len(ttfv_values), 3) if ttfv_values else None
+        ),
+        "turns_used": sum(turns_values) if turns_values else None,
+        "cache_hit_rate": (
+            round(sum(cache_values) / len(cache_values), 4) if cache_values else None
+        ),
+        "refusal_rate": (
+            round(sum(refusal_values) / len(refusal_values), 4) if refusal_values else None
+        ),
+    }
+
+
+def _optional_non_negative_float(value: object) -> float | None:
+    parsed = _optional_float(value)
+    if parsed is None or not _valid_cost_component(parsed):
+        return None
+    return parsed
+
+
+def _optional_non_negative_int(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def _first_non_negative_float(*values: object) -> float | None:
+    for value in values:
+        parsed = _optional_non_negative_float(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _first_non_negative_int(*values: object) -> int | None:
+    for value in values:
+        parsed = _optional_non_negative_int(value)
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def _is_ravage_agent(agent: AgentConfig | None) -> bool:

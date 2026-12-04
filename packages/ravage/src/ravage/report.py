@@ -7,6 +7,7 @@ import re
 import sqlite3
 import stat
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -21,8 +22,10 @@ from ravage.report_io import atomic_write_private_report
 from ravage.report_sarif import (
     VULNERABILITY_METADATA,
     VulnerabilityMetadata,
+    build_source_location_index,
     calculate_cvss_v3_base_score,
     sarif_from_report,
+    validate_source_location,
     vulnerability_metadata_for,
 )
 from ravage.run_data.brief import load_engagement_brief
@@ -78,6 +81,82 @@ _SEVERITY_ORDER = {
     "Low": 1,
     "Informational": 0,
 }
+
+FAIL_ON_EXIT_CODE = 1
+FAIL_ON_CHOICES = ("critical", "high", "medium", "low", "info", "informational")
+FAIL_ON_SEVERITY_ALIASES = {
+    "critical": "Critical",
+    "high": "High",
+    "medium": "Medium",
+    "low": "Low",
+    "info": "Informational",
+    "informational": "Informational",
+}
+_SOURCE_CANDIDATE_ID_RE = re.compile(r"^src-[0-9a-f]{24}$")
+
+
+@dataclass(frozen=True, slots=True)
+class FailOnGateResult:
+    """Deterministic result of evaluating a CI --fail-on severity threshold."""
+
+    threshold: str
+    triggered: bool
+    matched_count: int
+    highest_severity: str | None
+    matched_finding_ids: tuple[str, ...]
+
+
+def normalize_fail_on_severity(value: str) -> str:
+    """Normalize a --fail-on severity token or raise ValueError."""
+    if not isinstance(value, str):
+        msg = f"unsupported --fail-on severity: {value!r}"
+        raise ValueError(msg)
+    cleaned = value.strip().casefold()
+    canonical = FAIL_ON_SEVERITY_ALIASES.get(cleaned)
+    if canonical is None:
+        choices = ", ".join(FAIL_ON_CHOICES)
+        msg = f"unsupported --fail-on severity {value!r}; expected one of: {choices}"
+        raise ValueError(msg)
+    return canonical
+
+
+def evaluate_fail_on_gate(
+    findings: Sequence[Mapping[str, Any]],
+    *,
+    threshold: str,
+) -> FailOnGateResult:
+    """Evaluate confirmed findings against a CI severity gate threshold."""
+    canonical_threshold = normalize_fail_on_severity(threshold)
+    threshold_rank = _SEVERITY_ORDER[canonical_threshold]
+    matched_count = 0
+    highest_severity: str | None = None
+    highest_rank = -1
+    matched_ids: list[str] = []
+
+    for finding in findings:
+        if not isinstance(finding, Mapping):
+            continue
+        if str(finding.get("status") or "").strip().lower() != "confirmed":
+            continue
+        raw_sev = str(finding.get("severity") or "").strip().casefold()
+        canonical_sev = FAIL_ON_SEVERITY_ALIASES.get(raw_sev, "Informational")
+        rank = _SEVERITY_ORDER.get(canonical_sev, 0)
+        if rank >= threshold_rank:
+            matched_count += 1
+            if rank > highest_rank:
+                highest_rank = rank
+                highest_severity = canonical_sev
+            finding_id = str(finding.get("finding_id") or "").strip()
+            if finding_id:
+                matched_ids.append(finding_id)
+
+    return FailOnGateResult(
+        threshold=canonical_threshold,
+        triggered=matched_count > 0,
+        matched_count=matched_count,
+        highest_severity=highest_severity,
+        matched_finding_ids=tuple(matched_ids),
+    )
 
 _VULN_SEVERITY = {
     "auth_bypass": "Critical",
@@ -326,6 +405,7 @@ def write_pentest_report(  # noqa: PLR0913
     completed: bool,
     audit_db_path: Path | None = None,
     error: str | None = None,
+    source_root: Path | None = None,
 ) -> dict[str, Any]:
     """
     Build and write a deterministic pentest report for a completed run.
@@ -346,6 +426,7 @@ def write_pentest_report(  # noqa: PLR0913
         completed=completed,
         audit_db_path=audit_db_path,
         error=error,
+        source_root=source_root,
     )
     if suffix == ".sarif":
         report["artifacts"] = redact_report_payload({"sarif_report_path": str(output_path)})
@@ -479,6 +560,7 @@ def build_pentest_report(  # noqa: PLR0913
     completed: bool,
     audit_db_path: Path | None = None,
     error: str | None = None,
+    source_root: Path | None = None,
 ) -> dict[str, Any]:
     brief = load_engagement_brief(brief_path)
     event_sources = _load_run_events(workspace_dir, audit_requested=audit_db_path is not None)
@@ -517,6 +599,22 @@ def build_pentest_report(  # noqa: PLR0913
         item for item in event_findings if item["finding_id"] not in audit_source.finding_ids
     )
     findings = _dedupe_findings(findings)
+    source_map_artifact = workspace_dir / "artifacts" / "source-map.json"
+    if findings and (source_root is not None or source_map_artifact.is_file()):
+        location_index = build_source_location_index(
+            source_root=source_root,
+            workspace_dir=workspace_dir,
+        )
+        for finding in findings:
+            if source_root is None and not (
+                finding.get("source_candidate_ids") or finding.get("source_location")
+            ):
+                continue
+            resolved_loc = location_index.resolve(finding)
+            if resolved_loc is not None:
+                finding["source_location"] = resolved_loc.to_json()
+            elif source_root is not None:
+                finding.pop("source_location", None)
     outcome = load_run_outcome(
         db_path=audit_db_path,
         workspace_path=workspace_dir,
@@ -530,6 +628,13 @@ def build_pentest_report(  # noqa: PLR0913
     telemetry = _run_telemetry_summary(
         events,
         lifecycle_events=audit_log_source.lifecycle_events,
+    )
+    efficiency = _efficiency_summary(
+        events,
+        lifecycle_events=audit_log_source.lifecycle_events,
+        engagement_id=brief.engagement_id,
+        scope=brief.scope,
+        fallback_turns=telemetry["turns"],
     )
     evidence_complete = (
         audit_source.complete
@@ -602,6 +707,7 @@ def build_pentest_report(  # noqa: PLR0913
         "cost_accounting_complete": telemetry["cost_accounting_complete"],
         "turns": telemetry["turns"],
         "elapsed_seconds": telemetry["elapsed_seconds"],
+        "efficiency": efficiency,
         "run": {
             "workspace_dir": str(workspace_dir),
             "manifest_path": str(workspace_dir.parent / "run.json") if manifest else "",
@@ -758,6 +864,46 @@ def _latest_lifecycle_events(
 
 
 _MODEL_REPLY_KINDS = frozenset({"model_reply_received", "model_replied"})
+_EFFICIENCY_MODEL_REQUEST_KINDS = frozenset(
+    {
+        "model_request_started",
+        "frontier_model_request_started",
+        "autonomous_graph_model_request_started",
+    }
+)
+_EFFICIENCY_MODEL_REPLY_KINDS = frozenset(
+    {
+        "model_reply_received",
+        "model_replied",
+        "frontier_model_reply_received",
+        "autonomous_graph_model_reply_received",
+    }
+)
+_ACTION_COMPLETION_KINDS = frozenset(
+    {
+        "tool_run_probe",
+        "tool_http_request",
+        "tool_run_command",
+        "tool_run_python",
+        "tool_validate_poc",
+        "tool_oast_callback",
+        "invalid_action",
+    }
+)
+_WASTED_TURN_CLASSIFICATIONS = frozenset(
+    {
+        "blocked",
+        "same_as_before",
+        "skipped_duplicate",
+        "invalid",
+        "error",
+        "timeout",
+        "no_change",
+        "duplicate",
+        "rejected",
+        "exhausted",
+    }
+)
 _RUN_STARTED_KINDS = frozenset(
     {
         "agent_started",
@@ -975,6 +1121,344 @@ def _elapsed_seconds_from_events(events: list[dict[str, Any]]) -> float | None:
     return None
 
 
+def _efficiency_summary(  # noqa: C901, PLR0912, PLR0915
+    events: list[dict[str, Any]],
+    *,
+    lifecycle_events: list[dict[str, Any]] | None = None,
+    engagement_id: UUID | str,
+    scope: Scope | None = None,
+    fallback_turns: int = 0,
+) -> dict[str, Any]:
+    all_events = [*events, *(lifecycle_events or [])]
+    request_start_times: dict[str, datetime] = {}
+    reply_end_times: dict[str, datetime] = {}
+    reply_records: list[tuple[str, datetime | None, float | None]] = []
+    seen_reply_keys: set[str] = set()
+    input_tokens = 0
+    cached_input_tokens = 0
+    cache_creation_input_tokens = 0
+    output_tokens = 0
+    rate_cached_tokens = 0
+    cache_denominator_tokens = 0
+    model_calls = 0
+    refusal_count = 0
+    raw_refusal_failure_keys: set[str] = set()
+    unkeyed_refusal_failures = 0
+    parse_error_keys: set[str] = set()
+    refusal_parse_exclusions: set[str] = set()
+
+    action_start_times: dict[str, datetime] = {}
+    action_attempt_end_times: dict[str, datetime] = {}
+    action_tool_end_times: dict[str, datetime] = {}
+
+    seen_attempt_ids: set[str] = set()
+    attempts: list[dict[str, Any]] = []
+    seen_tool_event_ids: set[str] = set()
+    tool_events: list[dict[str, Any]] = []
+
+    run_start_times: list[datetime] = []
+    all_event_times: list[datetime] = []
+    confirmed_finding_times: list[datetime] = []
+
+    for event_idx, event in enumerate(all_events):
+        kind = str(event.get("kind") or "")
+        payload = _dict(event.get("payload"))
+        timestamp = _event_time(event)
+        if timestamp is not None:
+            all_event_times.append(timestamp)
+            if kind in _RUN_STARTED_KINDS:
+                run_start_times.append(timestamp)
+
+        if kind in {"invalid_action", "invalid_model_action"}:
+            inv_action_id = str(payload.get("action_id") or "").strip()
+            inv_req_id = str(payload.get("model_request_id") or "").strip()
+            inv_event_id = str(event.get("event_id") or "").strip()
+            inv_key = (
+                f"action:{inv_action_id}"
+                if inv_action_id
+                else (
+                    f"req:{inv_req_id}"
+                    if inv_req_id
+                    else (f"event:{inv_event_id}" if inv_event_id else f"idx:{event_idx}")
+                )
+            )
+            error_text = str(payload.get("error") or "").strip().lower()
+            if payload.get("refused") is True or error_text.startswith("model refused request"):
+                if inv_action_id:
+                    refusal_parse_exclusions.add(f"action:{inv_action_id}")
+                if inv_req_id:
+                    refusal_parse_exclusions.add(f"req:{inv_req_id}")
+            else:
+                parse_error_keys.add(inv_key)
+
+        if kind in _EFFICIENCY_MODEL_REQUEST_KINDS:
+            req_id = str(payload.get("model_request_id") or "").strip()
+            if req_id and timestamp is not None:
+                prev_start = request_start_times.get(req_id)
+                if prev_start is None or timestamp < prev_start:
+                    request_start_times[req_id] = timestamp
+        elif kind in _EFFICIENCY_MODEL_REPLY_KINDS:
+            req_id = str(payload.get("model_request_id") or "").strip()
+            if req_id and timestamp is not None:
+                prev_reply = reply_end_times.get(req_id)
+                if prev_reply is None or timestamp < prev_reply:
+                    reply_end_times[req_id] = timestamp
+            dedupe_key = str(req_id or event.get("event_id") or "").strip()
+            if dedupe_key:
+                if dedupe_key in seen_reply_keys:
+                    continue
+                seen_reply_keys.add(dedupe_key)
+            model_calls += 1
+            if payload.get("refused") is True:
+                refusal_count += 1
+            in_tok = _non_negative_int(payload.get("input_tokens")) or 0
+            cached_tok = (
+                _non_negative_int(payload.get("cached_input_tokens"))
+                or _non_negative_int(payload.get("cache_read_input_tokens"))
+                or 0
+            )
+            cache_create_tok = _non_negative_int(payload.get("cache_creation_input_tokens")) or 0
+            out_tok = _non_negative_int(payload.get("output_tokens")) or 0
+            input_tokens += in_tok
+            cached_input_tokens += cached_tok
+            cache_creation_input_tokens += cache_create_tok
+            output_tokens += out_tok
+
+            is_disjoint_cache = (
+                str(payload.get("provider") or "").strip().lower() == "anthropic"
+                or "cache_read_input_tokens" in payload
+                or cached_tok > in_tok
+            )
+            if is_disjoint_cache:
+                rate_cached_tokens += cached_tok
+                cache_denominator_tokens += in_tok + cached_tok + cache_create_tok
+            else:
+                rate_cached_tokens += min(cached_tok, in_tok)
+                cache_denominator_tokens += in_tok
+
+            explicit_s = _non_negative_float(payload.get("latency_s"))
+            if explicit_s is None:
+                explicit_ms = _non_negative_float(payload.get("latency_ms"))
+                if explicit_ms is not None:
+                    explicit_s = explicit_ms / 1000.0
+            reply_records.append((req_id, timestamp, explicit_s))
+        elif kind in {"model_request_failed", "autonomous_graph_model_request_failed"}:
+            if str(payload.get("failure_kind") or "").strip().lower() == "refusal":
+                fail_key = str(
+                    payload.get("model_request_id") or event.get("event_id") or ""
+                ).strip()
+                if fail_key:
+                    raw_refusal_failure_keys.add(fail_key)
+                else:
+                    unkeyed_refusal_failures += 1
+        elif kind == "action_started":
+            action_id = str(payload.get("action_id") or "").strip()
+            if action_id and timestamp is not None:
+                prev_act_start = action_start_times.get(action_id)
+                if prev_act_start is None or timestamp < prev_act_start:
+                    action_start_times[action_id] = timestamp
+        elif kind == "agent_attempt_recorded":
+            event_id = str(event.get("event_id") or "").strip()
+            action_id = str(payload.get("action_id") or "").strip()
+            if action_id and timestamp is not None:
+                prev_attempt_end = action_attempt_end_times.get(action_id)
+                if prev_attempt_end is None or timestamp < prev_attempt_end:
+                    action_attempt_end_times[action_id] = timestamp
+            dedupe_key = action_id or event_id
+            if dedupe_key:
+                if dedupe_key in seen_attempt_ids:
+                    continue
+                seen_attempt_ids.add(dedupe_key)
+            attempts.append(payload)
+            attempt_outcome = _dict(payload.get("outcome"))
+            attempt_class = str(attempt_outcome.get("classification") or "").strip().lower()
+            if attempt_class == "invalid":
+                attempt_err = str(
+                    attempt_outcome.get("error") or payload.get("error") or ""
+                ).strip().lower()
+                if (
+                    payload.get("refused") is True
+                    or attempt_outcome.get("refused") is True
+                    or attempt_err.startswith("model refused request")
+                ):
+                    if action_id:
+                        refusal_parse_exclusions.add(f"action:{action_id}")
+                else:
+                    att_key = (
+                        f"action:{action_id}"
+                        if action_id
+                        else (f"event:{event_id}" if event_id else f"idx:{event_idx}")
+                    )
+                    parse_error_keys.add(att_key)
+        elif kind in _ACTION_COMPLETION_KINDS:
+            action_id = str(payload.get("action_id") or "").strip()
+            event_id = str(event.get("event_id") or "").strip()
+            dedupe_key = f"{kind}:{action_id}" if action_id else event_id
+            if dedupe_key:
+                if dedupe_key in seen_tool_event_ids:
+                    if action_id and timestamp is not None:
+                        prev_tool_end = action_tool_end_times.get(action_id)
+                        if prev_tool_end is None or timestamp < prev_tool_end:
+                            action_tool_end_times[action_id] = timestamp
+                    continue
+                seen_tool_event_ids.add(dedupe_key)
+            if action_id and timestamp is not None:
+                prev_tool_end = action_tool_end_times.get(action_id)
+                if prev_tool_end is None or timestamp < prev_tool_end:
+                    action_tool_end_times[action_id] = timestamp
+            tool_events.append(event)
+        elif kind == "finding_confirmed" and timestamp is not None:
+            if _is_accepted_confirmed_finding_event(
+                payload,
+                engagement_id=engagement_id,
+                scope=scope,
+            ):
+                confirmed_finding_times.append(timestamp)
+
+    model_latency_s = 0.0
+    for req_id, reply_ts, fallback_latency_s in reply_records:
+        effective_reply_ts = reply_end_times.get(req_id, reply_ts) if req_id else reply_ts
+        start_ts = request_start_times.get(req_id) if req_id else None
+        if start_ts is not None and effective_reply_ts is not None:
+            delta = (effective_reply_ts - start_ts).total_seconds()
+            if delta >= 0.0:
+                model_latency_s += delta
+        elif fallback_latency_s is not None:
+            model_latency_s += fallback_latency_s
+
+    action_latency_s = 0.0
+    for action_id, start_ts in action_start_times.items():
+        end_ts = action_attempt_end_times.get(action_id) or action_tool_end_times.get(action_id)
+        if end_ts is not None:
+            delta = (end_ts - start_ts).total_seconds()
+            if delta >= 0.0:
+                action_latency_s += delta
+
+    wasted_turns = 0
+    total_turns = 0
+    if attempts:
+        seen_fps: set[str] = set()
+        for attempt_payload in attempts:
+            outcome = _dict(attempt_payload.get("outcome"))
+            classification = str(outcome.get("classification") or "").strip().lower()
+            ok = outcome.get("ok")
+            repeat_count = _non_negative_int(outcome.get("repeat_count")) or 1
+            fp = str(attempt_payload.get("exact_selected_fingerprint") or "").strip()
+            is_dup = bool(fp and fp in seen_fps)
+            if fp:
+                seen_fps.add(fp)
+            if (
+                classification in _WASTED_TURN_CLASSIFICATIONS
+                or ok is False
+                or repeat_count > 1
+                or is_dup
+            ):
+                wasted_turns += 1
+        total_turns = len(attempts)
+    elif tool_events:
+        for tool_ev in tool_events:
+            tool_kind = str(tool_ev.get("kind") or "")
+            tool_payload = _dict(tool_ev.get("payload"))
+            repeat_count = _non_negative_int(tool_payload.get("repeat_count")) or 1
+            if tool_kind == "invalid_action" or tool_payload.get("ok") is False or repeat_count > 1:
+                wasted_turns += 1
+        total_turns = len(tool_events)
+    elif fallback_turns > 0:
+        total_turns = fallback_turns
+
+    cache_hit_rate = (
+        round(min(1.0, rate_cached_tokens / cache_denominator_tokens), 4)
+        if cache_denominator_tokens > 0
+        else 0.0
+    )
+    wasted_turn_fraction = round(wasted_turns / total_turns, 4) if total_turns > 0 else 0.0
+
+    start_anchor = (
+        min(run_start_times)
+        if run_start_times
+        else (min(all_event_times) if all_event_times else None)
+    )
+    time_to_first_confirmed_vuln_s: float | None = None
+    if start_anchor is not None and confirmed_finding_times:
+        delta = (min(confirmed_finding_times) - start_anchor).total_seconds()
+        time_to_first_confirmed_vuln_s = round(max(0.0, delta), 3)
+
+    effective_refusal_failures = (
+        len(raw_refusal_failure_keys - seen_reply_keys) + unkeyed_refusal_failures
+    )
+    total_refusals = refusal_count + effective_refusal_failures
+    refusal_denom = model_calls + effective_refusal_failures
+    refusal_rate = (
+        round(min(1.0, total_refusals / refusal_denom), 4) if refusal_denom > 0 else 0.0
+    )
+
+    parse_error_count = len(parse_error_keys - refusal_parse_exclusions)
+    parse_denom = total_turns if total_turns > 0 else model_calls
+    parse_error_rate = (
+        round(min(1.0, parse_error_count / parse_denom), 4) if parse_denom > 0 else 0.0
+    )
+
+    return {
+        "input_tokens": input_tokens,
+        "cached_input_tokens": cached_input_tokens,
+        "cache_creation_input_tokens": cache_creation_input_tokens,
+        "output_tokens": output_tokens,
+        "cache_hit_rate": cache_hit_rate,
+        "model_calls": model_calls,
+        "model_latency_s": round(model_latency_s, 3),
+        "action_latency_s": round(action_latency_s, 3),
+        "total_turns": total_turns,
+        "wasted_turns": wasted_turns,
+        "wasted_turn_fraction": wasted_turn_fraction,
+        "time_to_first_confirmed_vuln_s": time_to_first_confirmed_vuln_s,
+        "refusal_count": total_refusals,
+        "refusal_rate": refusal_rate,
+        "parse_error_count": parse_error_count,
+        "parse_error_rate": parse_error_rate,
+    }
+
+
+def _efficiency_markdown(efficiency: dict[str, Any]) -> list[str]:
+    model_calls = _non_negative_int(efficiency.get("model_calls")) or 0
+    refusal_count = _non_negative_int(efficiency.get("refusal_count")) or 0
+    if model_calls <= 0 and refusal_count <= 0:
+        return []
+    input_tokens = _non_negative_int(efficiency.get("input_tokens")) or 0
+    cached_input_tokens = _non_negative_int(efficiency.get("cached_input_tokens")) or 0
+    cache_creation_tokens = _non_negative_int(efficiency.get("cache_creation_input_tokens")) or 0
+    output_tokens = _non_negative_int(efficiency.get("output_tokens")) or 0
+    cache_hit_rate = _non_negative_float(efficiency.get("cache_hit_rate")) or 0.0
+    model_latency_s = _non_negative_float(efficiency.get("model_latency_s")) or 0.0
+    action_latency_s = _non_negative_float(efficiency.get("action_latency_s")) or 0.0
+    total_turns = _non_negative_int(efficiency.get("total_turns")) or 0
+    wasted_turns = _non_negative_int(efficiency.get("wasted_turns")) or 0
+    wasted_fraction = _non_negative_float(efficiency.get("wasted_turn_fraction")) or 0.0
+    ttfv = _non_negative_float(efficiency.get("time_to_first_confirmed_vuln_s"))
+    ttfv_display = f"{ttfv:.3f}s" if ttfv is not None else "n/a"
+    refusal_rate = _non_negative_float(efficiency.get("refusal_rate")) or 0.0
+    parse_error_count = _non_negative_int(efficiency.get("parse_error_count")) or 0
+    parse_error_rate = _non_negative_float(efficiency.get("parse_error_rate")) or 0.0
+    return [
+        "## Efficiency & LLM Usage",
+        "",
+        "| Metric | Value |",
+        "| --- | ---: |",
+        f"| Model calls | {model_calls} |",
+        f"| Input tokens | {input_tokens} |",
+        f"| Cached input tokens | {cached_input_tokens} |",
+        f"| Cache creation input tokens | {cache_creation_tokens} |",
+        f"| Output tokens | {output_tokens} |",
+        f"| Cache hit rate | {cache_hit_rate * 100:.2f}% |",
+        f"| Model latency | {model_latency_s:.3f}s |",
+        f"| Action latency | {action_latency_s:.3f}s |",
+        f"| Turns (wasted / total) | {wasted_turns}/{total_turns} ({wasted_fraction * 100:.2f}%) |",
+        f"| Time to first confirmed vuln | {ttfv_display} |",
+        f"| Refusals | {refusal_count} ({refusal_rate * 100:.2f}%) |",
+        f"| Parse errors | {parse_error_count} ({parse_error_rate * 100:.2f}%) |",
+        "",
+    ]
+
+
 def render_markdown_report(report: dict[str, Any]) -> str:  # noqa: PLR0915
     engagement = _dict(report.get("engagement"))
     summary = _dict(report.get("executive_summary"))
@@ -1013,17 +1497,24 @@ def render_markdown_report(report: dict[str, Any]) -> str:  # noqa: PLR0915
         f"- Completion status: {report.get('status', '')}",
         f"- Evidence completeness: {source_quality.get('status', 'unknown')}",
         "",
-        "## Scope and Engagement",
-        "",
-        f"- In-scope assets: {_join(_list(scope.get('in_scope')))}",
-        f"- Out-of-scope assets: {_join(_list(scope.get('out_of_scope')))}",
-        f"- Objectives: {_join(_list(engagement.get('objectives')))}",
-        f"- Data handling: {rules.get('data_handling', '')}",
-        f"- Destructive actions prohibited: {rules.get('no_destructive_actions', '')}",
-        "",
-        "## Methodology",
-        "",
     ]
+    efficiency_lines = _efficiency_markdown(_dict(report.get("efficiency")))
+    if efficiency_lines:
+        lines.extend(efficiency_lines)
+    lines.extend(
+        [
+            "## Scope and Engagement",
+            "",
+            f"- In-scope assets: {_join(_list(scope.get('in_scope')))}",
+            f"- Out-of-scope assets: {_join(_list(scope.get('out_of_scope')))}",
+            f"- Objectives: {_join(_list(engagement.get('objectives')))}",
+            f"- Data handling: {rules.get('data_handling', '')}",
+            f"- Destructive actions prohibited: {rules.get('no_destructive_actions', '')}",
+            "",
+            "## Methodology",
+            "",
+        ]
+    )
     lines.extend(f"- {item}" for item in _list(report.get("methodology")))
     lines.extend(["", "## Deterministic Scan Coverage", ""])
     lines.extend(_scan_coverage_markdown(_dict(report.get("scan_coverage"))))
@@ -1856,6 +2347,21 @@ def _load_run_events(
     return sources
 
 
+def _is_accepted_confirmed_finding_event(
+    payload: dict[str, Any],
+    *,
+    engagement_id: UUID | str,
+    scope: Scope | None = None,
+) -> bool:
+    payload_engagement = str(payload.get("engagement_id") or "")
+    if not payload_engagement or payload_engagement != str(engagement_id):
+        return False
+    return (
+        str(payload.get("status") or "") == "confirmed"
+        and not confirmed_finding_evidence_failures(payload, scope=scope)
+    )
+
+
 def _confirmed_findings(
     events: list[dict[str, Any]],
     *,
@@ -1872,10 +2378,10 @@ def _confirmed_findings(
         if payload_engagement and payload_engagement != str(engagement_id):
             # Events belonging to another engagement are outside this report's input.
             continue
-        if (
-            not payload_engagement
-            or str(payload.get("status") or "") != "confirmed"
-            or confirmed_finding_evidence_failures(payload, scope=scope)
+        if not _is_accepted_confirmed_finding_event(
+            payload,
+            engagement_id=engagement_id,
+            scope=scope,
         ):
             rejected_events += 1
             continue
@@ -2010,7 +2516,7 @@ def _normalize_finding(raw: dict[str, Any]) -> dict[str, Any]:
         if isinstance(raw_recommendation, str) and raw_recommendation.strip()
         else remediation
     )
-    return {
+    normalized: dict[str, Any] = {
         "finding_id": str(raw.get("finding_id") or ""),
         "title": title,
         "vuln_class": vuln_class,
@@ -2029,6 +2535,28 @@ def _normalize_finding(raw: dict[str, Any]) -> dict[str, Any]:
         "remediation": remediation,
         "recommendation": recommendation,
     }
+    raw_candidate_ids = [
+        *_list(_dict(raw.get("provenance")).get("source_candidate_ids")),
+        *_list(raw.get("source_candidate_ids")),
+    ]
+    candidate_ids: list[str] = []
+    seen_candidate_ids: set[str] = set()
+    for item in raw_candidate_ids:
+        if (
+            isinstance(item, str)
+            and _SOURCE_CANDIDATE_ID_RE.fullmatch(item)
+            and item not in seen_candidate_ids
+        ):
+            seen_candidate_ids.add(item)
+            candidate_ids.append(item)
+    if candidate_ids:
+        normalized["source_candidate_ids"] = candidate_ids
+    raw_source_location = raw.get("source_location")
+    if raw_source_location is not None:
+        validated_loc = validate_source_location(raw_source_location)
+        if validated_loc is not None:
+            normalized["source_location"] = validated_loc.to_json()
+    return normalized
 
 
 def _finding_remediation(raw: dict[str, Any], vuln_class: str) -> str:
@@ -2303,6 +2831,7 @@ def _outcomes_by_action_id(events: list[dict[str, Any]]) -> dict[str, str]:
         "tool_run_python",
         "tool_run_probe",
         "tool_validate_poc",
+        "tool_oast_callback",
     }
     for event in events:
         kind = str(event.get("kind") or "")
@@ -2322,9 +2851,18 @@ def _outcomes_by_action_id(events: list[dict[str, Any]]) -> dict[str, str]:
 
 def _recon_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
     payload: dict[str, Any] = {}
+    recon_events: list[dict[str, Any]] = []
+    seen_recon_ids: set[str] = set()
     for event in events:
         if event.get("kind") == "recon_completed":
-            payload = _dict(event.get("payload"))
+            event_id = str(event.get("event_id") or "").strip()
+            if event_id:
+                if event_id in seen_recon_ids:
+                    continue
+                seen_recon_ids.add(event_id)
+            event_payload = _dict(event.get("payload"))
+            payload = event_payload
+            recon_events.append(event_payload)
     pages = [_dict(item) for item in _list(payload.get("pages")) if isinstance(item, dict)]
     forms = sum(len(_list(page.get("forms"))) for page in pages)
     recon_page_urls = {str(page.get("url") or "") for page in pages if str(page.get("url") or "")}
@@ -2344,6 +2882,24 @@ def _recon_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
     ]
     surface_response_count = 0
     surface_status_counts: dict[str, int] = {}
+    recon_request_count = 0
+    for recon_payload in recon_events:
+        recon_pages = [
+            _dict(item) for item in _list(recon_payload.get("pages")) if isinstance(item, dict)
+        ]
+        http_req_count = _non_negative_int(recon_payload.get("http_request_count"))
+        recon_request_count += (
+            max(http_req_count, len(recon_pages))
+            if http_req_count is not None
+            else len(recon_pages)
+        )
+        for page in recon_pages:
+            status = page.get("status")
+            if not isinstance(status, int) or isinstance(status, bool):
+                continue
+            surface_response_count += 1
+            status_label = str(status)
+            surface_status_counts[status_label] = surface_status_counts.get(status_label, 0) + 1
     for request in surface_requests:
         status = request.get("status")
         if not isinstance(status, int) or isinstance(status, bool):
@@ -2389,7 +2945,7 @@ def _recon_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
             ]
         )[:10],
         "source_kinds": _dedupe_strings(source_kinds),
-        "surface_request_count": len(surface_requests),
+        "surface_request_count": len(surface_requests) + recon_request_count,
         "surface_response_count": surface_response_count,
         "surface_status_counts": dict(
             sorted(surface_status_counts.items(), key=lambda item: int(item[0]))

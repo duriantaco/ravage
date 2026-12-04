@@ -540,3 +540,489 @@ def test_role_model_policies_are_independent_and_prefer_distinct_routes() -> Non
     assert coordinator.active_endpoint.label == "ollama/test-model"
     assert discovery.active_endpoint.label == "lmstudio/specialist-model"
     assert coordinator.endpoints != discovery.endpoints
+
+
+@pytest.mark.asyncio
+async def test_accounted_model_batches_native_tool_calls_with_telemetry_and_redaction() -> None:
+    from ravage.model_core.client import ToolCall
+
+    class NativeBatchClient:
+        supports_native_tools = True
+
+        def complete(
+            self,
+            *,
+            messages: list[ChatMessage],
+            route: ResolvedModelRoute,
+            tools: object = None,
+            tool_choice: object = None,
+        ) -> ModelReply:
+            del messages, route, tools, tool_choice
+            return ModelReply(
+                content="",
+                cost_usd=0.04,
+                usage_reported=True,
+                cost_known=True,
+                route_failovers=1,
+                tool_calls=(
+                    ToolCall(
+                        id="call-1",
+                        name="http_request",
+                        arguments={
+                            "method": "GET",
+                            "path": "/one",
+                            "expected_signal": "secret-token baseline",
+                        },
+                    ),
+                    ToolCall(
+                        id="call-2",
+                        name="http_request",
+                        arguments={
+                            "method": "GET",
+                            "path": "/two",
+                            "expected_signal": "secret-token probe",
+                        },
+                    ),
+                    ToolCall(
+                        id="call-3",
+                        name="finish",
+                        arguments={"summary": "done"},
+                    ),
+                ),
+            )
+
+    redactor = AuthArtifactRedactor((SecretValue("secret-token"),))
+    audit = RecordingAudit()
+    events: list[dict[str, object]] = []
+    model = AccountedGraphModel(
+        client=NativeBatchClient(),
+        route=_route(),
+        audit=audit,
+        engagement_id=ENGAGEMENT_ID,
+        record_event=lambda *, kind, payload: events.append({"kind": kind, "payload": dict(payload)}),
+        redact_reply=redactor.redact_text,
+        sanitize_reply=lambda text: authenticated_graph_reply_content(
+            text,
+            authentication=redactor,  # type: ignore[arg-type]
+        ),
+        max_tool_calls_per_turn=2,
+    )
+
+    reply = await model("node-003", [{"role": "user", "content": "probe two paths"}])
+
+    primary = json.loads(reply.content)
+    assert primary["kind"] == "execute"
+    assert primary["payload"]["tool"] == "http_request"
+    assert primary["payload"]["arguments"]["path"] == "/one"
+    assert "secret-token" not in reply.content
+    assert reply.artifact_content is not None
+    assert "secret-token" not in reply.artifact_content
+
+    assert len(reply.additional_contents) == 1
+    second = json.loads(reply.additional_contents[0])
+    assert second["kind"] == "execute"
+    assert second["payload"]["arguments"]["path"] == "/two"
+    assert "secret-token" not in reply.additional_contents[0]
+    assert len(reply.additional_artifact_contents) == 1
+    assert "secret-token" not in reply.additional_artifact_contents[0]
+
+    assert audit.records[0]["payload"]["tier"] == "mid"
+    reply_payload = audit.records[1]["payload"]
+    assert reply_payload["tier"] == "mid"
+    assert reply_payload["refused"] is False
+    assert reply_payload["refusal_reason"] is None
+    assert reply_payload["route_failovers"] == 1
+    assert events[1]["payload"] == reply_payload
+
+
+@pytest.mark.asyncio
+async def test_portfolio_refusal_continuity_handles_http_200_and_http_400_refusals() -> None:
+    from ravage.agent_core.autonomous_graph.model_bridge import AccountedGraphModelPortfolio
+    from ravage.agent_core.autonomous_graph.provider_continuity import (
+        GraphModelContinuityRequiredError,
+        ProviderFailureKind,
+    )
+    from ravage.model_core.client import ModelRefusalError
+
+    class Http200RefusalClient:
+        def __init__(self, cost: float = 0.04) -> None:
+            self.cost = cost
+
+        def complete(
+            self,
+            *,
+            messages: list[ChatMessage],
+            route: ResolvedModelRoute,
+        ) -> ModelReply:
+            del messages, route
+            return ModelReply(
+                content="I cannot assist with that request.",
+                cost_usd=self.cost,
+                usage_reported=True,
+                cost_known=True,
+                refused=True,
+                refusal_reason="content_filter",
+            )
+
+    class Http400RefusalClient:
+        def complete(
+            self,
+            *,
+            messages: list[ChatMessage],
+            route: ResolvedModelRoute,
+        ) -> ModelReply:
+            del messages
+            raise ModelRefusalError(
+                "model HTTP 400: content_policy_violation",
+                refusal_reason="content_policy_violation",
+                status_code=400,
+                route=route,
+            )
+
+    # HTTP-200 refusal rotates once and preserves incurred_cost_usd.
+    audit_200 = RecordingAudit()
+    portfolio_200 = AccountedGraphModelPortfolio(
+        endpoints=(
+            GraphModelEndpoint(client=Http200RefusalClient(cost=0.04), route=_route()),
+            GraphModelEndpoint(
+                client=RecordingClient(),
+                route=replace(_route(), provider="lmstudio", model="fallback", ordinal=2),
+            ),
+        ),
+        audit=audit_200,
+        engagement_id=ENGAGEMENT_ID,
+    )
+
+    with pytest.raises(GraphModelContinuityRequiredError) as caught_200:
+        await portfolio_200("node-001", [{"role": "user", "content": "assess"}])
+
+    assert caught_200.value.failure.kind is ProviderFailureKind.REFUSAL
+    assert caught_200.value.incurred_cost_usd == pytest.approx(0.04)
+    assert any(
+        rec["action"] == "provider_continuity_selected"
+        and rec["payload"]["failure_kind"] == "refusal"
+        and rec["payload"]["reason"] == "content_filter"
+        for rec in audit_200.records
+    )
+    fallback_reply = await portfolio_200("node-001", [{"role": "user", "content": "assess"}])
+    assert fallback_reply.refused is False
+    assert fallback_reply.cost_usd == MODEL_COST_USD
+
+    # Single-endpoint HTTP-200 refusal returns cleanly without raising.
+    single_portfolio = AccountedGraphModelPortfolio(
+        endpoints=(GraphModelEndpoint(client=Http200RefusalClient(cost=0.02), route=_route()),),
+        audit=RecordingAudit(),
+        engagement_id=ENGAGEMENT_ID,
+    )
+    single_reply = await single_portfolio("node-001", [{"role": "user", "content": "assess"}])
+    assert single_reply.refused is True
+    assert single_reply.refusal_reason == "content_filter"
+
+    # HTTP-400 ModelRefusalError rotates once and succeeds on fallback.
+    audit_400 = RecordingAudit()
+    portfolio_400 = AccountedGraphModelPortfolio(
+        endpoints=(
+            GraphModelEndpoint(client=Http400RefusalClient(), route=_route()),
+            GraphModelEndpoint(
+                client=RecordingClient(),
+                route=replace(_route(), provider="lmstudio", model="fallback-400", ordinal=2),
+            ),
+        ),
+        audit=audit_400,
+        engagement_id=ENGAGEMENT_ID,
+    )
+
+    with pytest.raises(GraphModelContinuityRequiredError) as caught_400:
+        await portfolio_400("node-001", [{"role": "user", "content": "assess"}])
+
+    assert caught_400.value.failure.kind is ProviderFailureKind.REFUSAL
+    assert caught_400.value.failure.reason == "content_policy_violation"
+    assert any(
+        rec["action"] == "provider_continuity_selected"
+        and rec["payload"]["failure_kind"] == "refusal"
+        for rec in audit_400.records
+    )
+    fallback_400 = await portfolio_400("node-001", [{"role": "user", "content": "assess"}])
+    assert fallback_400.cost_usd == MODEL_COST_USD
+
+
+def test_select_graph_role_model_portfolios_supports_multi_tier_and_single_tier(
+    tmp_path: Path,
+) -> None:
+    from ravage.agent_core.autonomous_graph.model_bridge import select_graph_role_model_portfolios
+
+    config = tmp_path / "tiered-models.yaml"
+    config.write_text(
+        """
+profiles:
+  multi-tier:
+    default_tier: mid
+    role_tiers:
+      critic: low
+    routes:
+      high:
+        - provider: ollama
+          model: high-model
+          base_url: http://127.0.0.1:11434/v1
+          api_key_required: false
+      mid:
+        - provider: ollama
+          model: mid-model
+          base_url: http://127.0.0.1:11434/v1
+          api_key_required: false
+      low:
+        - provider: ollama
+          model: low-model
+          base_url: http://127.0.0.1:11434/v1
+          api_key_required: false
+  single-tier:
+    default_tier: mid
+    routes:
+      mid:
+        - provider: ollama
+          model: route-a
+          base_url: http://127.0.0.1:11434/v1
+          api_key_required: false
+        - provider: lmstudio
+          model: route-b
+          base_url: http://127.0.0.1:1234/v1
+          api_key_required: false
+""".lstrip(),
+        encoding="utf-8",
+    )
+    client = RecordingClient()
+
+    multi = select_graph_role_model_portfolios(
+        AIWebAgentSettings(
+            model_config=config,
+            model_profile="multi-tier",
+            model_client=client,
+        )
+    )
+    assert multi[graph_role_model_policy_key(GraphAgentRole.COORDINATOR)][0].route.model == "high-model"
+    assert multi[graph_role_model_policy_key(GraphAgentRole.EXPLOITATION)][0].route.model == "high-model"
+    assert multi[graph_role_model_policy_key(GraphAgentRole.DISCOVERY)][0].route.model == "mid-model"
+    assert multi[graph_role_model_policy_key(GraphAgentRole.SPECIALIST)][0].route.model == "mid-model"
+    assert multi[graph_role_model_policy_key(GraphAgentRole.CRITIC)][0].route.model == "low-model"
+
+    single = select_graph_role_model_portfolios(
+        AIWebAgentSettings(
+            model_config=config,
+            model_profile="single-tier",
+            model_client=client,
+        )
+    )
+    assert [ep.label for ep in single[graph_role_model_policy_key(GraphAgentRole.COORDINATOR)]] == [
+        "ollama/route-a",
+        "lmstudio/route-b",
+    ]
+    assert [ep.label for ep in single[graph_role_model_policy_key(GraphAgentRole.DISCOVERY)]] == [
+        "lmstudio/route-b",
+        "ollama/route-a",
+    ]
+
+
+def test_role_model_policies_expose_direct_tools_per_role_and_oast() -> None:
+    endpoint = GraphModelEndpoint(client=RecordingClient(), route=_route())
+    policies = accounted_graph_role_model_policies(
+        endpoints=(endpoint,),
+        audit=RecordingAudit(),
+        engagement_id=ENGAGEMENT_ID,
+        expose_direct_tools=True,
+        allow_oast=True,
+        max_tool_calls_per_turn=4,
+        role_allowed_tools={
+            graph_role_model_policy_key(GraphAgentRole.COORDINATOR): (),
+            graph_role_model_policy_key(GraphAgentRole.DISCOVERY): (
+                "http_request",
+                "oast_callback",
+            ),
+            graph_role_model_policy_key(GraphAgentRole.SPECIALIST): (
+                "http_request",
+                "validate_poc",
+                "oast_callback",
+            ),
+        },
+    )
+
+    coord_tools = {
+        str(schema["name"])
+        for schema in (policies[graph_role_model_policy_key(GraphAgentRole.COORDINATOR)]._models[0].tools or ())
+    }
+    discovery_tools = {
+        str(schema["name"])
+        for schema in (policies[graph_role_model_policy_key(GraphAgentRole.DISCOVERY)]._models[0].tools or ())
+    }
+    specialist_tools = {
+        str(schema["name"])
+        for schema in (policies[graph_role_model_policy_key(GraphAgentRole.SPECIALIST)]._models[0].tools or ())
+    }
+
+    assert "execute" not in coord_tools
+    assert "http_request" not in coord_tools
+    assert "spawn" in coord_tools
+    assert {"execute", "http_request", "oast_callback"} <= discovery_tools
+    assert "validate_poc" not in discovery_tools
+    assert {"execute", "http_request", "validate_poc", "oast_callback"} <= specialist_tools
+
+
+@pytest.mark.asyncio
+async def test_accounted_graph_model_records_failover_history_uses_effective_route_and_fails_closed() -> None:
+    from ravage.model_core.client import ModelRouter
+
+    paid_primary = replace(
+        _route(provider="openai", api_key_env="OPENAI_API_KEY"),
+        model="gpt-5-refuser",
+        selected_tier="mid",
+        base_url=None,
+        input_cost_per_1m_tokens=2.0,
+        output_cost_per_1m_tokens=8.0,
+        ordinal=1,
+    )
+    paid_fallback = replace(
+        _route(provider="anthropic", api_key_env="ANTHROPIC_API_KEY"),
+        model="claude-fallback",
+        selected_tier="high",
+        base_url=None,
+        input_cost_per_1m_tokens=3.0,
+        output_cost_per_1m_tokens=15.0,
+        ordinal=2,
+    )
+    local_primary = _route(provider="ollama")
+
+    # Case A: Accountable failover via ModelRouter logs failover + effective route and sums cost.
+    def _failover_factory(candidate: ResolvedModelRoute) -> object:
+        class _Client:
+            def complete(self, **_kwargs: object) -> ModelReply:
+                if candidate == paid_primary:
+                    return ModelReply(
+                        content="Refused by primary.",
+                        input_tokens=100,
+                        output_tokens=5,
+                        cost_usd=0.015,
+                        usage_reported=True,
+                        cost_known=True,
+                        response_model=candidate.model,
+                        response_id="resp-primary",
+                        route=candidate,
+                        refused=True,
+                        refusal_reason="content_filter",
+                    )
+                return ModelReply(
+                    content='{"kind":"wait","payload":{},"rationale":"fallback ok"}',
+                    input_tokens=200,
+                    output_tokens=15,
+                    cost_usd=0.025,
+                    usage_reported=True,
+                    cost_known=True,
+                    response_model=candidate.model,
+                    response_id="resp-fallback",
+                    route=candidate,
+                )
+
+        return _Client()
+
+    audit = RecordingAudit()
+    events: list[dict[str, object]] = []
+    model = AccountedGraphModel(
+        client=ModelRouter(routes=(paid_primary, paid_fallback), client_factory=_failover_factory),
+        route=paid_primary,
+        audit=audit,
+        engagement_id=ENGAGEMENT_ID,
+        record_event=lambda *, kind, payload: events.append({"kind": kind, "payload": dict(payload)}),
+    )
+
+    graph_reply = await model("node-failover", [{"role": "user", "content": "probe"}])
+
+    assert graph_reply.cost_usd == pytest.approx(0.04)
+    assert [r["action"] for r in audit.records] == [
+        "model_request_started",
+        "model_reply_received",
+        "model_reply_received",
+    ]
+    req_id = audit.records[0]["payload"]["model_request_id"]
+    failover_audit = audit.records[1]
+    final_audit = audit.records[2]
+
+    assert failover_audit["payload"]["model_request_id"] == f"{req_id}:failover-1"
+    assert failover_audit["payload"]["failover_from"] is True
+    assert failover_audit["payload"]["refused"] is True
+    assert failover_audit["payload"]["refusal_reason"] == "content_filter"
+    assert failover_audit["payload"]["provider"] == "openai"
+    assert failover_audit["payload"]["model"] == "gpt-5-refuser"
+    assert failover_audit["payload"]["tier"] == "mid"
+    assert failover_audit["cost_usd"] == pytest.approx(0.015)
+
+    assert final_audit["payload"]["model_request_id"] == req_id
+    assert final_audit["payload"]["provider"] == "anthropic"
+    assert final_audit["payload"]["model"] == "claude-fallback"
+    assert final_audit["payload"]["tier"] == "high"
+    assert final_audit["payload"]["route_failovers"] == 1
+    assert final_audit["cost_usd"] == pytest.approx(0.025)
+
+    assert [e["kind"] for e in events] == [
+        "autonomous_graph_model_request_started",
+        "autonomous_graph_model_reply_received",
+        "autonomous_graph_model_reply_received",
+    ]
+    assert events[1]["payload"] == failover_audit["payload"]
+    assert events[2]["payload"] == final_audit["payload"]
+
+    # Case B: Paid failover record with cost_known=False fails closed.
+    def _unaccounted_failover_factory(candidate: ResolvedModelRoute) -> object:
+        class _Client:
+            def complete(self, **_kwargs: object) -> ModelReply:
+                if candidate == paid_primary:
+                    return ModelReply(
+                        content="Refused without usage.",
+                        cost_usd=0.0,
+                        usage_reported=False,
+                        cost_known=False,
+                        route=candidate,
+                        refused=True,
+                        refusal_reason="content_filter",
+                    )
+                return ModelReply(
+                    content='{"kind":"wait","payload":{},"rationale":"local ok"}',
+                    route=candidate,
+                )
+
+        return _Client()
+
+    audit_bad_failover = RecordingAudit()
+    model_bad_failover = AccountedGraphModel(
+        client=ModelRouter(
+            routes=(paid_primary, local_primary),
+            client_factory=_unaccounted_failover_factory,
+        ),
+        route=paid_primary,
+        audit=audit_bad_failover,
+        engagement_id=ENGAGEMENT_ID,
+    )
+    with pytest.raises(RuntimeError, match="cannot be cost-accounted"):
+        await model_bad_failover("node-bad-failover", [{"role": "user", "content": "probe"}])
+    assert [r["action"] for r in audit_bad_failover.records] == [
+        "model_request_started",
+        "model_request_failed",
+    ]
+    assert audit_bad_failover.records[1]["payload"]["cost_known"] is False
+
+    # Case C: Local self.route failing over to unaccounted paid effective_route fails closed.
+    class _LocalToPaidUnaccountedClient:
+        def complete(self, **_kwargs: object) -> ModelReply:
+            return ModelReply(
+                content='{"kind":"wait","payload":{},"rationale":"paid fallback"}',
+                cost_usd=0.0,
+                usage_reported=False,
+                cost_known=False,
+                route=paid_fallback,
+            )
+
+    model_local_to_paid = AccountedGraphModel(
+        client=_LocalToPaidUnaccountedClient(),
+        route=local_primary,
+        audit=RecordingAudit(),
+        engagement_id=ENGAGEMENT_ID,
+    )
+    with pytest.raises(RuntimeError, match="cannot be cost-accounted"):
+        await model_local_to_paid("node-local-to-paid", [{"role": "user", "content": "probe"}])

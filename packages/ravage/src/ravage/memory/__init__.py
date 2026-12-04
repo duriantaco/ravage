@@ -153,6 +153,7 @@ class MemoryStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.path)
         self._conn.row_factory = sqlite3.Row
+        self._fts5_enabled = False
         self._migrate()
 
     def close(self) -> None:
@@ -195,6 +196,7 @@ class MemoryStore:
             """,
             _item_row_values(redacted),
         )
+        self._sync_fts_item(redacted)
         self._conn.commit()
         return redacted.memory_id
 
@@ -233,19 +235,71 @@ class MemoryStore:
         min_confidence: float = 0.5,
         limit: int = 10,
     ) -> tuple[RetrievedMemory, ...]:
-        rows = self._conn.execute(
+        if limit <= 0:
+            return ()
+        query_tokens = _fingerprint_query_tokens(target_fingerprint)
+        candidate_limit = max(limit * 8, 100)
+        rows_by_id: dict[str, sqlite3.Row] = {}
+        fts_ranks: dict[str, float] = {}
+
+        if self._fts5_enabled and query_tokens:
+            fts_query = " OR ".join(f'"{token}"' for token in query_tokens)
+            try:
+                fts_rows = self._conn.execute(
+                    """
+                    SELECT m.*, bm25(memory_items_fts) AS fts_rank
+                    FROM memory_items_fts
+                    JOIN memory_items AS m ON m.memory_id = memory_items_fts.memory_id
+                    WHERE memory_items_fts MATCH ?
+                      AND m.status IN ('verified', 'promoted')
+                      AND m.confidence >= ?
+                    ORDER BY fts_rank ASC, m.confidence DESC
+                    LIMIT ?
+                    """,
+                    (fts_query, min_confidence, candidate_limit),
+                ).fetchall()
+                for row in fts_rows:
+                    memory_id = str(row["memory_id"])
+                    rows_by_id[memory_id] = row
+                    fts_ranks[memory_id] = float(row["fts_rank"] or 0.0)
+            except sqlite3.OperationalError:
+                pass
+
+        fallback_rows = self._conn.execute(
             """
             SELECT * FROM memory_items
-            WHERE confidence >= ?
-              AND status IN ('verified', 'promoted')
+            WHERE status IN ('verified', 'promoted')
+              AND confidence >= ?
+            ORDER BY confidence DESC, memory_id ASC
+            LIMIT ?
             """,
-            (min_confidence,),
+            (min_confidence, candidate_limit),
         ).fetchall()
+        for row in fallback_rows:
+            memory_id = str(row["memory_id"])
+            rows_by_id.setdefault(memory_id, row)
+
+        query_token_set = set(query_tokens)
         scored: list[RetrievedMemory] = []
-        for row in rows:
+        for memory_id, row in rows_by_id.items():
             item = _item_from_row(row)
-            score = _fingerprint_score(item.target_fingerprint or {}, target_fingerprint)
-            scored.append(RetrievedMemory(item=item, score=score + item.confidence / 100.0))
+            fp_score = _fingerprint_score(item.target_fingerprint or {}, target_fingerprint)
+            text_score = 0.0
+            if query_token_set:
+                item_tokens = _text_tokens(_build_fts_text(item))
+                overlap = len(query_token_set & item_tokens)
+                if overlap > 0:
+                    text_score += min(3.0, overlap * 0.5)
+                if memory_id in fts_ranks:
+                    raw_rank = fts_ranks[memory_id]
+                    bm25_bonus = min(0.5, max(0.0, -raw_rank * 0.05))
+                    text_score += 0.25 + bm25_bonus
+            scored.append(
+                RetrievedMemory(
+                    item=item,
+                    score=fp_score + text_score + item.confidence / 100.0,
+                )
+            )
         scored.sort(key=lambda result: (-result.score, result.item.memory_id))
         return tuple(scored[:limit])
 
@@ -504,8 +558,81 @@ class MemoryStore:
             )
             """
         )
-        self._conn.execute("CREATE TABLE IF NOT EXISTS memory_items_fts (memory_id TEXT PRIMARY KEY, text TEXT)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_items_status_confidence ON memory_items(status, confidence)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_usage_memory_run ON memory_usage(memory_id, run_id)"
+        )
+        self._ensure_fts_table()
+        self._backfill_fts_if_needed()
         self._conn.commit()
+
+    def _ensure_fts_table(self) -> None:
+        existing = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_items_fts'"
+        ).fetchone()
+        existing_sql = str(existing["sql"] or "") if existing is not None else ""
+        if existing is not None and "fts5" in existing_sql.lower():
+            try:
+                self._conn.execute("SELECT 1 FROM memory_items_fts LIMIT 1").fetchone()
+                self._fts5_enabled = True
+            except sqlite3.OperationalError:
+                self._fts5_enabled = False
+            return
+        if existing is None:
+            try:
+                self._conn.execute(
+                    "CREATE VIRTUAL TABLE memory_items_fts USING fts5(memory_id UNINDEXED, text)"
+                )
+                self._fts5_enabled = True
+                return
+            except sqlite3.OperationalError:
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS memory_items_fts (memory_id TEXT PRIMARY KEY, text TEXT)"
+                )
+                self._fts5_enabled = False
+                return
+        # Existing legacy plain table: upgrade cleanly to FTS5 if supported.
+        try:
+            self._conn.execute("DROP TABLE memory_items_fts")
+            self._conn.execute(
+                "CREATE VIRTUAL TABLE memory_items_fts USING fts5(memory_id UNINDEXED, text)"
+            )
+            self._fts5_enabled = True
+        except sqlite3.OperationalError:
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS memory_items_fts (memory_id TEXT PRIMARY KEY, text TEXT)"
+            )
+            self._fts5_enabled = False
+
+    def _sync_fts_item(self, item: MemoryItem) -> None:
+        text = _build_fts_text(item)
+        try:
+            self._conn.execute("DELETE FROM memory_items_fts WHERE memory_id = ?", (item.memory_id,))
+            self._conn.execute(
+                "INSERT INTO memory_items_fts (memory_id, text) VALUES (?, ?)",
+                (item.memory_id, text),
+            )
+        except sqlite3.OperationalError:
+            self._fts5_enabled = False
+
+    def _backfill_fts_if_needed(self) -> None:
+        if not self._fts5_enabled:
+            return
+        missing_rows = self._conn.execute(
+            """
+            SELECT * FROM memory_items
+            WHERE memory_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM memory_items_fts AS f
+                  WHERE f.memory_id = memory_items.memory_id
+              )
+            """
+        ).fetchall()
+        for row in missing_rows:
+            item = _item_from_row(row)
+            self._sync_fts_item(item)
 
     def _mark_contradicted(self, threshold: int) -> int:
         if threshold <= 0:
@@ -637,6 +764,12 @@ class MemoryStore:
             "memory_usage",
             "memory_usage_rollups",
         ):
+            if table == "memory_items_fts" and not self._fts5_enabled:
+                try:
+                    self._conn.execute(f"DELETE FROM {table} WHERE {where}", params)  # noqa: S608
+                except sqlite3.OperationalError:
+                    continue
+                continue
             self._conn.execute(f"DELETE FROM {table} WHERE {where}", params)  # noqa: S608
 
     def _export_item(self, row: sqlite3.Row) -> dict[str, object]:
@@ -723,6 +856,15 @@ def _item_from_row(row: sqlite3.Row) -> MemoryItem:
 def _redacted_item(item: MemoryItem) -> MemoryItem:
     redacted_summary = str(redact_for_memory(item.summary).value)
     redacted_proof = redact_for_memory(item.redacted_proof or {}).value
+    redacted_fingerprint = redact_for_memory(item.target_fingerprint or {}).value
+    redacted_vuln_class = (
+        str(redact_for_memory(item.vuln_class).value) if item.vuln_class is not None else None
+    )
+    redacted_replay = (
+        str(redact_for_memory(item.replay_command).value)
+        if item.replay_command is not None
+        else None
+    )
     return MemoryItem(
         key=item.memory_id or item.key,
         value=redacted_summary,
@@ -732,15 +874,21 @@ def _redacted_item(item: MemoryItem) -> MemoryItem:
         type=item.type,
         status=item.status,
         summary=redacted_summary,
-        vuln_class=item.vuln_class,
-        target_fingerprint=item.target_fingerprint or {},
-        preconditions=item.preconditions or [],
-        recommended_actions=[str(redact_for_memory(value).value) for value in item.recommended_actions or []],
-        negative_actions=item.negative_actions or [],
-        evidence_requirements=item.evidence_requirements or [],
+        vuln_class=redacted_vuln_class,
+        target_fingerprint=redacted_fingerprint if isinstance(redacted_fingerprint, dict) else {},
+        preconditions=[str(redact_for_memory(value).value) for value in item.preconditions or []],
+        recommended_actions=[
+            str(redact_for_memory(value).value) for value in item.recommended_actions or []
+        ],
+        negative_actions=[
+            str(redact_for_memory(value).value) for value in item.negative_actions or []
+        ],
+        evidence_requirements=[
+            str(redact_for_memory(value).value) for value in item.evidence_requirements or []
+        ],
         retrieval_text=str(redact_for_memory(item.retrieval_text).value),
         redacted_proof=redacted_proof if isinstance(redacted_proof, dict) else {},
-        replay_command=item.replay_command,
+        replay_command=redacted_replay,
         expires_at=item.expires_at,
         created_at=item.created_at or _now(),
         updated_at=item.updated_at or _now(),
@@ -754,11 +902,78 @@ def _redacted_item(item: MemoryItem) -> MemoryItem:
     )
 
 
+_FINGERPRINT_WEIGHTS: tuple[tuple[str, float], ...] = (
+    ("route_names", 10.0),
+    ("parameter_names", 8.0),
+    ("technologies", 5.0),
+    ("servers", 4.0),
+    ("route_prefixes", 4.0),
+    ("signals", 3.0),
+    ("objectives", 2.0),
+)
+_FTS_TOKEN_RE = re.compile(r"[a-z0-9_]{2,48}")
+_MAX_FTS_TOKENS = 128
+_MAX_QUERY_TOKENS = 24
+
+
 def _fingerprint_score(memory: dict[str, object], target: dict[str, object]) -> float:
     score = 0.0
-    for key, weight in (("route_names", 10.0), ("parameter_names", 8.0), ("objectives", 2.0)):
+    for key, weight in _FINGERPRINT_WEIGHTS:
         score += weight * len(_string_set(memory.get(key)) & _string_set(target.get(key)))
     return score
+
+
+def _build_fts_text(item: MemoryItem) -> str:
+    parts: list[str] = [
+        item.type,
+        item.vuln_class or "",
+        item.summary,
+        " ".join(item.preconditions or ()),
+        " ".join(item.recommended_actions or ()),
+        " ".join(item.evidence_requirements or ()),
+    ]
+    fingerprint = item.target_fingerprint or {}
+    for value in fingerprint.values():
+        if isinstance(value, (list, tuple, set)):
+            parts.extend(str(entry) for entry in value)
+        elif value is not None:
+            parts.append(str(value))
+    if item.retrieval_text:
+        parts.append(item.retrieval_text[:8192])
+    # Deduplicate tokens to keep FTS index compact even for repetitive fixtures.
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for token in _FTS_TOKEN_RE.findall(" ".join(parts).casefold()):
+        if token not in seen_set:
+            seen_set.add(token)
+            seen.append(token)
+            if len(seen) >= _MAX_FTS_TOKENS:
+                break
+    return " ".join(seen)
+
+
+def _fingerprint_query_tokens(target_fingerprint: dict[str, object]) -> list[str]:
+    if not target_fingerprint:
+        return []
+    raw_parts: list[str] = []
+    for value in target_fingerprint.values():
+        if isinstance(value, (list, tuple, set)):
+            raw_parts.extend(str(entry) for entry in value)
+        elif isinstance(value, str):
+            raw_parts.append(value)
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for token in _FTS_TOKEN_RE.findall(" ".join(raw_parts).casefold()):
+        if token not in seen:
+            seen.add(token)
+            tokens.append(token)
+            if len(tokens) >= _MAX_QUERY_TOKENS:
+                break
+    return tokens
+
+
+def _text_tokens(text: str) -> set[str]:
+    return set(_FTS_TOKEN_RE.findall(text.casefold()))
 
 
 def _redact_value(value: object) -> object:
@@ -774,7 +989,11 @@ def _redact_value(value: object) -> object:
 
 
 def _redact_text(text: str) -> str:
-    redacted = re.sub(r"(?i)flag\{[^}]*\}", "flag{REDACTED}", text)
+    redacted = re.sub(
+        r"(?i)(flag|htb|ctf)\{[^}]*\}",
+        lambda match: f"{match.group(1).lower()}{{REDACTED}}",
+        text,
+    )
     redacted = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.?[A-Za-z0-9_-]*\b", "<JWT_REDACTED>", redacted)
     redacted = re.sub(r"(?i)(sessionid|session|sid)=([A-Za-z0-9._-]{8,})", r"\1=<SESSION_REDACTED>", redacted)
     redacted = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._-]{12,}", r"\1<HIGH_ENTROPY_REDACTED>", redacted)
@@ -807,9 +1026,12 @@ def _json_list(value: object) -> list[str]:
 
 
 def _string_set(value: object) -> set[str]:
-    if not isinstance(value, list):
+    if isinstance(value, str):
+        normalized = value.strip().casefold()
+        return {normalized} if normalized else set()
+    if not isinstance(value, (list, tuple, set)):
         return set()
-    return {str(item) for item in value}
+    return {normalized for item in value if (normalized := str(item).strip().casefold())}
 
 
 def _now() -> str:

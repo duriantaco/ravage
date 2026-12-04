@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import threading
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -36,8 +37,11 @@ _ACTION_TOOLS = frozenset(
         "run_probe",
         "validate_poc",
         "capture_flag",
+        "oast_callback",
     }
 )
+_CONCURRENT_ACTION_TOOLS = frozenset({"run_probe", "oast_callback"})
+_SERIALIZED_ACTION_TOOLS = _ACTION_TOOLS - _CONCURRENT_ACTION_TOOLS
 _PROCESS_TOOLS = frozenset(
     {
         "process_start",
@@ -95,9 +99,14 @@ class EvidenceGraphExecutor:
     """
     Route graph actions through existing Ravage executors and typed evidence.
 
-    Existing AgentState/AgentWorkspace mutation is serialized because those
-    objects are intentionally shared across graph workers. Model requests can
-    still run concurrently; target state writes cannot race.
+    Fine-grained locks keep concurrent I/O unlocked while protecting shared
+    state boundaries:
+    - ``_state_action_lock`` serializes shared AgentState/AgentWorkspace
+      mutating actions (``_SERIALIZED_ACTION_TOOLS``).
+    - ``_promotion_lock`` serializes blackboard promotion and closure-router
+      observation, and is never held during target/process/OAST I/O or nested
+      with ``_state_action_lock``.
+    - ``_event_lock`` is a leaf lock protecting ``record_event`` callbacks.
     """
 
     def __init__(  # noqa: PLR0913 - graph execution boundaries are explicit.
@@ -124,7 +133,9 @@ class EvidenceGraphExecutor:
         )
         if not self.allowed_action_tools.issubset(_ACTION_TOOLS):
             raise GraphActionBridgeError("allowed graph action tools contain an unknown action")
-        self._action_lock = asyncio.Lock()
+        self._state_action_lock = asyncio.Lock()
+        self._promotion_lock = asyncio.Lock()
+        self._event_lock = threading.Lock()
 
     async def __call__(
         self,
@@ -143,6 +154,10 @@ class EvidenceGraphExecutor:
             raise GraphActionBridgeError(f"graph action tool is unavailable for this route: {tool}")
         if "action" in arguments:
             raise GraphActionBridgeError("graph tool arguments cannot override the routed action")
+        if self.action_call is None:
+            raise GraphActionBridgeError(
+                "local graph action tools are unavailable for this graph route"
+            )
 
         routed_arguments = dict(arguments)
         counterfactual = _counterfactual_fingerprint(
@@ -151,19 +166,24 @@ class EvidenceGraphExecutor:
         action = {"action": tool, **routed_arguments}
         action_id = str(uuid4())
         update = None
-        async with self._action_lock:
-            if self.action_call is None:
-                raise GraphActionBridgeError(
-                    "local graph action tools are unavailable for this graph route"
-                )
+        if tool in _CONCURRENT_ACTION_TOOLS:
             execution = await asyncio.to_thread(
                 self.action_call,
                 node_id=node_id,
                 action=action,
                 action_id=action_id,
             )
-            if not isinstance(execution, ActionExecution):
-                raise TypeError("graph action bridge must return ActionExecution")
+        else:
+            async with self._state_action_lock:
+                execution = await asyncio.to_thread(
+                    self.action_call,
+                    node_id=node_id,
+                    action=action,
+                    action_id=action_id,
+                )
+        if not isinstance(execution, ActionExecution):
+            raise TypeError("graph action bridge must return ActionExecution")
+        async with self._promotion_lock:
             promotion = await asyncio.to_thread(
                 self.blackboard.record_action_result,
                 producer_node_id=node_id,
@@ -216,16 +236,16 @@ class EvidenceGraphExecutor:
         update = None
         self._record_action_started(node_id=node_id, action_id=action_id, tool=tool)
         try:
-            async with self._action_lock:
-                execution = _require_action_execution(
-                    await asyncio.to_thread(
-                        self.http_executor,
-                        node_id=node_id,
-                        arguments=routed_arguments,
-                        action_id=action_id,
-                    ),
-                    boundary="HTTP",
-                )
+            execution = _require_action_execution(
+                await asyncio.to_thread(
+                    self.http_executor,
+                    node_id=node_id,
+                    arguments=routed_arguments,
+                    action_id=action_id,
+                ),
+                boundary="HTTP",
+            )
+            async with self._promotion_lock:
                 promotion = await asyncio.to_thread(
                     self.blackboard.record_action_result,
                     producer_node_id=node_id,
@@ -305,13 +325,14 @@ class EvidenceGraphExecutor:
                 evidence_source_kind="graph_process_runtime",
                 evidence_observation=runtime_result.output,
             )
-            promotion = await asyncio.to_thread(
-                self.blackboard.record_action_result,
-                producer_node_id=node_id,
-                action={"action": tool, **arguments},
-                result=action_result,
-                observation_id=f"process:{uuid4()}",
-            )
+            async with self._promotion_lock:
+                promotion = await asyncio.to_thread(
+                    self.blackboard.record_action_result,
+                    producer_node_id=node_id,
+                    action={"action": tool, **arguments},
+                    result=action_result,
+                    observation_id=f"process:{uuid4()}",
+                )
         except BaseException as exc:
             self._record_action_failed(
                 node_id=node_id,
@@ -388,7 +409,7 @@ class EvidenceGraphExecutor:
 
     def _record_event(self, kind: str, payload: Mapping[str, object]) -> None:
         if self.record_event is not None:
-            with suppress(Exception):
+            with self._event_lock, suppress(Exception):
                 self.record_event(kind=kind, payload=payload)
 
 

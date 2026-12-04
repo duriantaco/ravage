@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
+    from .interactive_flows import InteractiveAuthOptions
     from .sessions import HealthCheckCallback, IdentitySecrets, LoginCallback
 
 AuthPreflightStageName = Literal["configuration", "secrets", "login", "health"]
@@ -120,6 +121,7 @@ def run_auth_preflight(
     env_file: Path | None = None,
     timeout_seconds: int = 10,
     allow_remote_target: bool = False,
+    interactive_options: InteractiveAuthOptions | None = None,
 ) -> AuthPreflightResult:
     """
     Validate and establish one configured identity without creating run artifacts.
@@ -167,7 +169,11 @@ def run_auth_preflight(
     flow = selected.flow.kind
 
     try:
-        profile = identity_profile_from_config(authentication, alias)
+        profile = identity_profile_from_config(
+            authentication,
+            alias,
+            interactive_options=interactive_options,
+        )
     except UnsupportedConfiguredAuthFlowError:
         return _failed_result(
             alias,
@@ -395,6 +401,9 @@ def _instrument_login(
         state.login_started = True
         try:
             result = callback(session, secrets)
+        except UnsupportedConfiguredAuthFlowError:
+            state.login_reason = "unsupported_flow"
+            raise
         except ConfiguredAuthenticationError:
             state.login_reason = "login_configuration_error"
             raise

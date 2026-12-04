@@ -603,9 +603,10 @@ def test_source_navigation_is_transient_and_can_drive_a_live_route(  # noqa: PLR
     assert "source_context_observation" not in _prompt(model, 0)
     assert any(
         "Before generic vulnerability probes, inspect the repository now" in instruction
-        for instruction in _prompt(model, 0)["tool_guidance"]
+        for instruction in _prompt(model, 0)["planner_directives"]
     )
-    source_schema = _prompt(model, 0)["action_schema"]["source_context"]
+    static_0 = ai_agent._parse_static_reference(model.messages_seen[0][0].content)
+    source_schema = static_0["action_schema"]["source_context"]
     assert source_schema["valid_examples"][0]["args"] == {
         "prefix": "",
         "cursor": 0,
@@ -637,7 +638,8 @@ def test_source_navigation_is_transient_and_can_drive_a_live_route(  # noqa: PLR
     assert SOURCE_SENTINEL in json.dumps(_prompt(model, 2))
     assert SEARCH_SENTINEL not in json.dumps(_prompt(model, 2))
     assert "source_context_observation" not in _prompt(model, 3)
-    assert "form" in _prompt(model, 3)["action_schema"]["http_request"]
+    static_3 = ai_agent._parse_static_reference(model.messages_seen[3][0].content)
+    assert "form" in static_3["action_schema"]["http_request"]
     assert _prompt(model, 4)["source_context_observation"]["type"] == "error"
     assert set(_prompt(model, 4)["action_schema"]) == {"run_probe", "source_context"}
     assert _prompt(model, 5)["source_context_observation"]["operation"] == "excerpt"
@@ -891,8 +893,9 @@ def test_source_root_alone_does_not_enable_model_source_actions(
     )
 
     prompt = _prompt(model, 0)
+    static_ref = ai_agent._parse_static_reference(model.messages_seen[0][0].content)
     assert "source_context" not in prompt
-    assert "source_context" not in prompt["action_schema"]
+    assert "source_context" not in static_ref["action_schema"]
     assert SOURCE_SENTINEL not in json.dumps(prompt)
 
 

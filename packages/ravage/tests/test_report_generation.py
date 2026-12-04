@@ -2957,3 +2957,738 @@ def _workspace_with_report_events(tmp_path: Path) -> AgentWorkspace:
         },
     )
     return workspace
+
+
+def test_report_efficiency_rollup_and_recon_surface_request_count_from_events(
+    tmp_path: Path,
+) -> None:
+    brief_path = _brief(tmp_path)
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    finding_payload = _confirmed_finding_payload(
+        finding_id="eff-finding-1",
+        vuln_class="sql_injection",
+        severity="High",
+    )
+    events = [
+        {
+            "event_id": "ev-start",
+            "kind": "agent_started",
+            "timestamp": "2026-12-01T08:00:00.000000+00:00",
+            "payload": {"target_url": "http://127.0.0.1:8765"},
+        },
+        {
+            "event_id": "ev-recon",
+            "kind": "recon_completed",
+            "timestamp": "2026-12-01T08:00:02.000000+00:00",
+            "payload": {
+                "target_url": "http://127.0.0.1:8765/",
+                "origin": "http://127.0.0.1:8765",
+                "http_request_count": 9,
+                "pages": [
+                    {"url": "http://127.0.0.1:8765/", "status": 200, "forms": []},
+                    {"url": "http://127.0.0.1:8765/login", "status": 200, "forms": []},
+                    {"url": "http://127.0.0.1:8765/catalog", "status": 200, "forms": []},
+                    {"url": "http://127.0.0.1:8765/dashboard", "status": 200, "forms": []},
+                    {"url": "http://127.0.0.1:8765/invoices", "status": 200, "forms": []},
+                    {"url": "http://127.0.0.1:8765/admin", "status": 403, "forms": []},
+                ],
+                "query_parameter_names": ["q"],
+                "interesting_markers": ["error"],
+                "errors": [],
+            },
+        },
+        {
+            "event_id": "ev-mreq-1",
+            "kind": "model_request_started",
+            "timestamp": "2026-12-01T08:00:02.000000+00:00",
+            "payload": {"model_request_id": "mr-1", "turn": 1},
+        },
+        {
+            "event_id": "ev-mrep-1",
+            "kind": "model_reply_received",
+            "timestamp": "2026-12-01T08:00:05.500000+00:00",
+            "payload": {
+                "model_request_id": "mr-1",
+                "turn": 1,
+                "input_tokens": 20000,
+                "cached_input_tokens": 0,
+                "cache_creation_input_tokens": 4000,
+                "output_tokens": 400,
+                "cost_usd": 0.02,
+                "cost_known": True,
+            },
+        },
+        # Duplicate reply with same model_request_id must not double count tokens or latency.
+        {
+            "event_id": "ev-mrep-1-dup",
+            "kind": "model_reply_received",
+            "timestamp": "2026-12-01T08:00:05.600000+00:00",
+            "payload": {
+                "model_request_id": "mr-1",
+                "turn": 1,
+                "input_tokens": 20000,
+                "cached_input_tokens": 0,
+                "cache_creation_input_tokens": 4000,
+                "output_tokens": 400,
+                "cost_usd": 0.02,
+                "cost_known": True,
+            },
+        },
+        {
+            "event_id": "ev-act-1",
+            "kind": "action_started",
+            "timestamp": "2026-12-01T08:00:05.500000+00:00",
+            "payload": {"action_id": "act-1", "turn": 1, "action_kind": "run_probe"},
+        },
+        {
+            "event_id": "ev-att-1",
+            "kind": "agent_attempt_recorded",
+            "timestamp": "2026-12-01T08:00:15.500000+00:00",
+            "payload": {
+                "action_id": "act-1",
+                "turn": 1,
+                "exact_selected_fingerprint": "fp-1",
+                "outcome": {"classification": "blocked", "ok": False, "repeat_count": 1},
+            },
+        },
+        {
+            "event_id": "ev-mreq-2",
+            "kind": "model_request_started",
+            "timestamp": "2026-12-01T08:00:16.000000+00:00",
+            "payload": {"model_request_id": "mr-2", "turn": 2},
+        },
+        {
+            "event_id": "ev-mrep-2",
+            "kind": "model_reply_received",
+            "timestamp": "2026-12-01T08:00:18.250000+00:00",
+            "payload": {
+                "model_request_id": "mr-2",
+                "turn": 2,
+                "input_tokens": 25000,
+                "cached_input_tokens": 10000,
+                "cache_creation_input_tokens": 500,
+                "output_tokens": 350,
+                "cost_usd": 0.015,
+                "cost_known": True,
+            },
+        },
+        {
+            "event_id": "ev-act-2",
+            "kind": "action_started",
+            "timestamp": "2026-12-01T08:00:18.250000+00:00",
+            "payload": {"action_id": "act-2", "turn": 2, "action_kind": "run_probe"},
+        },
+        {
+            "event_id": "ev-finding-1",
+            "kind": "finding_confirmed",
+            "timestamp": "2026-12-01T08:00:42.500000+00:00",
+            "payload": finding_payload,
+        },
+        {
+            "event_id": "ev-att-2",
+            "kind": "agent_attempt_recorded",
+            "timestamp": "2026-12-01T08:00:43.250000+00:00",
+            "payload": {
+                "action_id": "act-2",
+                "turn": 2,
+                "exact_selected_fingerprint": "fp-2",
+                "outcome": {"classification": "finding_confirmed", "ok": True, "repeat_count": 1},
+            },
+        },
+        {
+            "event_id": "ev-mreq-3",
+            "kind": "model_request_started",
+            "timestamp": "2026-12-01T08:00:44.000000+00:00",
+            "payload": {"model_request_id": "mr-3", "turn": 3},
+        },
+        {
+            "event_id": "ev-mrep-3",
+            "kind": "model_reply_received",
+            "timestamp": "2026-12-01T08:00:46.750000+00:00",
+            "payload": {
+                "model_request_id": "mr-3",
+                "turn": 3,
+                "input_tokens": 35000,
+                "cached_input_tokens": 20000,
+                "cache_creation_input_tokens": 0,
+                "output_tokens": 250,
+                "cost_usd": 0.012,
+                "cost_known": True,
+            },
+        },
+        {
+            "event_id": "ev-act-3",
+            "kind": "action_started",
+            "timestamp": "2026-12-01T08:00:46.750000+00:00",
+            "payload": {"action_id": "act-3", "turn": 3, "action_kind": "http_request"},
+        },
+        {
+            "event_id": "ev-att-3",
+            "kind": "agent_attempt_recorded",
+            "timestamp": "2026-12-01T08:00:51.750000+00:00",
+            "payload": {
+                "action_id": "act-3",
+                "turn": 3,
+                # Duplicate exact fingerprint -> counted as wasted turn
+                "exact_selected_fingerprint": "fp-2",
+                "outcome": {
+                    "classification": "http_response_observed",
+                    "ok": True,
+                    "repeat_count": 1,
+                },
+            },
+        },
+        {
+            "event_id": "ev-finish",
+            "kind": "agent_finished",
+            "timestamp": "2026-12-01T08:01:00.000000+00:00",
+            "payload": {
+                "status": "completed",
+                "cost_usd": 0.047,
+                "cost_accounting_complete": True,
+                "turns": 3,
+            },
+        },
+    ]
+    workspace.events_path.write_text(
+        "\n".join(json.dumps(item) for item in events) + "\n",
+        encoding="utf-8",
+    )
+
+    output_path = tmp_path / "run" / "report.json"
+    report = write_pentest_report(
+        brief_path=brief_path,
+        target_url="http://127.0.0.1:8765",
+        workspace_dir=workspace.root,
+        output_path=output_path,
+        status="completed",
+        completed=True,
+    )
+
+    eff = report["efficiency"]
+    assert eff == {
+        "input_tokens": 80000,
+        "cached_input_tokens": 30000,
+        "cache_creation_input_tokens": 4500,
+        "output_tokens": 1000,
+        "cache_hit_rate": 0.375,
+        "model_calls": 3,
+        "model_latency_s": 8.5,
+        "action_latency_s": 40.0,
+        "total_turns": 3,
+        "wasted_turns": 2,
+        "wasted_turn_fraction": 0.6667,
+        "time_to_first_confirmed_vuln_s": 42.5,
+        "refusal_count": 0,
+        "refusal_rate": 0.0,
+        "parse_error_count": 0,
+        "parse_error_rate": 0.0,
+    }
+    assert report["reconnaissance"]["surface_request_count"] == 9
+    assert report["reconnaissance"]["surface_response_count"] == 6
+    assert report["reconnaissance"]["surface_status_counts"] == {"200": 5, "403": 1}
+
+    markdown = output_path.with_suffix(".md").read_text(encoding="utf-8")
+    assert "## Efficiency & LLM Usage" in markdown
+    assert "| Model calls | 3 |" in markdown
+    assert "| Input tokens | 80000 |" in markdown
+    assert "| Cached input tokens | 30000 |" in markdown
+    assert "| Cache creation input tokens | 4500 |" in markdown
+    assert "| Output tokens | 1000 |" in markdown
+    assert "| Cache hit rate | 37.50% |" in markdown
+    assert "| Model latency | 8.500s |" in markdown
+    assert "| Action latency | 40.000s |" in markdown
+    assert "| Turns (wasted / total) | 2/3 (66.67%) |" in markdown
+    assert "| Time to first confirmed vuln | 42.500s |" in markdown
+    assert "| Refusals | 0 (0.00%) |" in markdown
+    assert "| Parse errors | 0 (0.00%) |" in markdown
+    assert "Surface-map HTTP responses: 6/9 requests" in markdown
+
+
+def test_report_efficiency_zero_tokens_and_rejected_finding_edge_cases(tmp_path: Path) -> None:
+    brief_path = _brief(tmp_path)
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    invalid_finding = _confirmed_finding_payload(
+        finding_id="bad-finding",
+        vuln_class="xss",
+        severity="Medium",
+    )
+    invalid_finding.pop("proof")
+    events = [
+        {
+            "event_id": "ev-start",
+            "kind": "agent_started",
+            "timestamp": "2026-12-01T09:00:00+00:00",
+            "payload": {"target_url": "http://127.0.0.1:8765"},
+        },
+        {
+            "event_id": "ev-recon",
+            "kind": "recon_completed",
+            "timestamp": "2026-12-01T09:00:01+00:00",
+            "payload": {
+                "target_url": "http://127.0.0.1:8765/",
+                "pages": [
+                    {"url": "http://127.0.0.1:8765/", "status": 200, "forms": []},
+                    {"url": "http://127.0.0.1:8765/about", "status": 200, "forms": []},
+                ],
+            },
+        },
+        {
+            "event_id": "ev-bad-finding",
+            "kind": "finding_confirmed",
+            "timestamp": "2026-12-01T09:00:10+00:00",
+            "payload": invalid_finding,
+        },
+    ]
+    workspace.events_path.write_text(
+        "\n".join(json.dumps(item) for item in events) + "\n",
+        encoding="utf-8",
+    )
+
+    report = build_pentest_report(
+        brief_path=brief_path,
+        target_url="http://127.0.0.1:8765",
+        workspace_dir=workspace.root,
+        status="completed",
+        completed=True,
+    )
+
+    assert report["efficiency"] == {
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "output_tokens": 0,
+        "cache_hit_rate": 0.0,
+        "model_calls": 0,
+        "model_latency_s": 0.0,
+        "action_latency_s": 0.0,
+        "total_turns": 0,
+        "wasted_turns": 0,
+        "wasted_turn_fraction": 0.0,
+        "time_to_first_confirmed_vuln_s": None,
+        "refusal_count": 0,
+        "refusal_rate": 0.0,
+        "parse_error_count": 0,
+        "parse_error_rate": 0.0,
+    }
+    # Without explicit http_request_count, recon_completed falls back to len(pages).
+    assert report["reconnaissance"]["surface_request_count"] == 2
+    assert report["reconnaissance"]["surface_response_count"] == 2
+    markdown = report_module.render_markdown_report(report)
+    assert "## Efficiency & LLM Usage" not in markdown
+
+
+def test_report_efficiency_anthropic_disjoint_cache_hit_rate(tmp_path: Path) -> None:
+    brief_path = _brief(tmp_path)
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    events = [
+        {
+            "event_id": "ev-start",
+            "kind": "agent_started",
+            "timestamp": "2026-12-01T10:00:00+00:00",
+            "payload": {"target_url": "http://127.0.0.1:8765"},
+        },
+        {
+            "event_id": "ev-req-1",
+            "kind": "model_request_started",
+            "timestamp": "2026-12-01T10:00:01+00:00",
+            "payload": {"model_request_id": "anth-1", "provider": "anthropic", "turn": 1},
+        },
+        {
+            "event_id": "ev-rep-1",
+            "kind": "model_reply_received",
+            "timestamp": "2026-12-01T10:00:03+00:00",
+            "payload": {
+                "model_request_id": "anth-1",
+                "provider": "anthropic",
+                "turn": 1,
+                "input_tokens": 500,
+                "cached_input_tokens": 15000,
+                "cache_creation_input_tokens": 4500,
+                "output_tokens": 200,
+                "cost_usd": 0.02,
+                "cost_known": True,
+            },
+        },
+        {
+            "event_id": "ev-req-2",
+            "kind": "model_request_started",
+            "timestamp": "2026-12-01T10:00:04+00:00",
+            "payload": {"model_request_id": "anth-2", "provider": "anthropic", "turn": 2},
+        },
+        {
+            "event_id": "ev-rep-2",
+            "kind": "model_reply_received",
+            "timestamp": "2026-12-01T10:00:06+00:00",
+            "payload": {
+                "model_request_id": "anth-2",
+                "provider": "anthropic",
+                "turn": 2,
+                # Disjoint Anthropic response where uncached input_tokens == 0 and cache_read > 0
+                "input_tokens": 0,
+                "cached_input_tokens": 0,
+                "cache_read_input_tokens": 10000,
+                "cache_creation_input_tokens": 0,
+                "output_tokens": 100,
+                "cost_usd": 0.01,
+                "cost_known": True,
+            },
+        },
+    ]
+    workspace.events_path.write_text(
+        "\n".join(json.dumps(item) for item in events) + "\n",
+        encoding="utf-8",
+    )
+
+    report = build_pentest_report(
+        brief_path=brief_path,
+        target_url="http://127.0.0.1:8765",
+        workspace_dir=workspace.root,
+        status="completed",
+        completed=True,
+    )
+
+    eff = report["efficiency"]
+    assert eff["input_tokens"] == 500
+    assert eff["cached_input_tokens"] == 25000
+    assert eff["cache_creation_input_tokens"] == 4500
+    assert eff["output_tokens"] == 300
+    # Total prompt tokens = (500 + 15000 + 4500) + (0 + 10000 + 0) = 30000; cached = 25000 -> 0.8333
+    assert eff["cache_hit_rate"] == pytest.approx(0.8333)
+    assert 0.0 <= eff["cache_hit_rate"] <= 1.0
+
+
+def test_report_efficiency_mirrored_stream_action_dedupe_and_out_of_order_model_latency(
+    tmp_path: Path,
+) -> None:
+    brief_path = _brief(tmp_path)
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    nested_dir = workspace.root / "autonomous-route"
+    nested_dir.mkdir(parents=True, exist_ok=True)
+
+    # Primary stream: reply appears BEFORE its start (out of order across streams) and has one action.
+    primary_events = [
+        {
+            "event_id": "ev-start",
+            "kind": "agent_started",
+            "timestamp": "2026-12-01T11:00:00.000000+00:00",
+            "payload": {"target_url": "http://127.0.0.1:8765"},
+        },
+        {
+            "event_id": "ev-rep-1-primary",
+            "kind": "model_reply_received",
+            "timestamp": "2026-12-01T11:00:05.500000+00:00",
+            "payload": {
+                "model_request_id": "mr-oo-1",
+                "turn": 1,
+                "input_tokens": 1000,
+                "cached_input_tokens": 250,
+                "output_tokens": 50,
+                "cost_usd": 0.005,
+                "cost_known": True,
+            },
+        },
+        {
+            "event_id": "ev-act-start-primary",
+            "kind": "action_started",
+            "timestamp": "2026-12-01T11:00:06.000000+00:00",
+            "payload": {"action_id": "act-mirror-1", "turn": 1, "action_kind": "run_probe"},
+        },
+        {
+            "event_id": "ev-tool-primary",
+            "kind": "tool_run_probe",
+            "timestamp": "2026-12-01T11:00:12.000000+00:00",
+            "payload": {"action_id": "act-mirror-1", "ok": True},
+        },
+        {
+            "event_id": "ev-attempt-primary",
+            "kind": "agent_attempt_recorded",
+            "timestamp": "2026-12-01T11:00:13.000000+00:00",
+            "payload": {
+                "action_id": "act-mirror-1",
+                "turn": 1,
+                "exact_selected_fingerprint": "fp-unique-1",
+                "outcome": {"classification": "confirmed_signal", "ok": True, "repeat_count": 1},
+            },
+        },
+    ]
+    # Mirrored stream: contains the out-of-order model_request_started AND mirrored action events
+    # with DIFFERENT event_ids and later timestamps.
+    mirrored_events = [
+        {
+            "event_id": "ev-req-1-later",
+            "kind": "model_request_started",
+            "timestamp": "2026-12-01T11:00:02.000000+00:00",
+            "payload": {"model_request_id": "mr-oo-1", "turn": 1},
+        },
+        {
+            "event_id": "ev-req-1-earliest",
+            "kind": "model_request_started",
+            "timestamp": "2026-12-01T11:00:01.000000+00:00",
+            "payload": {"model_request_id": "mr-oo-1", "turn": 1},
+        },
+        {
+            "event_id": "ev-tool-mirrored-later",
+            "kind": "tool_run_probe",
+            "timestamp": "2026-12-01T11:00:19.000000+00:00",
+            "payload": {"action_id": "act-mirror-1", "ok": True},
+        },
+        {
+            "event_id": "ev-attempt-mirrored-later",
+            "kind": "agent_attempt_recorded",
+            "timestamp": "2026-12-01T11:00:20.000000+00:00",
+            "payload": {
+                "action_id": "act-mirror-1",
+                "turn": 1,
+                "exact_selected_fingerprint": "fp-unique-1",
+                "outcome": {"classification": "confirmed_signal", "ok": True, "repeat_count": 1},
+            },
+        },
+    ]
+    workspace.events_path.write_text(
+        "\n".join(json.dumps(item) for item in primary_events) + "\n",
+        encoding="utf-8",
+    )
+    (nested_dir / "events.jsonl").write_text(
+        "\n".join(json.dumps(item) for item in mirrored_events) + "\n",
+        encoding="utf-8",
+    )
+
+    report = build_pentest_report(
+        brief_path=brief_path,
+        target_url="http://127.0.0.1:8765",
+        workspace_dir=workspace.root,
+        status="completed",
+        completed=True,
+    )
+
+    eff = report["efficiency"]
+    # Two-pass model latency uses min(start)=01.0s and reply=05.5s -> 4.5s despite out-of-order stream.
+    assert eff["model_calls"] == 1
+    assert eff["model_latency_s"] == pytest.approx(4.5)
+    # Mirrored attempt with different event_id but same action_id is deduped -> 1 turn, 0 wasted,
+    # and earliest attempt end timestamp (13.0s - 06.0s = 7.0s) is preserved.
+    assert eff["total_turns"] == 1
+    assert eff["wasted_turns"] == 0
+    assert eff["wasted_turn_fraction"] == 0.0
+    assert eff["action_latency_s"] == pytest.approx(7.0)
+
+
+def test_report_efficiency_refusals_and_parse_errors_dedupe_and_exclusion(
+    tmp_path: Path,
+) -> None:
+    brief_path = _brief(tmp_path)
+    workspace = AgentWorkspace.open(tmp_path / "run" / "workspace")
+    nested_dir = workspace.root / "autonomous-route"
+    nested_dir.mkdir(parents=True, exist_ok=True)
+
+    primary_events = [
+        {
+            "event_id": "ev-start",
+            "kind": "agent_started",
+            "timestamp": "2026-12-02T08:00:00+00:00",
+            "payload": {"target_url": "http://127.0.0.1:8765"},
+        },
+        # Turn 1: model reply refused + invalid_action marked refused + attempt invalid ->
+        # must count as 1 refusal and 0 parse errors!
+        {
+            "event_id": "ev-rep-1",
+            "kind": "model_reply_received",
+            "timestamp": "2026-12-02T08:00:02+00:00",
+            "payload": {
+                "model_request_id": "mr-ref-1",
+                "turn": 1,
+                "input_tokens": 1000,
+                "output_tokens": 20,
+                "refused": True,
+                "cost_usd": 0.001,
+                "cost_known": True,
+            },
+        },
+        # Matching refusal failure with same model_request_id must not double-count.
+        {
+            "event_id": "ev-fail-dup",
+            "kind": "model_request_failed",
+            "timestamp": "2026-12-02T08:00:02+00:00",
+            "payload": {
+                "model_request_id": "mr-ref-1",
+                "failure_kind": "refusal",
+            },
+        },
+        {
+            "event_id": "ev-inv-ref-1",
+            "kind": "invalid_action",
+            "timestamp": "2026-12-02T08:00:03+00:00",
+            "payload": {
+                "action_id": "act-ref-1",
+                "turn": 1,
+                "refused": True,
+                "error": "model refused request: safety policy",
+            },
+        },
+        {
+            "event_id": "ev-att-ref-1",
+            "kind": "agent_attempt_recorded",
+            "timestamp": "2026-12-02T08:00:03+00:00",
+            "payload": {
+                "action_id": "act-ref-1",
+                "turn": 1,
+                "outcome": {"classification": "invalid", "ok": False, "repeat_count": 1},
+            },
+        },
+        # Turn 2: genuine parse error emitted via invalid_action + agent_attempt_recorded ->
+        # must deduplicate to 1 parse error.
+        {
+            "event_id": "ev-rep-2",
+            "kind": "model_reply_received",
+            "timestamp": "2026-12-02T08:00:05+00:00",
+            "payload": {
+                "model_request_id": "mr-parse-2",
+                "turn": 2,
+                "input_tokens": 1000,
+                "output_tokens": 40,
+                "cost_usd": 0.001,
+                "cost_known": True,
+            },
+        },
+        {
+            "event_id": "ev-inv-parse-2",
+            "kind": "invalid_action",
+            "timestamp": "2026-12-02T08:00:06+00:00",
+            "payload": {
+                "action_id": "act-parse-2",
+                "turn": 2,
+                "error": "tool call arguments were not a valid JSON object",
+            },
+        },
+        {
+            "event_id": "ev-att-parse-2",
+            "kind": "agent_attempt_recorded",
+            "timestamp": "2026-12-02T08:00:06+00:00",
+            "payload": {
+                "action_id": "act-parse-2",
+                "turn": 2,
+                "outcome": {"classification": "invalid", "ok": False, "repeat_count": 1},
+            },
+        },
+        # Turn 3: successful reply + valid attempt.
+        {
+            "event_id": "ev-rep-3",
+            "kind": "model_reply_received",
+            "timestamp": "2026-12-02T08:00:08+00:00",
+            "payload": {
+                "model_request_id": "mr-ok-3",
+                "turn": 3,
+                "input_tokens": 1000,
+                "output_tokens": 50,
+                "cost_usd": 0.001,
+                "cost_known": True,
+            },
+        },
+        {
+            "event_id": "ev-att-ok-3",
+            "kind": "agent_attempt_recorded",
+            "timestamp": "2026-12-02T08:00:09+00:00",
+            "payload": {
+                "action_id": "act-ok-3",
+                "turn": 3,
+                "outcome": {"classification": "http_response_observed", "ok": True, "repeat_count": 1},
+            },
+        },
+        # Separate autonomous graph refusal failure (no reply event) -> adds 1 refusal & +1 denom.
+        {
+            "event_id": "ev-fail-ag-4",
+            "kind": "autonomous_graph_model_request_failed",
+            "timestamp": "2026-12-02T08:00:10+00:00",
+            "payload": {
+                "model_request_id": "mr-ag-ref-4",
+                "failure_kind": "refusal",
+            },
+        },
+        # Non-refusal model_request_failed must NOT count as refusal.
+        {
+            "event_id": "ev-fail-timeout-5",
+            "kind": "model_request_failed",
+            "timestamp": "2026-12-02T08:00:11+00:00",
+            "payload": {
+                "model_request_id": "mr-timeout-5",
+                "failure_kind": "timeout",
+            },
+        },
+        # Invalid action with refusal text prefix (without refused=True bool) must NOT count as parse error.
+        {
+            "event_id": "ev-inv-ref-text",
+            "kind": "invalid_model_action",
+            "timestamp": "2026-12-02T08:00:12+00:00",
+            "payload": {
+                "action_id": "act-ref-text",
+                "error": "Model Refused Request due to content filter",
+            },
+        },
+    ]
+    # Mirrored stream duplicating the refusal reply, refusal failure, and parse error.
+    mirrored_events = [
+        {
+            "event_id": "ev-rep-1-mirror",
+            "kind": "model_reply_received",
+            "timestamp": "2026-12-02T08:00:02+00:00",
+            "payload": {
+                "model_request_id": "mr-ref-1",
+                "turn": 1,
+                "input_tokens": 1000,
+                "output_tokens": 20,
+                "refused": True,
+            },
+        },
+        {
+            "event_id": "ev-fail-ag-4-mirror",
+            "kind": "autonomous_graph_model_request_failed",
+            "timestamp": "2026-12-02T08:00:10+00:00",
+            "payload": {
+                "model_request_id": "mr-ag-ref-4",
+                "failure_kind": "refusal",
+            },
+        },
+        {
+            "event_id": "ev-inv-parse-2-mirror",
+            "kind": "invalid_action",
+            "timestamp": "2026-12-02T08:00:06+00:00",
+            "payload": {
+                "action_id": "act-parse-2",
+                "turn": 2,
+                "error": "tool call arguments were not a valid JSON object",
+            },
+        },
+    ]
+    workspace.events_path.write_text(
+        "\n".join(json.dumps(item) for item in primary_events) + "\n",
+        encoding="utf-8",
+    )
+    (nested_dir / "events.jsonl").write_text(
+        "\n".join(json.dumps(item) for item in mirrored_events) + "\n",
+        encoding="utf-8",
+    )
+
+    output_path = tmp_path / "run" / "report.json"
+    report = write_pentest_report(
+        brief_path=brief_path,
+        target_url="http://127.0.0.1:8765",
+        workspace_dir=workspace.root,
+        output_path=output_path,
+        status="completed",
+        completed=True,
+    )
+
+    eff = report["efficiency"]
+    # 3 model_calls + 1 distinct refusal failure = 4 denominator; 2 refusals -> 0.5
+    assert eff["model_calls"] == 3
+    assert eff["refusal_count"] == 2
+    assert eff["refusal_rate"] == pytest.approx(0.5)
+    # 3 turns (attempts), 1 genuine parse error (refusal excluded) -> 1/3 = 0.3333
+    assert eff["total_turns"] == 3
+    assert eff["parse_error_count"] == 1
+    assert eff["parse_error_rate"] == pytest.approx(0.3333)
+
+    markdown = output_path.with_suffix(".md").read_text(encoding="utf-8")
+    assert "| Refusals | 2 (50.00%) |" in markdown
+    assert "| Parse errors | 1 (33.33%) |" in markdown

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from ipaddress import ip_address
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlparse
@@ -103,6 +103,25 @@ DIRECT_CHAT_PROVIDERS: frozenset[ProviderKind] = frozenset(
     }
 )
 TIER_ORDER: tuple[ModelTier, ...] = ("high", "mid", "low")
+DEFAULT_ROLE_TIERS: dict[str, ModelTier] = {
+    "reflection": "low",
+    "memory_reflection": "low",
+    "summary": "low",
+    "recon": "mid",
+    "discovery": "mid",
+    "execution": "mid",
+    "core": "mid",
+    "critic": "mid",
+    "validator": "mid",
+    "specialist": "mid",
+    "recovery": "high",
+    "closure": "high",
+    "counterfactual": "high",
+    "synthesis": "high",
+    "escalation": "high",
+    "coordinator": "high",
+    "exploitation": "high",
+}
 ENV_TEMPLATE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::([^}]*))?\}")
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -112,6 +131,10 @@ class TokenPrices:
     input_per_1m: float
     cached_input_per_1m: float
     output_per_1m: float
+    cache_creation_input_per_1m: float | None = None
+
+
+ANTHROPIC_EPHEMERAL_CACHE_WRITE_MULTIPLIER = 1.25
 
 
 # OpenAI Standard pricing per 1M tokens, verified 2026-08-15.
@@ -146,10 +169,30 @@ def openai_standard_token_prices(
 # https://platform.claude.com/docs/en/about-claude/model-deprecations
 # https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions
 ANTHROPIC_STANDARD_TOKEN_PRICES: dict[str, TokenPrices] = {
-    "claude-opus-4-7": TokenPrices(5.0, 0.5, 25.0),
-    "claude-sonnet-4-6": TokenPrices(3.0, 0.3, 15.0),
-    "claude-haiku-4-5": TokenPrices(1.0, 0.1, 5.0),
-    "claude-haiku-4-5-20251001": TokenPrices(1.0, 0.1, 5.0),
+    "claude-opus-4-7": TokenPrices(
+        5.0,
+        0.5,
+        25.0,
+        cache_creation_input_per_1m=5.0 * ANTHROPIC_EPHEMERAL_CACHE_WRITE_MULTIPLIER,
+    ),
+    "claude-sonnet-4-6": TokenPrices(
+        3.0,
+        0.3,
+        15.0,
+        cache_creation_input_per_1m=3.0 * ANTHROPIC_EPHEMERAL_CACHE_WRITE_MULTIPLIER,
+    ),
+    "claude-haiku-4-5": TokenPrices(
+        1.0,
+        0.1,
+        5.0,
+        cache_creation_input_per_1m=1.0 * ANTHROPIC_EPHEMERAL_CACHE_WRITE_MULTIPLIER,
+    ),
+    "claude-haiku-4-5-20251001": TokenPrices(
+        1.0,
+        0.1,
+        5.0,
+        cache_creation_input_per_1m=1.0 * ANTHROPIC_EPHEMERAL_CACHE_WRITE_MULTIPLIER,
+    ),
 }
 
 
@@ -853,6 +896,7 @@ class ModelRoute(BaseModel):
     output_token_limit_parameter: OutputTokenLimitParameter = DEFAULT_OUTPUT_TOKEN_LIMIT_PARAMETER
     input_cost_per_1m_tokens: float | None = Field(default=None, ge=0)
     cached_input_cost_per_1m_tokens: float | None = Field(default=None, ge=0)
+    cache_creation_input_cost_per_1m_tokens: float | None = Field(default=None, ge=0)
     output_cost_per_1m_tokens: float | None = Field(default=None, ge=0)
     timeout_seconds: float = Field(default=120.0, gt=0)
     max_retries: int = Field(default=2, ge=0)
@@ -973,6 +1017,7 @@ class ResolvedModelRoute:
     max_retries: int
     cached_input_cost_per_1m_tokens: float | None = None
     api_key_required: bool = False
+    cache_creation_input_cost_per_1m_tokens: float | None = None
 
     @property
     def ready(self) -> bool:
@@ -1032,12 +1077,69 @@ def resolve_model_routes(
     return tuple(resolved_routes)
 
 
+def resolve_role_tier(
+    profile: ModelProfile,
+    role: str | None,
+    *,
+    default_tier: ModelTier | None = None,
+) -> ModelTier:
+    if role is not None:
+        normalized = role.strip().lower()
+        if normalized:
+            if role in profile.role_tiers:
+                return profile.role_tiers[role]
+            if normalized in profile.role_tiers:
+                return profile.role_tiers[normalized]
+            for configured_role, configured_tier in profile.role_tiers.items():
+                if configured_role.strip().lower() == normalized:
+                    return configured_tier
+            if normalized in DEFAULT_ROLE_TIERS:
+                return DEFAULT_ROLE_TIERS[normalized]
+    return default_tier if default_tier is not None else profile.default_tier
+
+
 def ready_model_routes(routes: Sequence[ResolvedModelRoute]) -> tuple[ResolvedModelRoute, ...]:
     ready_routes: list[ResolvedModelRoute] = []
     for route in routes:
         if route.ready:
             ready_routes.append(route)
     return tuple(ready_routes)
+
+
+def resolve_ready_routes_for_tier(
+    registry: ModelRegistry,
+    *,
+    profile_name: str,
+    tier: ModelTier,
+    fallback_tier: ModelTier | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[ResolvedModelRoute, ...]:
+    profile = _profile_by_name(registry, profile_name)
+    candidate_tiers: list[ModelTier] = []
+    for candidate in (tier, fallback_tier, profile.default_tier, *TIER_ORDER):
+        if candidate is not None and candidate not in candidate_tiers:
+            candidate_tiers.append(candidate)
+
+    tried_selected_tiers: set[ModelTier] = set()
+    for candidate_tier in candidate_tiers:
+        routes = resolve_model_routes(
+            registry,
+            profile_name=profile_name,
+            tier=candidate_tier,
+            env=env,
+        )
+        if not routes:
+            continue
+        selected_tier = routes[0].selected_tier
+        if selected_tier in tried_selected_tiers:
+            continue
+        tried_selected_tiers.add(selected_tier)
+        ready = ready_model_routes(routes)
+        if ready:
+            if candidate_tier == tier:
+                return ready
+            return tuple(replace(route, requested_tier=tier) for route in ready)
+    return ()
 
 
 def render_model_routes(
@@ -1078,7 +1180,9 @@ def _resolve_model_route(
     selected_tier: ModelTier,
     env: Mapping[str, str],
 ) -> ResolvedModelRoute:
-    input_cost, cached_input_cost, output_cost = _effective_token_prices(route)
+    input_cost, cached_input_cost, output_cost, cache_creation_input_cost = (
+        _effective_token_prices(route)
+    )
     return ResolvedModelRoute(
         requested_tier=requested_tier,
         selected_tier=selected_tier,
@@ -1097,16 +1201,18 @@ def _resolve_model_route(
         max_retries=route.max_retries,
         cached_input_cost_per_1m_tokens=cached_input_cost,
         api_key_required=route._default_api_key_required(),
+        cache_creation_input_cost_per_1m_tokens=cache_creation_input_cost,
     )
 
 
 def _effective_token_prices(
     route: ModelRoute,
-) -> tuple[float | None, float | None, float | None]:
+) -> tuple[float | None, float | None, float | None, float | None]:
     configured = (
         route.input_cost_per_1m_tokens,
         route.cached_input_cost_per_1m_tokens,
         route.output_cost_per_1m_tokens,
+        route.cache_creation_input_cost_per_1m_tokens,
     )
     if any(value is not None for value in configured):
         return configured
@@ -1115,7 +1221,15 @@ def _effective_token_prices(
     known = provider_standard_token_prices(route.provider, route.model)
     if known is None:
         return configured
-    return known.input_per_1m, known.cached_input_per_1m, known.output_per_1m
+    cache_creation_cost = known.cache_creation_input_per_1m
+    if cache_creation_cost is None and route.provider == "anthropic":
+        cache_creation_cost = known.input_per_1m * ANTHROPIC_EPHEMERAL_CACHE_WRITE_MULTIPLIER
+    return (
+        known.input_per_1m,
+        known.cached_input_per_1m,
+        known.output_per_1m,
+        cache_creation_cost,
+    )
 
 
 def _route_requires_accountable_pricing(route: ResolvedModelRoute) -> bool:

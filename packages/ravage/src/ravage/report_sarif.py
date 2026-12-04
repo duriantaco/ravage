@@ -3,16 +3,47 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import os
 import re
+import stat
+from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from typing import Any, get_args
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from pentest_schemas import VulnerabilityClass
 
 from ravage._version import package_version
+from ravage.agent_core.source_guided import _validated_source_map
+from ravage.agent_core.source_navigation import build_source_navigation_policy
+from ravage.repository_context import ContextLimitError, ContextReadError, capture_repository
+from ravage.source_analysis import SourceAnalysisError, analyze_source_root
 from ravage.traffic.redaction import REDACTED_URL, sanitize_url
+
+SRCROOT_URI_BASE_ID = "%SRCROOT%"
+_MAX_SOURCE_LOCATION_PATH_CHARS = 1_024
+_MAX_SOURCE_LINE_COUNT_BYTES = 2 * 1024 * 1024
+_MAX_SOURCE_MAP_BYTES = 4 * 1024 * 1024
+_SOURCE_CANDIDATE_ID_RE = re.compile(r"^src-[0-9a-f]{24}$")
+_PARAM_CURLY_RE = re.compile(r"^\{[A-Za-z_][A-Za-z0-9_]*\}$")
+_PARAM_ANGLE_RE = re.compile(r"^<(?:(?:(?!path:)[^:<>]+):)?[A-Za-z_][A-Za-z0-9_]*>$")
+_PARAM_COLON_RE = re.compile(r"^:[A-Za-z_][A-Za-z0-9_]*$")
+_REDACTION_PLACEHOLDERS = ("<SECRET_REDACTED>", "{REDACTED}")
+_FINDING_FAMILY_MAP: dict[str, str] = {
+    "sqli": "sql_injection",
+    "sql_injection": "sql_injection",
+    "blind_sqli": "sql_injection",
+    "ssti": "ssti",
+    "command_injection": "command_injection",
+    "cmdi": "command_injection",
+    "os_command_injection": "command_injection",
+    "path_traversal": "path_traversal",
+    "lfi": "path_traversal",
+    "ssrf": "ssrf",
+}
 
 _CVSS_V3_AV: dict[str, float] = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}
 _CVSS_V3_AC: dict[str, float] = {"L": 0.77, "H": 0.44}
@@ -420,10 +451,647 @@ def _safe_owasp_tags(finding: dict[str, Any], meta: VulnerabilityMetadata | None
     return tags
 
 
-def sarif_from_report(report: dict[str, Any]) -> dict[str, Any]:
+@dataclass(frozen=True, slots=True)
+class SourceLocation:
+    """Validated repository-relative source file and optional line range."""
+
+    file_path: str
+    start_line: int | None = None
+    end_line: int | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"file_path": self.file_path}
+        if self.start_line is not None:
+            payload["start_line"] = self.start_line
+        if self.end_line is not None:
+            payload["end_line"] = self.end_line
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class _IndexedCandidate:
+    candidate_id: str
+    family: str
+    method: str
+    route: str
+    input_name: str
+    route_binding: str
+    relative_file: str
+    line: int
+
+
+@dataclass(frozen=True, slots=True)
+class _IndexedRoute:
+    method: str
+    route: str
+    route_binding: str
+    relative_file: str
+    start_line: int
+    end_line: int | None = None
+
+
+def _resolve_safe_source_root(source_root: Path) -> Path | None:
+    from ravage.agent_core.ai_agent import resolve_source_root  # noqa: PLC0415
+
+    try:
+        resolved = resolve_source_root(explicit=source_root)
+        if resolved is None:
+            return None
+        return resolved.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _count_fd_lines(
+    file_fd: int,
+    *,
+    max_bytes: int = _MAX_SOURCE_LINE_COUNT_BYTES,
+) -> int | None:
+    """Return line count for an open regular file fd, -1 if > max_bytes, or None on error."""
+    try:
+        metadata = os.fstat(file_fd)
+        if not stat.S_ISREG(metadata.st_mode):
+            return None
+        if metadata.st_size > max_bytes:
+            return -1
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(file_fd, min(65_536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError:
+        return None
+    data = b"".join(chunks)
+    if len(data) > max_bytes:
+        return -1
+    if not data:
+        return 0
+    return len(data.splitlines())
+
+
+def validate_source_location(
+    raw: Mapping[str, Any] | SourceLocation | None,
+    *,
+    source_root: Path | None = None,
+) -> SourceLocation | None:
+    """Validate and optionally ground a repository-relative SourceLocation."""
+    if raw is None:
+        return None
+    if isinstance(raw, SourceLocation):
+        raw_file_path: object = raw.file_path
+        raw_start_line: object = raw.start_line
+        raw_end_line: object = raw.end_line
+    elif isinstance(raw, Mapping):
+        raw_file_path = raw.get("file_path")
+        raw_start_line = raw.get("start_line")
+        raw_end_line = raw.get("end_line")
+    else:
+        return None
+
+    if not isinstance(raw_file_path, str):
+        return None
+    if (
+        not raw_file_path
+        or not raw_file_path.strip()
+        or len(raw_file_path) > _MAX_SOURCE_LOCATION_PATH_CHARS
+        or "\x00" in raw_file_path
+        or "\\" in raw_file_path
+        or raw_file_path.startswith("/")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_file_path)
+        or any(marker in raw_file_path for marker in _REDACTION_PLACEHOLDERS)
+    ):
+        return None
+    segments = raw_file_path.split("/")
+    if not segments or ":" in segments[0]:
+        return None
+    if any(seg in {"", ".", ".."} for seg in segments):
+        return None
+    if PurePosixPath(raw_file_path).is_absolute():
+        return None
+
+    start_line: int | None = (
+        raw_start_line if type(raw_start_line) is int and raw_start_line >= 1 else None
+    )
+    end_line: int | None = (
+        raw_end_line
+        if start_line is not None and type(raw_end_line) is int and raw_end_line >= start_line
+        else None
+    )
+
+    if source_root is None:
+        return SourceLocation(file_path=raw_file_path, start_line=start_line, end_line=end_line)
+
+    root = _resolve_safe_source_root(source_root)
+    if root is None:
+        return None
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd: int | None = None
+    file_fd: int | None = None
+    try:
+        dir_fd = os.open(root, dir_flags)
+        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+            return None
+        for segment in segments[:-1]:
+            next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
+            old_fd = dir_fd
+            dir_fd = next_fd
+            os.close(old_fd)
+            if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+                return None
+        file_fd = os.open(segments[-1], file_flags, dir_fd=dir_fd)
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            return None
+        line_count = _count_fd_lines(file_fd, max_bytes=_MAX_SOURCE_LINE_COUNT_BYTES)
+    except OSError:
+        return None
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+    if line_count is None:
+        return None
+    if line_count < 0:
+        start_line = None
+        end_line = None
+    elif start_line is not None:
+        if start_line > line_count:
+            start_line = None
+            end_line = None
+        elif end_line is not None and end_line > line_count:
+            end_line = line_count
+
+    canonical_rel = "/".join(segments)
+    return SourceLocation(file_path=canonical_rel, start_line=start_line, end_line=end_line)
+
+
+def _normalize_route_path(raw_path: str) -> str:
+    text = raw_path.strip()
+    if not text:
+        return ""
+    if not text.startswith("/"):
+        text = "/" + text
+    if len(text) > 1:
+        text = text.rstrip("/")
+    return text or "/"
+
+
+def _is_single_segment_param(segment: str) -> bool:
+    return bool(
+        _PARAM_CURLY_RE.fullmatch(segment)
+        or _PARAM_ANGLE_RE.fullmatch(segment)
+        or _PARAM_COLON_RE.fullmatch(segment)
+    )
+
+
+def _route_match_kind(route_pattern: str, url_path: str) -> str | None:
+    norm_route = _normalize_route_path(route_pattern)
+    norm_path = _normalize_route_path(url_path)
+    if not norm_route or not norm_path:
+        return None
+    route_segs = [] if norm_route == "/" else norm_route.strip("/").split("/")
+    path_segs = [] if norm_path == "/" else norm_path.strip("/").split("/")
+    has_param = any(_is_single_segment_param(seg) for seg in route_segs)
+    if not has_param:
+        return "exact" if norm_route == norm_path else None
+    if len(route_segs) != len(path_segs):
+        return None
+    for route_seg, path_seg in zip(route_segs, path_segs, strict=True):
+        if _is_single_segment_param(route_seg):
+            if not path_seg:
+                return None
+            continue
+        if route_seg != path_seg:
+            return None
+    return "template"
+
+
+def _extract_finding_candidate_ids(finding: Mapping[str, Any]) -> tuple[str, ...]:
+    raw_items: list[object] = []
+    top_ids = finding.get("source_candidate_ids")
+    if isinstance(top_ids, list):
+        raw_items.extend(top_ids)
+    provenance = finding.get("provenance")
+    if isinstance(provenance, Mapping):
+        prov_ids = provenance.get("source_candidate_ids")
+        if isinstance(prov_ids, list):
+            raw_items.extend(prov_ids)
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in raw_items:
+        if isinstance(item, str) and _SOURCE_CANDIDATE_ID_RE.fullmatch(item) and item not in seen:
+            seen.add(item)
+            ordered.append(item)
+    return tuple(ordered)
+
+
+def _extract_param_names(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    names: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            names.append(item.strip())
+        elif isinstance(item, Mapping):
+            name = item.get("name")
+            if isinstance(name, str) and name.strip():
+                names.append(name.strip())
+    return names
+
+
+def _extract_finding_context(
+    finding: Mapping[str, Any],
+) -> tuple[str, str, str, frozenset[str], frozenset[str]]:
+    raw_endpoint = finding.get("endpoint")
+    endpoint = raw_endpoint if isinstance(raw_endpoint, Mapping) else {}
+    raw_input = finding.get("input")
+    finding_input = raw_input if isinstance(raw_input, Mapping) else {}
+
+    raw_method = endpoint.get("method") or finding_input.get("method")
+    method = raw_method.strip().upper() if isinstance(raw_method, str) else ""
+    if method not in _HTTP_METHODS:
+        method = ""
+
+    raw_url = endpoint.get("url")
+    url_path = ""
+    query_params: list[str] = []
+    if isinstance(raw_url, str) and raw_url.strip():
+        try:
+            parts = urlsplit(raw_url.strip())
+            if parts.scheme in {"http", "https"} and parts.hostname:
+                url_path = _normalize_route_path(unquote(parts.path or "/"))
+                query_params = [key for key, _ in parse_qsl(parts.query, keep_blank_values=True) if key]
+            elif raw_url.strip().startswith("/"):
+                url_path = _normalize_route_path(unquote(parts.path))
+                query_params = [key for key, _ in parse_qsl(parts.query, keep_blank_values=True) if key]
+        except ValueError:
+            url_path = ""
+
+    raw_vuln_class = finding.get("vuln_class") or finding.get("type")
+    normalized_class = (
+        raw_vuln_class.strip().casefold().replace("-", "_")
+        if isinstance(raw_vuln_class, str)
+        else ""
+    )
+    family = _FINDING_FAMILY_MAP.get(normalized_class, normalized_class)
+
+    affected_params = frozenset(_extract_param_names(finding_input.get("affected_parameters")))
+    all_params = frozenset(
+        [
+            *affected_params,
+            *_extract_param_names(finding_input.get("parameters")),
+            *_extract_param_names(endpoint.get("params")),
+            *query_params,
+        ]
+    )
+    return method, url_path, family, affected_params, all_params
+
+
+class SourceLocationIndex:
+    """Deterministic, fail-closed source-location resolver for confirmed findings."""
+
+    def __init__(
+        self,
+        *,
+        source_root: Path | None,
+        candidates: tuple[_IndexedCandidate, ...],
+        routes: tuple[_IndexedRoute, ...],
+    ) -> None:
+        self._source_root = source_root
+        self._candidates = candidates
+        self._routes = routes
+        by_id: dict[str, list[_IndexedCandidate]] = {}
+        for candidate in candidates:
+            by_id.setdefault(candidate.candidate_id, []).append(candidate)
+        self._candidates_by_id: dict[str, tuple[_IndexedCandidate, ...]] = {
+            cid: tuple(items) for cid, items in by_id.items()
+        }
+
+    def resolve(self, finding: Mapping[str, Any]) -> SourceLocation | None:
+        """Resolve a finding to a validated repository-relative SourceLocation or None."""
+        # Tier 1: pre-attached source_location (validated fail-closed).
+        raw_preattached = finding.get("source_location")
+        if raw_preattached is not None:
+            return validate_source_location(raw_preattached, source_root=self._source_root)
+
+        method, url_path, family, affected_params, all_params = _extract_finding_context(finding)
+
+        # Tier 2: exact source_candidate_ids lookup.
+        candidate_ids = _extract_finding_candidate_ids(finding)
+        if candidate_ids:
+            tier2 = self._resolve_tier2(
+                candidate_ids=candidate_ids,
+                method=method,
+                url_path=url_path,
+                family=family,
+                affected_params=affected_params,
+                all_params=all_params,
+            )
+            if tier2 is not None:
+                return tier2
+
+        if self._source_root is None:
+            return None
+
+        # Tier 3: sink candidate match by (method, normalized URL path, vuln_family[, param]).
+        if url_path and family:
+            tier3 = self._resolve_tier3(
+                method=method,
+                url_path=url_path,
+                family=family,
+                affected_params=affected_params,
+                all_params=all_params,
+            )
+            if tier3 is not None:
+                return tier3
+
+        # Tier 4: route handler match across SourceNavigationPolicy + SourceMap.routes.
+        if url_path:
+            return self._resolve_tier4(method=method, url_path=url_path)
+        return None
+
+    def _resolve_tier2(
+        self,
+        *,
+        candidate_ids: tuple[str, ...],
+        method: str,
+        url_path: str,
+        family: str,
+        affected_params: frozenset[str],
+        all_params: frozenset[str],
+    ) -> SourceLocation | None:
+        pool = list(
+            dict.fromkeys(
+                candidate
+                for cid in candidate_ids
+                for candidate in self._candidates_by_id.get(cid, ())
+            )
+        )
+        if not pool:
+            return None
+        if len({(item.relative_file, item.line) for item in pool}) > 1:
+            if method:
+                narrowed = [item for item in pool if item.method == method]
+                if narrowed:
+                    pool = narrowed
+            if url_path:
+                narrowed = [item for item in pool if _route_match_kind(item.route, url_path) is not None]
+                if narrowed:
+                    pool = narrowed
+            if family:
+                narrowed = [item for item in pool if item.family == family]
+                if narrowed:
+                    pool = narrowed
+            if affected_params:
+                narrowed = [item for item in pool if item.input_name in affected_params]
+                if narrowed:
+                    pool = narrowed
+            elif all_params:
+                narrowed = [item for item in pool if item.input_name in all_params]
+                if narrowed:
+                    pool = narrowed
+        unique_locs = {(item.relative_file, item.line) for item in pool}
+        if len(unique_locs) != 1:
+            return None
+        rel_file, line = next(iter(unique_locs))
+        return validate_source_location(
+            SourceLocation(file_path=rel_file, start_line=line),
+            source_root=self._source_root,
+        )
+
+    def _resolve_tier3(
+        self,
+        *,
+        method: str,
+        url_path: str,
+        family: str,
+        affected_params: frozenset[str],
+        all_params: frozenset[str],
+    ) -> SourceLocation | None:
+        ranked: list[tuple[int, int, _IndexedCandidate]] = []
+        for candidate in self._candidates:
+            if candidate.family != family:
+                continue
+            if method and candidate.method != method:
+                continue
+            match_kind = _route_match_kind(candidate.route, url_path)
+            if match_kind is None:
+                continue
+            binding_rank = 0 if candidate.route_binding in {"direct", "mounted"} else 1
+            match_rank = 0 if match_kind == "exact" else 1
+            ranked.append((binding_rank, match_rank, candidate))
+        if not ranked:
+            return None
+        min_binding = min(item[0] for item in ranked)
+        ranked = [item for item in ranked if item[0] == min_binding]
+        min_match = min(item[1] for item in ranked)
+        candidates = [item[2] for item in ranked if item[1] == min_match]
+
+        if affected_params:
+            candidates = [item for item in candidates if item.input_name in affected_params]
+        elif all_params:
+            candidates = [item for item in candidates if item.input_name in all_params]
+
+        unique_locs = {(item.relative_file, item.line) for item in candidates}
+        if len(unique_locs) != 1:
+            return None
+        rel_file, line = next(iter(unique_locs))
+        return validate_source_location(
+            SourceLocation(file_path=rel_file, start_line=line),
+            source_root=self._source_root,
+        )
+
+    def _resolve_tier4(
+        self,
+        *,
+        method: str,
+        url_path: str,
+    ) -> SourceLocation | None:
+        ranked: list[tuple[int, int, _IndexedRoute]] = []
+        for route in self._routes:
+            if method and route.method != method:
+                continue
+            match_kind = _route_match_kind(route.route, url_path)
+            if match_kind is None:
+                continue
+            binding_rank = 0 if route.route_binding in {"direct", "mounted"} else 1
+            match_rank = 0 if match_kind == "exact" else 1
+            ranked.append((binding_rank, match_rank, route))
+        if not ranked:
+            return None
+        min_binding = min(item[0] for item in ranked)
+        ranked = [item for item in ranked if item[0] == min_binding]
+        min_match = min(item[1] for item in ranked)
+        matched_routes = [item[2] for item in ranked if item[1] == min_match]
+
+        unique_locs = {(item.relative_file, item.start_line) for item in matched_routes}
+        if len(unique_locs) != 1:
+            return None
+        rel_file, start_line = next(iter(unique_locs))
+        end_lines = {item.end_line for item in matched_routes if item.end_line is not None}
+        end_line = next(iter(end_lines)) if len(end_lines) == 1 else None
+        return validate_source_location(
+            SourceLocation(file_path=rel_file, start_line=start_line, end_line=end_line),
+            source_root=self._source_root,
+        )
+
+
+def _read_workspace_source_map_candidates(workspace_dir: Path) -> list[_IndexedCandidate]:
+    artifacts_dir = workspace_dir / "artifacts"
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    artifacts_fd: int | None = None
+    descriptor: int | None = None
+    try:
+        artifacts_fd = os.open(artifacts_dir, dir_flags)
+        if not stat.S_ISDIR(os.fstat(artifacts_fd).st_mode):
+            return []
+        descriptor = os.open("source-map.json", file_flags, dir_fd=artifacts_fd)
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > _MAX_SOURCE_MAP_BYTES:
+            return []
+        chunks: list[bytes] = []
+        remaining = _MAX_SOURCE_MAP_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(65_536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        if len(raw) > _MAX_SOURCE_MAP_BYTES:
+            return []
+    except OSError:
+        return []
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if artifacts_fd is not None:
+            os.close(artifacts_fd)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+        validated_candidates, _counts, _digest, _contract, _cand_digest = _validated_source_map(
+            payload
+        )
+    except (RecursionError, TypeError, UnicodeDecodeError, ValueError):
+        return []
+    indexed: list[_IndexedCandidate] = []
+    for item in validated_candidates:
+        rel_file = str(item.get("relative_file") or "")
+        line = item.get("line")
+        if not rel_file or type(line) is not int or line < 1:
+            continue
+        indexed.append(
+            _IndexedCandidate(
+                candidate_id=str(item["candidate_id"]),
+                family=str(item["family"]),
+                method=str(item["method"]),
+                route=str(item["route"]),
+                input_name=str(item["input_name"]),
+                route_binding=str(item["route_binding"]),
+                relative_file=rel_file,
+                line=line,
+            )
+        )
+    return indexed
+
+
+def build_source_location_index(
+    source_root: Path | None = None,
+    *,
+    workspace_dir: Path | None = None,
+) -> SourceLocationIndex:
+    """Build a deterministic SourceLocationIndex from workspace artifacts and/or source_root."""
+    candidates: list[_IndexedCandidate] = []
+    routes: list[_IndexedRoute] = []
+
+    if source_root is None and workspace_dir is not None:
+        candidates.extend(_read_workspace_source_map_candidates(workspace_dir))
+
+    resolved_root: Path | None = None
+    if source_root is not None:
+        resolved_root = _resolve_safe_source_root(source_root)
+        if resolved_root is not None:
+            source_map_route_keys: set[tuple[str, str, str]] = set()
+            try:
+                source_map = analyze_source_root(resolved_root)
+            except SourceAnalysisError:
+                source_map = None
+            if source_map is not None:
+                for cand in source_map.candidates:
+                    candidates.append(
+                        _IndexedCandidate(
+                            candidate_id=cand.candidate_id,
+                            family=cand.family,
+                            method=cand.method,
+                            route=cand.route,
+                            input_name=cand.input_name,
+                            route_binding=cand.route_binding,
+                            relative_file=cand.relative_file,
+                            line=cand.line,
+                        )
+                    )
+                for src_route in source_map.routes:
+                    norm_route = _normalize_route_path(src_route.route)
+                    source_map_route_keys.add(
+                        (src_route.method, norm_route, src_route.relative_file)
+                    )
+                    routes.append(
+                        _IndexedRoute(
+                            method=src_route.method,
+                            route=src_route.route,
+                            route_binding=src_route.route_binding,
+                            relative_file=src_route.relative_file,
+                            start_line=src_route.start_line,
+                            end_line=src_route.end_line,
+                        )
+                    )
+            try:
+                nav_policy = build_source_navigation_policy(capture_repository(resolved_root))
+            except (ContextLimitError, ContextReadError):
+                nav_policy = None
+            if nav_policy is not None:
+                for nav_route in nav_policy.route_locations():
+                    norm_route = _normalize_route_path(nav_route.route)
+                    if (nav_route.method, norm_route, nav_route.relative_file) in source_map_route_keys:
+                        continue
+                    routes.append(
+                        _IndexedRoute(
+                            method=nav_route.method,
+                            route=nav_route.route,
+                            route_binding="direct",
+                            relative_file=nav_route.relative_file,
+                            start_line=nav_route.start_line,
+                            end_line=nav_route.end_line,
+                        )
+                    )
+
+    deduped_candidates = tuple(dict.fromkeys(candidates))
+    deduped_routes = tuple(dict.fromkeys(routes))
+    return SourceLocationIndex(
+        source_root=resolved_root if resolved_root is not None else source_root,
+        candidates=deduped_candidates,
+        routes=deduped_routes,
+    )
+
+
+def sarif_from_report(
+    report: dict[str, Any],
+    *,
+    source_root: Path | None = None,
+) -> dict[str, Any]:
     """Use only normalized, redacted findings from build_pentest_report."""
+    location_index = (
+        build_source_location_index(source_root=source_root) if source_root is not None else None
+    )
     rules: dict[str, dict[str, Any]] = {}
     results = []
+    used_srcroot = False
     for finding in report["findings"]:
         raw_vuln_class = finding.get("vuln_class")
         value = (
@@ -500,28 +1168,60 @@ def sarif_from_report(report: dict[str, Any]) -> dict[str, Any]:
         }
         raw_url = endpoint.get("url")
         uri = _artifact_uri(raw_url) if isinstance(raw_url, str) else ""
-        if uri:
+        if location_index is not None:
+            resolved_loc = location_index.resolve(finding)
+        else:
+            resolved_loc = validate_source_location(
+                finding.get("source_location"),
+                source_root=None,
+            )
+        if resolved_loc is not None:
+            artifact_location: dict[str, Any] = {
+                "uri": quote(resolved_loc.file_path, safe="/-._~"),
+                "uriBaseId": SRCROOT_URI_BASE_ID,
+            }
+            physical_location: dict[str, Any] = {"artifactLocation": artifact_location}
+            if resolved_loc.start_line is not None and resolved_loc.start_line >= 1:
+                region: dict[str, Any] = {"startLine": resolved_loc.start_line}
+                if (
+                    resolved_loc.end_line is not None
+                    and resolved_loc.end_line >= resolved_loc.start_line
+                ):
+                    region["endLine"] = resolved_loc.end_line
+                physical_location["region"] = region
+            result["locations"] = [{"physicalLocation": physical_location}]
+            if uri:
+                result_props["endpointUrl"] = uri
+            used_srcroot = True
+        elif uri:
             result["locations"] = [{"physicalLocation": {"artifactLocation": {"uri": uri}}}]
         results.append(result)
 
     invocation, properties = _run_metadata(report)
+    run_obj: dict[str, Any] = {
+        "tool": {
+            "driver": {
+                "name": "Ravage",
+                "version": package_version(),
+                "rules": list(rules.values()),
+            }
+        },
+        "invocations": [invocation],
+        "results": results,
+        "properties": properties,
+    }
+    if used_srcroot:
+        run_obj["originalUriBaseIds"] = {
+            SRCROOT_URI_BASE_ID: {
+                "description": {
+                    "text": "Root directory of the analyzed source tree.",
+                }
+            }
+        }
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
-        "runs": [
-            {
-                "tool": {
-                    "driver": {
-                        "name": "Ravage",
-                        "version": package_version(),
-                        "rules": list(rules.values()),
-                    }
-                },
-                "invocations": [invocation],
-                "results": results,
-                "properties": properties,
-            },
-        ],
+        "runs": [run_obj],
     }
 
 

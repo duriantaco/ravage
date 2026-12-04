@@ -1420,3 +1420,354 @@ async def test_investigation_failure_closes_prestart_durable_reservation(
     action = store.actions("workspace-test")[0]
     assert action.lifecycle is ActionLifecycle.CANCELLED
     assert store.unreconciled_actions("workspace-test") == ()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_workers_execute_io_in_parallel_and_arbitrate_race_cleanly(
+    tmp_path: Path,
+) -> None:
+    from ravage.agent_core.autonomous_graph.models import GraphNodeStatus, GraphRaceLane
+
+    coordinator = GraphCoordinator.start(
+        graph_id="concurrent-race-barrier",
+        root_objective=_objective("coordinate concurrent racers"),
+        limits=GraphLimits(max_concurrent_nodes=3),
+        root_lease_limit=2,
+        state_path=tmp_path / "graph.json",
+    )
+    group = await coordinator.spawn_race_group(
+        parent_id="node-001",
+        objective=_objective("race concurrently inside executor"),
+        lanes=(
+            GraphRaceLane(
+                lane_id="lane-a",
+                name="racer-a",
+                agent_spec=AgentSpec.create(
+                    role=GraphAgentRole.SPECIALIST,
+                    model_policy_key="lane_a",
+                ),
+            ),
+            GraphRaceLane(
+                lane_id="lane-b",
+                name="racer-b",
+                agent_spec=AgentSpec.create(
+                    role=GraphAgentRole.CRITIC,
+                    model_policy_key="lane_b",
+                ),
+            ),
+        ),
+    )
+    lane_a, lane_b = group.member_node_ids
+    both_entered = asyncio.Event()
+    entered_nodes: list[str] = []
+
+    async def complete(
+        node_id: str,
+        messages: list[dict[str, str]],
+    ) -> GraphModelReply:
+        del messages
+        return GraphModelReply(
+            content=_action(
+                "execute",
+                {
+                    "tool": "http_request",
+                    "arguments": {"path": f"/race/{node_id}"},
+                    "expected_signal": "material primitive",
+                },
+            ),
+            cost_usd=0.01,
+        )
+
+    async def concurrent_execute(
+        node_id: str,
+        tool: str,
+        arguments: dict[str, object],
+    ) -> GraphToolResult:
+        del tool, arguments
+        entered_nodes.append(node_id)
+        if len(entered_nodes) >= 2:
+            both_entered.set()
+        await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+        evidence_ref = f"evidence:{node_id}"
+        return GraphToolResult(
+            output=f"observed:{node_id}",
+            evidence_refs=(evidence_ref,),
+            progress_receipts=(
+                ProgressReceipt(
+                    kind=ProgressKind.PRIMITIVE_CONFIRMED,
+                    value=f"primitive:{node_id}",
+                    evidence_ref=evidence_ref,
+                    source=ProgressSource.TARGET_OBSERVATION,
+                ),
+            ),
+        )
+
+    class _RaceValidator:
+        target_identity = "target:concurrent-race"
+
+        def validate_references(
+            self,
+            evidence_refs: tuple[str, ...],
+            *,
+            require_trusted: bool = False,
+        ) -> tuple[StaticEvidenceRecord, ...]:
+            del require_trusted
+            return tuple(
+                StaticEvidenceRecord(
+                    evidence_id=ref,
+                    target_identity=self.target_identity,
+                    producer_node_id=ref.split(":", 1)[1],
+                    kind="primitive_confirmed",
+                    source="tool_http_request",
+                )
+                for ref in evidence_refs
+            )
+
+    resolver = GraphRuntimeResolver(
+        default_complete=complete,
+        default_execute=concurrent_execute,
+        model_policies={"lane_a": complete, "lane_b": complete},
+    )
+    store, lease = _durable_store_and_lease(tmp_path)
+    worker = GraphWorker(
+        coordinator=coordinator,
+        scheduler=ProgressiveGraphScheduler(coordinator),
+        sessions=GraphSessionStore.open(tmp_path / "sessions"),
+        complete=complete,
+        execute=concurrent_execute,
+        proof_gate=StaticProofGate(),
+        runtime_resolver=resolver,
+        evidence_validator=_RaceValidator(),
+        run_store=store,
+        run_lease=lease,
+    )
+
+    results = await asyncio.gather(worker.step(lane_a), worker.step(lane_b))
+
+    assert set(entered_nodes) == {lane_a, lane_b}
+    assert {item.kind for item in results} == {
+        WorkerStepKind.EXECUTED,
+        WorkerStepKind.RACE_LOST,
+    }
+    winner_id = coordinator.state.race_groups[group.group_id].winner_node_id
+    loser_id = lane_b if winner_id == lane_a else lane_a
+    assert winner_id in {lane_a, lane_b}
+    assert coordinator.state.nodes[loser_id].status is GraphNodeStatus.STOPPED
+    actions = store.actions("workspace-test")
+    assert len(actions) == 2
+    assert all(item.lifecycle is ActionLifecycle.SETTLED for item in actions)
+    assert store.unreconciled_actions("workspace-test") == ()
+
+
+@pytest.mark.asyncio
+async def test_worker_executes_batched_actions_and_defers_trailing_control_action(
+    tmp_path: Path,
+) -> None:
+    class BatchedModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def __call__(
+            self,
+            node_id: str,
+            messages: list[dict[str, str]],
+        ) -> GraphModelReply:
+            del node_id, messages
+            self.calls += 1
+            return GraphModelReply(
+                content=_action(
+                    "execute",
+                    {
+                        "tool": "http_request",
+                        "arguments": {"path": "/step-1"},
+                        "expected_signal": "first response",
+                    },
+                ),
+                cost_usd=0.02,
+                additional_contents=(
+                    _action(
+                        "execute",
+                        {
+                            "tool": "http_request",
+                            "arguments": {"path": "/step-2"},
+                            "expected_signal": "second response",
+                        },
+                    ),
+                    _action(
+                        "finish",
+                        {
+                            "summary": "should be deferred",
+                            "evidence_refs": [],
+                        },
+                    ),
+                ),
+            )
+
+    model = BatchedModel()
+    executor = RecordingExecutor(
+        [
+            GraphToolResult(output="first-ok", observation_digest="digest:1"),
+            GraphToolResult(output="second-ok", observation_digest="digest:2"),
+        ]
+    )
+    store, lease = _durable_store_and_lease(tmp_path)
+    worker = _worker(
+        tmp_path / "batched",
+        model=model,  # type: ignore[arg-type]
+        executor=executor,
+        run_store=store,
+        run_lease=lease,
+    )
+
+    result = await worker.step("node-001")
+
+    assert result.kind is WorkerStepKind.EXECUTED
+    assert model.calls == 1
+    assert worker.coordinator.state.model_requests_started == 1
+    assert worker.coordinator.state.tool_calls_completed == 2
+    assert [call[2]["path"] for call in executor.calls] == ["/step-1", "/step-2"]
+    assert worker.coordinator.state.status is GraphStatus.RUNNING
+    assert any(
+        "batched_control_action_deferred:finish" in record.content
+        for record in worker.sessions.records("node-001")
+    )
+    assert len(store.actions("workspace-test")) == 2
+    assert store.unreconciled_actions("workspace-test") == ()
+
+
+@pytest.mark.asyncio
+async def test_worker_batched_execution_stops_immediately_on_non_executed_result(
+    tmp_path: Path,
+) -> None:
+    proof_ref = "evidence:batched-proof"
+
+    class BatchedProofModel:
+        async def __call__(
+            self,
+            node_id: str,
+            messages: list[dict[str, str]],
+        ) -> GraphModelReply:
+            del node_id, messages
+            return GraphModelReply(
+                content=_action(
+                    "execute",
+                    {
+                        "tool": "http_request",
+                        "arguments": {"path": "/probe-1"},
+                        "expected_signal": "baseline",
+                    },
+                ),
+                cost_usd=0.01,
+                additional_contents=(
+                    _action(
+                        "execute",
+                        {
+                            "tool": "http_request",
+                            "arguments": {"path": "/probe-2"},
+                            "expected_signal": "proof",
+                        },
+                    ),
+                    _action(
+                        "execute",
+                        {
+                            "tool": "http_request",
+                            "arguments": {"path": "/probe-3-never"},
+                            "expected_signal": "unreachable",
+                        },
+                    ),
+                ),
+            )
+
+    executor = RecordingExecutor(
+        [
+            GraphToolResult(output="baseline", observation_digest="digest:1"),
+            GraphToolResult(
+                output="proof found",
+                progress_receipts=(
+                    ProgressReceipt(
+                        kind=ProgressKind.PROOF_CONFIRMED,
+                        value="FLAG{batched}",
+                        evidence_ref=proof_ref,
+                        source=ProgressSource.TARGET_OBSERVATION,
+                    ),
+                ),
+                evidence_refs=(proof_ref,),
+            ),
+            GraphToolResult(output="should-not-run"),
+        ]
+    )
+    worker = _worker(
+        tmp_path / "batched-proof",
+        model=BatchedProofModel(),  # type: ignore[arg-type]
+        executor=executor,
+        proof_gate=StaticProofGate(
+            ProofGateResult(accepted=True, evidence_refs=(proof_ref,), reason="verified")
+        ),
+        evidence_validator=StaticEvidenceValidator((proof_ref,), kind="proof_confirmed"),
+    )
+
+    result = await worker.step("node-001")
+
+    assert result.kind is WorkerStepKind.PROOF_ACCEPTED
+    assert worker.coordinator.state.status is GraphStatus.SOLVED
+    assert [call[2]["path"] for call in executor.calls] == ["/probe-1", "/probe-2"]
+
+
+@pytest.mark.asyncio
+async def test_worker_accumulates_incurred_continuity_cost_on_refusal_retry(
+    tmp_path: Path,
+) -> None:
+    from ravage.agent_core.autonomous_graph.provider_continuity import (
+        GraphModelContinuityRequiredError,
+        ProviderFailure,
+        ProviderFailureKind,
+    )
+
+    class RefusalThenSuccessModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def __call__(
+            self,
+            node_id: str,
+            messages: list[dict[str, str]],
+        ) -> GraphModelReply:
+            del node_id, messages
+            self.calls += 1
+            if self.calls == 1:
+                raise GraphModelContinuityRequiredError(
+                    failure=ProviderFailure(
+                        kind=ProviderFailureKind.REFUSAL,
+                        retryable=True,
+                        reason="content_filter",
+                    ),
+                    from_route="openai/primary",
+                    to_route="ollama/fallback",
+                    incurred_cost_usd=0.03,
+                )
+            return GraphModelReply(
+                content=_action(
+                    "finish",
+                    {
+                        "summary": "completed after refusal continuity hop",
+                        "evidence_refs": [],
+                    },
+                ),
+                cost_usd=0.05,
+            )
+
+    model = RefusalThenSuccessModel()
+    worker = _worker(
+        tmp_path / "refusal-cost",
+        model=model,  # type: ignore[arg-type]
+        limits=GraphLimits(max_model_requests=4, proof_reserve_model_requests=1),
+        root_lease_limit=1,
+    )
+
+    result = await worker.step("node-001")
+
+    assert result.kind is WorkerStepKind.FINISHED
+    assert model.calls == 2
+    assert worker.coordinator.state.spent_cost_usd == pytest.approx(0.08)
+    assert worker.coordinator.state.nodes["node-001"].spent_cost_usd == pytest.approx(0.08)
+    assert worker.coordinator.state.nodes["node-001"].provider_continuity_retries == 1

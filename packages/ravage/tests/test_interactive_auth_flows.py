@@ -1988,3 +1988,408 @@ def test_playwright_browser_driver_lazy_totp_and_step2_fallback_submit(
     # Step 2 fell back to generic submit button locator because #login-submit was absent on step 2.
     assert "locator_click:button[type='submit'], input[type='submit']" in events
     del _playwright_browser_driver
+
+
+# ---------------------------------------------------------------------------
+# 6. Preflight Support for Interactive Auth Flows
+# ---------------------------------------------------------------------------
+
+
+def _preflight_brief(
+    *,
+    alias: str,
+    flow: AuthFlow,
+    target: str = "https://target.test/",
+) -> object:
+    from uuid import UUID
+
+    from pentest_schemas import Budget, EngagementBrief, RulesOfEngagement, Scope
+
+    return EngagementBrief(
+        engagement_id=UUID("11111111-1111-4111-8111-111111111111"),
+        scope=Scope(in_scope=[target]),
+        roe=RulesOfEngagement(max_rps=10),
+        objectives=["web_application_assessment"],
+        budget=Budget(max_cost_usd=1.0, max_runtime_min=5),
+        authentication=AuthenticationConfig(
+            identities=[
+                AuthIdentity(
+                    alias=alias,
+                    roles=["user"],
+                    flow=flow,
+                    health_check=_health(f"{target}me"),
+                )
+            ]
+        ),
+    )
+
+
+def test_preflight_accepts_interactive_browser_flow_with_options_and_fails_closed_without(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ravage.auth.preflight as preflight_module
+    from pentest_schemas import EngagementBrief
+    from ravage.auth import run_auth_preflight
+
+    target = "https://target.test/"
+    secret_cookie = "browser-preflight-cookie-secret-9988"
+
+    def _target_handler(
+        session: _StubOriginSession,
+        method: str,
+        url: str,
+        _data: bytes | None,
+        _headers: dict[str, str] | None,
+    ) -> ProbeResponse:
+        if url == f"{target}me" and session.cookies.get("sid") == secret_cookie:
+            return ProbeResponse(
+                method=method,
+                url=url,
+                status=200,
+                final_url=url,
+                elapsed_ms=1,
+                body="Authenticated profile",
+            )
+        return ProbeResponse(
+            method=method,
+            url=url,
+            status=401,
+            final_url=url,
+            elapsed_ms=1,
+            body="Sign in",
+        )
+
+    def _make_session(target_url: str, **_kwargs: object) -> _StubOriginSession:
+        return _StubOriginSession(target_url, _target_handler)
+
+    monkeypatch.setattr(preflight_module, "ProbeSession", _make_session)
+
+    bare_browser_brief = cast(
+        "EngagementBrief",
+        _preflight_brief(
+            alias="browser_user",
+            flow=AuthFlow(
+                kind="browser",
+                endpoint=AuthEndpoint(url=f"{target}login", scope="target"),
+            ),
+            target=target,
+        ),
+    )
+
+    # Without interactive_options, bare browser flow fails closed with unsupported_flow.
+    without_opts = run_auth_preflight(
+        bare_browser_brief,
+        "browser_user",
+        target,
+        allow_remote_target=True,
+    )
+    assert not without_opts.passed
+    assert without_opts.reason_code == "unsupported_flow"
+
+    # With interactive_options supplying a browser_driver, all 4 stages pass without leaking cookies.
+    def _fake_driver(req: BrowserLoginRequest) -> BrowserLoginResult:
+        assert req.login_url == f"{target}login"
+        return BrowserLoginResult(
+            final_url=f"{target}dashboard",
+            cookies=(BrowserCookie(name="sid", value=secret_cookie, domain="target.test"),),
+        )
+
+    with_opts = run_auth_preflight(
+        bare_browser_brief,
+        "browser_user",
+        target,
+        allow_remote_target=True,
+        interactive_options=InteractiveAuthOptions(browser_driver=_fake_driver),
+    )
+    assert with_opts.passed
+    assert with_opts.reason_code == "ready"
+    assert [stage.status.value for stage in with_opts.stages] == ["passed"] * 4
+    assert secret_cookie not in (json.dumps(with_opts.to_dict()) + repr(with_opts))
+
+    # Configured browser flow without driver and without Playwright fails closed cleanly in login.
+    configured_browser_brief = cast(
+        "EngagementBrief",
+        _preflight_brief(
+            alias="browser_cfg",
+            flow=AuthFlow(
+                kind="browser",
+                endpoint=AuthEndpoint(url=f"{target}login", scope="target"),
+                browser=BrowserLoginConfig(username_selector="#u", password_selector="#p"),
+            ),
+            target=target,
+        ),
+    )
+    real_import = builtins.__import__
+
+    def _block_playwright(name: str, *args: object, **kwargs: object) -> object:
+        if name == "playwright" or name.startswith("playwright."):
+            raise ImportError("playwright not installed")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", _block_playwright)
+    monkeypatch.delitem(sys.modules, "playwright", raising=False)
+    monkeypatch.delitem(sys.modules, "playwright.sync_api", raising=False)
+
+    missing_pw = run_auth_preflight(
+        configured_browser_brief,
+        "browser_cfg",
+        target,
+        allow_remote_target=True,
+        interactive_options=InteractiveAuthOptions(browser_driver=None),
+    )
+    assert not missing_pw.passed
+    assert missing_pw.reason_code == "login_configuration_error"
+    assert missing_pw.stages[2].name == "login"
+    assert missing_pw.stages[2].status.value == "failed"
+
+
+def test_preflight_accepts_operator_checkpoint_with_callback_or_handoff_and_fails_closed_without(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import ravage.auth.preflight as preflight_module
+    from pentest_schemas import EngagementBrief
+    from ravage.auth import run_auth_preflight
+
+    target = "https://target.test/"
+    cb_token = "checkpoint-callback-secret-1122"
+    file_token = "checkpoint-handoff-file-secret-3344"
+
+    def _target_handler(
+        session: _StubOriginSession,
+        method: str,
+        url: str,
+        _data: bytes | None,
+        _headers: dict[str, str] | None,
+    ) -> ProbeResponse:
+        auth = session.default_headers.get("Authorization", "")
+        if url == f"{target}me" and auth in {f"Bearer {cb_token}", f"Bearer {file_token}"}:
+            return ProbeResponse(
+                method=method,
+                url=url,
+                status=200,
+                final_url=url,
+                elapsed_ms=1,
+                body="Authenticated profile",
+            )
+        return ProbeResponse(
+            method=method,
+            url=url,
+            status=401,
+            final_url=url,
+            elapsed_ms=1,
+            body="Sign in",
+        )
+
+    monkeypatch.setattr(
+        preflight_module,
+        "ProbeSession",
+        lambda target_url, **_kw: _StubOriginSession(target_url, _target_handler),
+    )
+
+    checkpoint_brief = cast(
+        "EngagementBrief",
+        _preflight_brief(
+            alias="cp_user",
+            flow=AuthFlow(
+                kind="operator_checkpoint",
+                operator_checkpoint=OperatorCheckpoint(kind="webauthn", timeout_seconds=30),
+            ),
+            target=target,
+        ),
+    )
+
+    # 1. Without interactive_options (and no handoff_path) -> fails closed with unsupported_flow.
+    no_adapter = run_auth_preflight(
+        checkpoint_brief,
+        "cp_user",
+        target,
+        allow_remote_target=True,
+    )
+    assert not no_adapter.passed
+    assert no_adapter.reason_code == "unsupported_flow"
+
+    # 2. With operator_checkpoint_callback -> passes all 4 stages and never leaks token.
+    seen_challenges: list[OperatorCheckpointChallenge] = []
+
+    def _cb(challenge: OperatorCheckpointChallenge) -> OperatorCheckpointHandoff:
+        seen_challenges.append(challenge)
+        return OperatorCheckpointHandoff(token=cb_token)
+
+    via_cb = run_auth_preflight(
+        checkpoint_brief,
+        "cp_user",
+        target,
+        allow_remote_target=True,
+        interactive_options=InteractiveAuthOptions(operator_checkpoint_callback=_cb),
+    )
+    assert via_cb.passed
+    assert via_cb.reason_code == "ready"
+    assert len(seen_challenges) == 1
+    assert seen_challenges[0].kind == "webauthn"
+    assert cb_token not in (json.dumps(via_cb.to_dict()) + repr(via_cb))
+
+    # 3. With 0600 handoff file passed via InteractiveAuthOptions -> passes and wipes file.
+    handoff_path = tmp_path / "preflight-handoff.json"
+    write_operator_checkpoint_handoff(handoff_path, {"token": file_token})
+    via_file = run_auth_preflight(
+        checkpoint_brief,
+        "cp_user",
+        target,
+        allow_remote_target=True,
+        interactive_options=InteractiveAuthOptions(operator_checkpoint_handoff_path=handoff_path),
+    )
+    assert via_file.passed
+    assert via_file.reason_code == "ready"
+    assert not handoff_path.exists()
+    assert file_token not in (json.dumps(via_file.to_dict()) + repr(via_file))
+
+    # 4. OAuth2/OIDC programmatic fallback to checkpoint without callback/handoff -> unsupported_flow.
+    fallback_brief = cast(
+        "EngagementBrief",
+        _preflight_brief(
+            alias="oidc_cp",
+            flow=AuthFlow(
+                kind="oauth2_oidc",
+                endpoint=AuthEndpoint(url=f"{target}oauth/authorize", scope="target"),
+                token_endpoint=AuthEndpoint(url=f"{target}oauth/token", scope="target"),
+                redirect_uri=f"{target}oauth/callback",
+                secret_refs={"client_id": SecretReference(key="OIDC_CLIENT")},
+                operator_checkpoint=OperatorCheckpoint(kind="captcha", timeout_seconds=30),
+            ),
+            target=target,
+        ),
+    )
+    fallback_fail = run_auth_preflight(
+        fallback_brief,
+        "oidc_cp",
+        target,
+        environment={"OIDC_CLIENT": "cid"},
+        allow_remote_target=True,
+        interactive_options=InteractiveAuthOptions(),
+    )
+    assert not fallback_fail.passed
+    assert fallback_fail.reason_code == "unsupported_flow"
+    assert fallback_fail.stages[2].name == "login"
+    assert fallback_fail.stages[2].status.value == "failed"
+
+
+def test_preflight_accepts_oauth2_oidc_with_interactive_authorization_code_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ravage.auth.preflight as preflight_module
+    from pentest_schemas import EngagementBrief
+    from ravage.auth import run_auth_preflight
+
+    target = "https://target.test/"
+    access_token = "oidc-preflight-access-token-7788"
+
+    def _idp_handler(
+        _sess: _StubOriginSession,
+        method: str,
+        url: str,
+        data: bytes | None,
+        _headers: dict[str, str] | None,
+    ) -> ProbeResponse:
+        parsed = urlsplit(url)
+        if parsed.path == "/.well-known/openid-configuration":
+            return ProbeResponse(
+                method=method,
+                url=url,
+                status=200,
+                final_url=url,
+                elapsed_ms=1,
+                body=json.dumps(
+                    {
+                        "issuer": "https://idp.example.test",
+                        "authorization_endpoint": "https://idp.example.test/authorize",
+                        "token_endpoint": "https://idp.example.test/token",
+                        "code_challenge_methods_supported": ["S256"],
+                    }
+                ),
+            )
+        if parsed.path == "/token" and method == "POST":
+            form = dict(parse_qsl((data or b"").decode("utf-8")))
+            assert form["code"] == "preflight-auth-code"
+            return ProbeResponse(
+                method=method,
+                url=url,
+                status=200,
+                final_url=url,
+                elapsed_ms=1,
+                body=json.dumps({"access_token": access_token, "token_type": "Bearer"}),
+            )
+        return ProbeResponse(method=method, url=url, status=404, final_url=url, elapsed_ms=1)
+
+    def _target_handler(
+        session: _StubOriginSession,
+        method: str,
+        url: str,
+        _data: bytes | None,
+        _headers: dict[str, str] | None,
+    ) -> ProbeResponse:
+        if url == f"{target}me" and session.default_headers.get("Authorization") == (
+            f"Bearer {access_token}"
+        ):
+            return ProbeResponse(
+                method=method,
+                url=url,
+                status=200,
+                final_url=url,
+                elapsed_ms=1,
+                body="Authenticated profile",
+            )
+        return ProbeResponse(
+            method=method,
+            url=url,
+            status=401,
+            final_url=url,
+            elapsed_ms=1,
+            body="Sign in",
+        )
+
+    monkeypatch.setattr(
+        preflight_module,
+        "ProbeSession",
+        lambda target_url, **_kw: _StubOriginSession(target_url, _target_handler),
+    )
+
+    oidc_brief = cast(
+        "EngagementBrief",
+        _preflight_brief(
+            alias="oidc_user",
+            flow=AuthFlow(
+                kind="oauth2_oidc",
+                endpoint=AuthEndpoint(
+                    url="https://idp.example.test/.well-known/openid-configuration",
+                    scope="auth_dependency",
+                ),
+                redirect_uri=f"{target}oauth/callback",
+                secret_refs={"client_id": SecretReference(key="OIDC_CLIENT_ID")},
+            ),
+            target=target,
+        ),
+    )
+
+    def _resolver(req: OidcAuthorizationRequest) -> OidcAuthorizationCallback:
+        assert req.pkce is not None
+        return OidcAuthorizationCallback(code="preflight-auth-code", state=req.state)
+
+    result = run_auth_preflight(
+        oidc_brief,
+        "oidc_user",
+        target,
+        environment={"OIDC_CLIENT_ID": "client-123"},
+        allow_remote_target=True,
+        interactive_options=InteractiveAuthOptions(
+            authorization_code_resolver=_resolver,
+            auth_dependency_session_factory=lambda origin, _t: cast(
+                "ProbeSession",
+                _StubOriginSession(origin, _idp_handler),
+            ),
+        ),
+    )
+    assert result.passed
+    assert result.reason_code == "ready"
+    assert [stage.status.value for stage in result.stages] == ["passed"] * 4
+    assert access_token not in (json.dumps(result.to_dict()) + repr(result))

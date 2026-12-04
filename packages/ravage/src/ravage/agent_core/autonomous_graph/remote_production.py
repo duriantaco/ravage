@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 from collections.abc import Mapping
@@ -33,6 +34,7 @@ from ravage.agent_core.autonomous_graph.model_bridge import (
     graph_role_endpoint_portfolios,
     graph_role_model_policy_key,
     select_graph_model_portfolio,
+    select_graph_role_model_portfolios,
 )
 from ravage.agent_core.autonomous_graph.models import (
     GraphAgentRole,
@@ -43,6 +45,7 @@ from ravage.agent_core.autonomous_graph.operational_profile import (
     GraphOperationalProfile,
     graph_operational_profile,
 )
+from ravage.agent_core.autonomous_graph.production import ThreadOwnedAudit
 from ravage.agent_core.autonomous_graph.run_ownership import RunOwnershipGuard
 from ravage.agent_core.autonomous_graph.run_store import RunStore
 from ravage.agent_core.autonomous_graph.runtime_binding import (
@@ -74,7 +77,6 @@ from ravage.agent_core.autonomous_graph.worker import (
     GraphRunResult,
     GraphWorker,
 )
-from ravage.run_data.audit import AuditStore
 from ravage.run_data.brief import load_engagement_brief
 from ravage.traffic.policy import TrafficPolicyController, TrafficPolicyError
 from ravage.web_core.scope_policy import assert_authorized_target
@@ -202,7 +204,8 @@ def run_remote_http_graph_route(
     )
     workspace_dir.mkdir(parents=True, exist_ok=True)
     model_endpoints = select_graph_model_portfolio(settings)
-    audit = AuditStore(
+    role_endpoints = _select_remote_role_model_endpoints(settings)
+    audit = ThreadOwnedAudit(
         settings.db_path or workspace_dir / "audit.db",
         scope=brief.scope,
     )
@@ -219,6 +222,7 @@ def run_remote_http_graph_route(
                 objectives=objectives,
                 profile=profile,
                 model_endpoints=model_endpoints,
+                role_endpoints=role_endpoints,
                 audit=audit,
                 receipt_path=receipt_path,
                 transport=transport,
@@ -248,7 +252,8 @@ async def _run_remote_http_graph(
     objectives: tuple[GraphObjective, ...],
     profile: GraphOperationalProfile,
     model_endpoints: tuple[GraphModelEndpoint, ...],
-    audit: AuditStore,
+    role_endpoints: Mapping[str, tuple[GraphModelEndpoint, ...]] | None,
+    audit: ThreadOwnedAudit,
     receipt_path: Path,
     transport: ScopedHttpTransport | None,
     resolver: Callable[[str, int], Sequence[str]] | None,
@@ -294,7 +299,10 @@ async def _run_remote_http_graph(
                 expected=GraphRuntimeManifest.create(
                     graph_id=expected.graph_id,
                     execution_mode="remote-scoped-http",
-                    model_policies=graph_role_endpoint_portfolios(model_endpoints),
+                    model_policies=graph_role_endpoint_portfolios(
+                        model_endpoints,
+                        role_endpoints=role_endpoints,
+                    ),
                     capabilities=("http_request",),
                     policy_payload=_remote_runtime_policy_payload(
                         runtime_profile_key=runtime_profile_key,
@@ -325,6 +333,7 @@ async def _run_remote_http_graph(
                     objectives=objectives,
                     profile=profile,
                     model_endpoints=model_endpoints,
+                    role_endpoints=role_endpoints,
                     audit=audit,
                     receipt_path=receipt_path,
                     transport=transport,
@@ -398,7 +407,8 @@ async def _run_owned_remote_http_graph(
     objectives: tuple[GraphObjective, ...],
     profile: GraphOperationalProfile,
     model_endpoints: tuple[GraphModelEndpoint, ...],
-    audit: AuditStore,
+    role_endpoints: Mapping[str, tuple[GraphModelEndpoint, ...]] | None,
+    audit: ThreadOwnedAudit,
     receipt_path: Path,
     transport: ScopedHttpTransport | None,
     resolver: Callable[[str, int], Sequence[str]] | None,
@@ -442,14 +452,27 @@ async def _run_owned_remote_http_graph(
         else None
     )
     flag_objective = _remote_flag_objective(brief)
+    _runtime_profile_key, tool_policies, role_policies = _remote_runtime_policy_components()
+    role_allowed_tools = {
+        role_policy.model_policy_key: tuple(sorted(tool_policies[role_policy.tool_policy_key]))
+        for role_policy in role_policies.values()
+    }
+    max_tool_calls_per_turn = max(
+        1,
+        min(int(getattr(settings, "max_tool_calls_per_turn", 4) or 1), 8),
+    )
     model_policies = accounted_graph_role_model_policies(
         endpoints=model_endpoints,
+        role_endpoints=role_endpoints,
         audit=audit,
         engagement_id=brief.engagement_id,
         route_instructions=_remote_route_instructions(profile),
         enable_native_tools=bool(getattr(settings, "use_native_tools", True)),
         flag_objective=flag_objective,
         allowed_tools=("http_request",),
+        expose_direct_tools=True,
+        role_allowed_tools=role_allowed_tools,
+        max_tool_calls_per_turn=max_tool_calls_per_turn,
     )
     traffic_policy = _remote_traffic_policy(settings, target_url=target_url)
     if brief.roe.no_destructive_actions and (
@@ -485,7 +508,8 @@ async def _run_owned_remote_http_graph(
         execute=execute,
     )
     default_model = model_policies[graph_role_model_policy_key(GraphAgentRole.COORDINATOR)]
-    audit.record(
+    await asyncio.to_thread(
+        audit.record,
         engagement_id=brief.engagement_id,
         actor="agent",
         action="remote_autonomous_graph_started",
@@ -533,7 +557,8 @@ async def _run_owned_remote_http_graph(
         receipt_path=receipt_path,
         traffic=traffic_terminal.to_json(),
     )
-    audit.record(
+    await asyncio.to_thread(
+        audit.record,
         engagement_id=brief.engagement_id,
         actor="agent",
         action="remote_autonomous_graph_finished",
@@ -598,6 +623,18 @@ def _remote_runtime_policy_components() -> tuple[
         "remote-tools:http": frozenset({"http_request"}),
     }
     return runtime_profile_key, tool_policies, role_policies
+
+
+def _select_remote_role_model_endpoints(
+    settings: AIWebAgentSettings,
+) -> dict[str, tuple[GraphModelEndpoint, ...]] | None:
+    try:
+        parameters = inspect.signature(select_graph_model_portfolio).parameters
+    except (TypeError, ValueError):
+        return None
+    if "role" not in parameters:
+        return None
+    return select_graph_role_model_portfolios(settings)
 
 
 def _remote_runtime_policy_payload(

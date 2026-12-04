@@ -7,7 +7,7 @@ import json
 import subprocess
 import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ravage.agent_core.action_executor import (
     ActionResult,
@@ -61,6 +61,7 @@ def execute_graph_action(
     action_id: str = "",
     authentication: ManagedAttackAuthentication | None = None,
     traffic_policy: TrafficPolicyController | None = None,
+    oast_client: Any = None,
 ) -> ActionResult:
     routed = dict(action)
     raw_limit = routed.pop(GRAPH_TARGET_REQUEST_LIMIT_ARGUMENT, None)
@@ -80,6 +81,7 @@ def execute_graph_action(
             action_id=action_id,
             authentication=authentication,
             traffic_policy=traffic_policy,
+            oast_client=oast_client,
         )
 
     target_request_limit = _request_limit(raw_limit)
@@ -103,6 +105,7 @@ def execute_graph_action(
             action_id=action_id,
             authentication=authentication,
             traffic_policy=traffic_policy,
+            oast_client=oast_client,
         )
     timeout_seconds = _timeout(routed.get("timeout_seconds")) or 10
     probe_result = _run_bounded_probe_action(

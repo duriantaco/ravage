@@ -19,7 +19,26 @@ _EXECUTOR_OWNED_ACTION_FIELDS = frozenset({"source_informed"})
 _GRAPH_ACTION_KINDS = frozenset(
     {"execute", "spawn", "message", "wait", "handoff", "finish", "submit_proof"}
 )
+_AUTHENTICATED_GRAPH_ARGUMENT_KEYS = frozenset(
+    {
+        "body",
+        "data",
+        "flag",
+        "form",
+        "headers",
+        "json",
+        "method",
+        "path",
+        "reason",
+        "timeout_seconds",
+        "url",
+    }
+)
 _SOURCE_CONTEXT_OPERATIONS = ["list_files", "list_omissions", "search", "excerpt"]
+OAST_CALLBACK_ACTION = "oast_callback"
+OAST_CALLBACK_OPERATIONS = ("allocate", "poll")
+OAST_CALLBACK_PROTOCOLS = ("http", "dns")
+MAX_OAST_POLL_TIMEOUT_SECONDS = 15.0
 
 
 def _common_planning_properties() -> dict[str, Any]:
@@ -444,6 +463,75 @@ def _source_context_schema() -> dict[str, Any]:
     }
 
 
+def _oast_callback_schema() -> dict[str, Any]:
+    properties: dict[str, Any] = {
+        "operation": {
+            "type": "string",
+            "enum": list(OAST_CALLBACK_OPERATIONS),
+            "description": (
+                "OAST operation: allocate a scoped correlation callback or poll for "
+                "observed interactions."
+            ),
+        },
+        "label": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "Optional short diagnostic label embedded in the allocated callback URL.",
+        },
+        "protocol": {
+            "type": "string",
+            "enum": list(OAST_CALLBACK_PROTOCOLS),
+            "description": "Preferred out-of-band callback protocol (http or dns).",
+        },
+        "purpose": {
+            "type": "string",
+            "maxLength": 256,
+            "description": (
+                "Concise description of the blind verification hypothesis for this "
+                "correlation token."
+            ),
+        },
+        "token": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 128,
+            "description": "Previously allocated correlation token to check during poll.",
+        },
+        "all_tokens": {
+            "type": "boolean",
+            "description": (
+                "When true during poll, check interactions across all tokens allocated "
+                "in this engagement."
+            ),
+        },
+        "timeout_seconds": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": MAX_OAST_POLL_TIMEOUT_SECONDS,
+            "description": "Maximum seconds to wait for a matching callback interaction (0 to 15).",
+        },
+        **_common_planning_properties(),
+    }
+    return {
+        "name": OAST_CALLBACK_ACTION,
+        "description": (
+            "Allocate a scoped out-of-band correlation callback or poll for verified "
+            "callback interactions."
+        ),
+        "parameters": {
+            "type": "object",
+            "required": ["operation"],
+            "properties": properties,
+            "additionalProperties": False,
+        },
+    }
+
+
+def oast_callback_tool_schema() -> dict[str, Any]:
+    """Return a fresh typed JSON schema for the optional ``oast_callback`` tool."""
+    return _oast_callback_schema()
+
+
 def _final_schema() -> dict[str, Any]:
     return {
         "name": "final",
@@ -501,6 +589,7 @@ def _dynamic_probe_names(*, passive_only: bool, low_noise: bool) -> list[str]:
 def build_agent_tool_schemas(
     *,
     allow_source_context: bool = False,
+    allow_oast: bool = False,
     flag_objective: bool = True,
     allow_external_exec: bool = True,
     passive_only: bool = False,
@@ -524,6 +613,8 @@ def build_agent_tool_schemas(
         schemas.append(_validate_poc_schema())
     if flag_objective and not passive_only:
         schemas.append(_capture_flag_schema())
+    if allow_oast and not passive_only:
+        schemas.append(_oast_callback_schema())
     if allow_source_context:
         schemas.append(_source_context_schema())
     schemas.append(_final_schema())
@@ -569,17 +660,58 @@ GRAPH_TOOL_SCHEMAS: Mapping[str, dict[str, Any]] = {
                 "name": {"type": "string", "minLength": 1, "maxLength": 128},
                 "objective": {
                     "type": "object",
+                    "required": ["family", "instruction"],
                     "properties": {
-                        "family": {"type": "string", "maxLength": 128},
-                        "instruction": {"type": "string", "maxLength": 1000},
+                        "family": {"type": "string", "minLength": 1, "maxLength": 128},
+                        "instruction": {"type": "string", "minLength": 1, "maxLength": 1000},
                         "endpoint": {"type": "string", "maxLength": 2048},
                         "inputs": {"type": "array", "items": {"type": "string"}},
                         "strategy": {"type": "string", "maxLength": 256},
                         "expected_signal": {"type": "string", "maxLength": 1000},
                         "evidence_refs": {"type": "array", "items": {"type": "string"}},
                     },
+                    "additionalProperties": False,
                 },
-                "hypothesis": {"type": "object"},
+                "hypothesis": {
+                    "type": "object",
+                    "properties": {
+                        "claim": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1000,
+                            "description": "Testable security hypothesis statement.",
+                        },
+                        "support_signal": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1000,
+                            "description": "Target observation that supports this hypothesis.",
+                        },
+                        "falsification_signal": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1000,
+                            "description": "Target observation that falsifies this hypothesis.",
+                        },
+                        "next_discriminating_test": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1000,
+                            "description": "Next discriminating check for this hypothesis.",
+                        },
+                        "required_capabilities": {
+                            "type": "array",
+                            "items": {"type": "string", "maxLength": 128},
+                            "description": "Tool capabilities needed for the discriminating check.",
+                        },
+                        "basis_evidence_refs": {
+                            "type": "array",
+                            "items": {"type": "string", "maxLength": 256},
+                            "description": "Evidence references supporting this hypothesis.",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
                 "lease_limit": {"type": "integer", "minimum": 1, "maximum": 12},
                 "rationale": {"type": "string", "maxLength": 1000},
             },
@@ -697,31 +829,291 @@ GRAPH_TOOL_SCHEMAS: Mapping[str, dict[str, Any]] = {
 }
 
 
+GRAPH_PROCESS_TOOL_SCHEMAS: Mapping[str, dict[str, Any]] = {
+    "process_start": {
+        "name": "process_start",
+        "description": "Start a named persistent process inside the authorized isolated graph runtime.",
+        "parameters": {
+            "type": "object",
+            "required": ["name", "command"],
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Unique process session name owned by this worker.",
+                },
+                "command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 8192,
+                    "description": "Command line to launch inside the isolated runtime.",
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 300,
+                    "description": "Optional lifetime ceiling for the process in seconds.",
+                },
+                "expected_signal": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "Expected runtime signal from starting this process.",
+                },
+                "rationale": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "Brief rationale for launching this process.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    "process_read": {
+        "name": "process_read",
+        "description": "Read bounded buffered output from a named persistent process session.",
+        "parameters": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Process session name to inspect.",
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65536,
+                    "description": "Optional maximum byte count to read from buffered output.",
+                },
+                "expected_signal": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "Expected runtime output signal to observe.",
+                },
+                "rationale": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "Brief rationale for reading process output.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    "process_write": {
+        "name": "process_write",
+        "description": "Write input data to stdin of a running named persistent process session.",
+        "parameters": {
+            "type": "object",
+            "required": ["name", "data"],
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Process session name to receive input.",
+                },
+                "data": {
+                    "type": "string",
+                    "maxLength": 16384,
+                    "description": "Text data to write to process standard input.",
+                },
+                "expected_signal": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "Expected runtime signal after sending input.",
+                },
+                "rationale": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "Brief rationale for writing to this process.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    "process_stop": {
+        "name": "process_stop",
+        "description": "Stop a running named persistent process session and record its exit state.",
+        "parameters": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Process session name to stop.",
+                },
+                "reason": {
+                    "type": "string",
+                    "maxLength": 512,
+                    "description": "Optional diagnostic reason for stopping the process.",
+                },
+                "expected_signal": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "Expected shutdown confirmation signal.",
+                },
+                "rationale": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "Brief rationale for stopping this process.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+}
+
+_DIRECT_GRAPH_TOOL_ORDER = (
+    "http_request",
+    "run_probe",
+    "run_command",
+    "run_python",
+    "validate_poc",
+    "capture_flag",
+    OAST_CALLBACK_ACTION,
+    "process_start",
+    "process_read",
+    "process_write",
+    "process_stop",
+)
+
+
+def _direct_graph_execution_tool_schema(
+    tool_name: str,
+    *,
+    authenticated: bool,
+    probe_names: Sequence[str] | None,
+) -> dict[str, Any] | None:
+    if tool_name == "http_request":
+        schema = _http_request_schema()
+        if authenticated:
+            allowed_keys = _AUTHENTICATED_GRAPH_ARGUMENT_KEYS | {"expected_signal", "rationale"}
+            props = schema["parameters"]["properties"]
+            schema["parameters"]["properties"] = {
+                key: value for key, value in props.items() if key in allowed_keys
+            }
+        return schema
+    if tool_name == "capture_flag":
+        schema = _capture_flag_schema()
+        props = schema["parameters"]["properties"]
+        props.setdefault(
+            "expected_signal",
+            {
+                "type": "string",
+                "maxLength": 1000,
+                "description": "Target observation that confirms this proof string.",
+            },
+        )
+        if authenticated:
+            allowed_keys = _AUTHENTICATED_GRAPH_ARGUMENT_KEYS | {"expected_signal", "rationale"}
+            schema["parameters"]["properties"] = {
+                key: value for key, value in props.items() if key in allowed_keys
+            }
+        return schema
+    if authenticated:
+        return None
+    if tool_name == "run_probe":
+        return _run_probe_schema(probe_names=probe_names)
+    if tool_name == "run_command":
+        return _run_command_schema()
+    if tool_name == "run_python":
+        return _run_python_schema()
+    if tool_name == "validate_poc":
+        return _validate_poc_schema()
+    if tool_name == OAST_CALLBACK_ACTION:
+        return _oast_callback_schema()
+    if tool_name in GRAPH_PROCESS_TOOL_SCHEMAS:
+        return deepcopy(GRAPH_PROCESS_TOOL_SCHEMAS[tool_name])
+    return None
+
+
 def graph_worker_tool_schemas(
     *,
     flag_objective: bool = True,
     authenticated: bool = False,
     allowed_tools: Sequence[str] | None = None,
+    expose_direct_tools: bool = False,
+    allow_oast: bool = False,
+    probe_names: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build bounded native tool schemas for autonomous graph workers."""
-    names = ["execute", "spawn", "message", "wait", "handoff", "finish"]
+    if not expose_direct_tools:
+        names = ["execute", "spawn", "message", "wait", "handoff", "finish"]
+        if flag_objective:
+            names.append("submit_proof")
+        schemas = [deepcopy(GRAPH_TOOL_SCHEMAS[name]) for name in names]
+        execute_schema = schemas[0]
+        if allowed_tools is not None:
+            cleaned_allowed = sorted(
+                {
+                    str(tool).strip()
+                    for tool in allowed_tools
+                    if str(tool).strip()
+                    and (flag_objective or str(tool).strip() != "capture_flag")
+                }
+            )
+            if cleaned_allowed:
+                execute_schema["parameters"]["properties"]["tool"]["enum"] = cleaned_allowed
+        elif authenticated:
+            allowed = ["http_request", "capture_flag"] if flag_objective else ["http_request"]
+            execute_schema["parameters"]["properties"]["tool"]["enum"] = allowed
+        return schemas
+
+    control_names = ["spawn", "message", "wait", "handoff", "finish"]
     if flag_objective:
-        names.append("submit_proof")
-    schemas = [deepcopy(GRAPH_TOOL_SCHEMAS[name]) for name in names]
-    execute_schema = schemas[0]
+        control_names.append("submit_proof")
+
     if allowed_tools is not None:
-        cleaned_allowed = sorted(
-            {
-                str(tool).strip()
-                for tool in allowed_tools
-                if str(tool).strip() and (flag_objective or str(tool).strip() != "capture_flag")
-            }
-        )
-        if cleaned_allowed:
-            execute_schema["parameters"]["properties"]["tool"]["enum"] = cleaned_allowed
+        raw_permitted = [str(tool).strip() for tool in allowed_tools if str(tool).strip()]
+        if not raw_permitted:
+            return [deepcopy(GRAPH_TOOL_SCHEMAS[name]) for name in control_names]
+        permitted_set = {
+            tool
+            for tool in raw_permitted
+            if (flag_objective or tool != "capture_flag")
+            and (allow_oast or tool != OAST_CALLBACK_ACTION)
+        }
+        if authenticated:
+            permitted_set &= {"http_request", "capture_flag"}
+        permitted_tools = sorted(permitted_set)
     elif authenticated:
-        allowed = ["http_request", "capture_flag"] if flag_objective else ["http_request"]
-        execute_schema["parameters"]["properties"]["tool"]["enum"] = allowed
+        permitted_tools = ["capture_flag", "http_request"] if flag_objective else ["http_request"]
+    else:
+        default_tools = [
+            "http_request",
+            "run_probe",
+            "run_command",
+            "run_python",
+            "validate_poc",
+        ]
+        if flag_objective:
+            default_tools.append("capture_flag")
+        if allow_oast:
+            default_tools.append(OAST_CALLBACK_ACTION)
+        permitted_tools = sorted(default_tools)
+
+    if not permitted_tools:
+        return [deepcopy(GRAPH_TOOL_SCHEMAS[name]) for name in control_names]
+
+    schemas = [deepcopy(GRAPH_TOOL_SCHEMAS["execute"])]
+    schemas[0]["parameters"]["properties"]["tool"]["enum"] = permitted_tools
+    schemas.extend(deepcopy(GRAPH_TOOL_SCHEMAS[name]) for name in control_names)
+
+    for tool_name in _DIRECT_GRAPH_TOOL_ORDER:
+        if tool_name not in permitted_tools:
+            continue
+        direct_schema = _direct_graph_execution_tool_schema(
+            tool_name,
+            authenticated=authenticated,
+            probe_names=probe_names,
+        )
+        if direct_schema is not None:
+            schemas.append(direct_schema)
     return schemas
 
 
@@ -841,9 +1233,15 @@ def tool_call_to_graph_action_dict(tool_call: ToolCall) -> dict[str, Any]:
 
 __all__ = [
     "CORE_TOOL_SCHEMAS",
+    "GRAPH_PROCESS_TOOL_SCHEMAS",
     "GRAPH_TOOL_SCHEMAS",
+    "MAX_OAST_POLL_TIMEOUT_SECONDS",
+    "OAST_CALLBACK_ACTION",
+    "OAST_CALLBACK_OPERATIONS",
+    "OAST_CALLBACK_PROTOCOLS",
     "build_agent_tool_schemas",
     "graph_worker_tool_schemas",
+    "oast_callback_tool_schema",
     "tool_call_to_action_dict",
     "tool_call_to_graph_action_dict",
 ]

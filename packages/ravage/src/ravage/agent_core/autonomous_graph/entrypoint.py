@@ -27,6 +27,7 @@ from ravage.agent_core.autonomous_graph.remote_production import (
 from ravage.agent_core.autonomous_graph.work_planner import InvestigationPlannerMode
 from ravage.agent_core.frontier_route import (
     BaseRouteOutcome,
+    BaseRouteTermination,
     route_eligibility,
 )
 from ravage.agent_core.frontier_runtime_handoff import prepare_frontier_runtime
@@ -216,6 +217,7 @@ def run_base_then_autonomous_graph_route(  # noqa: PLR0913 - public boundary.
         (graph_workspace / "graph-state.json").exists()
         or (graph_workspace / "remote-graph-state.json").exists()
     )
+    direct_entry = str(getattr(settings, "graph_entry_mode", "post-base")) == "direct"
     base_ran = False
     shared_runtime: SharedToolRuntime | None = None
 
@@ -224,9 +226,41 @@ def run_base_then_autonomous_graph_route(  # noqa: PLR0913 - public boundary.
             base = inspect_base_route(
                 base_workspace,
                 target_url=target_url,
-                max_model_requests=settings.max_turns,
+                max_model_requests=0 if direct_entry else settings.max_turns,
+            )
+        elif direct_entry and should_use_remote_http_graph(
+            target_url=target_url,
+            settings=settings,
+            config=config,
+            workspace_dir=graph_workspace,
+        ):
+            opened_base_workspace = AgentWorkspace.open(base_workspace)
+            if (
+                settings.traffic_policy_reference is None
+                and not (opened_base_workspace.root / "traffic-policy.json").is_file()
+            ):
+                try:
+                    _open_run_traffic_policy(
+                        settings=settings,
+                        workspace=opened_base_workspace,
+                        target_url=target_url,
+                        roe_max_rps=brief.roe.max_rps,
+                        no_destructive_actions=brief.roe.no_destructive_actions,
+                    )
+                except (OSError, TrafficPolicyError, ValueError) as exc:
+                    detail = f"base traffic policy handoff is invalid: {exc}"
+                    raise GraphProductionError(detail) from exc
+            base = BaseRouteOutcome(
+                target_url=target_url,
+                termination=BaseRouteTermination.EXPLORATION_EXHAUSTED,
+                model_requests=0,
+                state_digest="direct_graph_entry",
+                state_ref=str(opened_base_workspace.root / "working_state.json"),
+                proof_confirmed=False,
+                cost_usd=0.0,
             )
         else:
+            base_max_turns = 0 if direct_entry else settings.max_turns
             shared_runtime = make_shared_tool_runtime(
                 settings,
                 brief,
@@ -237,6 +271,7 @@ def run_base_then_autonomous_graph_route(  # noqa: PLR0913 - public boundary.
                 recovery_profile="off",
                 tool_runtime=shared_runtime,
                 autonomous_route=True,
+                max_turns=base_max_turns,
             )
             try:
                 base_runner(
@@ -248,7 +283,7 @@ def run_base_then_autonomous_graph_route(  # noqa: PLR0913 - public boundary.
                 inspect_base_route(
                     base_workspace,
                     target_url=target_url,
-                    max_model_requests=settings.max_turns,
+                    max_model_requests=base_max_turns,
                     run_error=exc,
                 )
                 raise
@@ -256,7 +291,7 @@ def run_base_then_autonomous_graph_route(  # noqa: PLR0913 - public boundary.
             base = inspect_base_route(
                 base_workspace,
                 target_url=target_url,
-                max_model_requests=settings.max_turns,
+                max_model_requests=base_max_turns,
             )
 
         eligibility = route_eligibility(

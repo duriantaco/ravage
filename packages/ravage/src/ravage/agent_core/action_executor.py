@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import subprocess
@@ -45,6 +46,11 @@ from ravage.agent_core.surface_graph_ingest import (
     ingest_recon_surface,
     project_surface_graph,
 )
+from ravage.agent_core.tool_schemas import (
+    MAX_OAST_POLL_TIMEOUT_SECONDS,
+    OAST_CALLBACK_ACTION,
+)
+from ravage import oast as _oast
 from ravage.auth.sessions import AuthenticationError
 from ravage.finding_evidence import confirmed_finding_evidence_failures
 from ravage.outcome_evidence import (
@@ -260,6 +266,7 @@ def execute_action(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915
     traffic_policy: TrafficPolicyController | None = None,
     http_executor: HttpActionExecutor | None = None,
     source_informed: bool = False,
+    oast_client: Any = None,
 ) -> ActionResult:
     if authentication is not None:
         authentication.assert_traffic_policy(traffic_policy)
@@ -302,7 +309,7 @@ def execute_action(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915
             action_id=action_id,
         )
     restricted = traffic_policy is not None and traffic_policy.config.no_destructive_actions
-    active_action = kind == "validate_poc" or (
+    active_action = kind in {"validate_poc", OAST_CALLBACK_ACTION} or (
         kind == "run_probe" and not probe_is_passive(str(action.get("probe") or ""))
     )
     if kind in {"run_command", "run_python"} or (restricted and active_action):
@@ -310,8 +317,13 @@ def execute_action(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915
             traffic_policy,
             lane=kind,
             reason=(
-                "no_destructive_actions prohibits active probes and PoC replay"
-                if active_action else ""
+                "no_destructive_actions prohibits active probes, PoC replay, and OAST callbacks"
+                if kind == OAST_CALLBACK_ACTION
+                else (
+                    "no_destructive_actions prohibits active probes and PoC replay"
+                    if active_action
+                    else ""
+                )
             ),
             workspace=workspace,
             audit=audit,
@@ -791,6 +803,20 @@ def execute_action(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915
                 http_executor=http_executor,
             )
         return final_result
+    if kind == OAST_CALLBACK_ACTION:
+        return _execute_oast_callback(
+            action,
+            oast_client=oast_client,
+            state=state,
+            workspace=workspace,
+            audit=audit,
+            engagement_id=engagement_id,
+            repeat_count=repeat_count,
+            max_observation_chars=max_observation_chars,
+            max_transcript_chars=max_transcript_chars,
+            action_id=action_id,
+            authentication=authentication,
+        )
     if kind == "capture_flag":
         return _capture(
             action,
@@ -1031,6 +1057,524 @@ def _http_request_blocked(  # noqa: PLR0913
         evidence_source_kind="tool_http_request_blocked",
         source_informed=source_informed,
     )
+
+
+_MAX_OAST_HITS_PER_ACTION = 64
+_MAX_OAST_HIT_BODY_CHARS = 1_024
+_OAST_IPV4_RE = re.compile(r"^\d+(?:\.\d+){3}$")
+
+
+def _execute_oast_callback(  # noqa: C901, PLR0911, PLR0913
+    action: Mapping[str, object],
+    *,
+    oast_client: Any,
+    state: AgentState,
+    workspace: AgentWorkspace,
+    audit: AuditStore,
+    engagement_id: UUID,
+    repeat_count: int,
+    max_observation_chars: int,
+    max_transcript_chars: int,
+    action_id: str,
+    authentication: ManagedAttackAuthentication | None = None,
+) -> ActionResult:
+    session_mode = f"identity:{authentication.identity}" if authentication is not None else ""
+    auth_epoch = _surface_int(state, _AUTH_EPOCH_KEY) or 0
+    operation = str(action.get("operation") or "").strip().lower()
+    if oast_client is None:
+        return _oast_callback_blocked(
+            operation=operation or "unknown",
+            error="oast_unavailable",
+            workspace=workspace,
+            audit=audit,
+            engagement_id=engagement_id,
+            action_id=action_id,
+            auth_epoch=auth_epoch,
+            authentication=authentication,
+            session_mode=session_mode,
+        )
+    if operation not in {"allocate", "poll"}:
+        return _oast_callback_blocked(
+            operation=operation or "unknown",
+            error="invalid_oast_operation",
+            workspace=workspace,
+            audit=audit,
+            engagement_id=engagement_id,
+            action_id=action_id,
+            auth_epoch=auth_epoch,
+            authentication=authentication,
+            session_mode=session_mode,
+        )
+
+    observation_id = str(uuid.uuid4())
+    client_mode = str(getattr(oast_client, "mode", "") or "").strip()
+
+    if operation == "allocate":
+        protocol = str(action.get("protocol") or "http").strip().lower()
+        if protocol not in {"http", "dns"}:
+            return _oast_callback_blocked(
+                operation="allocate",
+                error="invalid_oast_protocol",
+                workspace=workspace,
+                audit=audit,
+                engagement_id=engagement_id,
+                action_id=action_id,
+                auth_epoch=auth_epoch,
+                authentication=authentication,
+                session_mode=session_mode,
+            )
+        label = redact_sensitive(str(action.get("label") or "").strip()[:64])
+        purpose = redact_sensitive(str(action.get("purpose") or "").strip()[:256])
+        try:
+            token, callback_url, callback_domain = _oast_allocate(
+                oast_client,
+                label=label,
+                protocol=protocol,
+                purpose=purpose,
+            )
+        except (RuntimeError, TypeError, ValueError, OSError) as exc:
+            safe_error = redact_sensitive(str(exc))
+            if authentication is not None:
+                safe_error = authentication.redact_text(safe_error)
+            return _oast_callback_blocked(
+                operation="allocate",
+                error=safe_error or "oast_allocate_failed",
+                workspace=workspace,
+                audit=audit,
+                engagement_id=engagement_id,
+                action_id=action_id,
+                auth_epoch=auth_epoch,
+                authentication=authentication,
+                session_mode=session_mode,
+            )
+        payload: dict[str, object] = {
+            "ok": True,
+            "action_id": action_id,
+            "observation_id": observation_id,
+            "operation": "allocate",
+            "token": token,
+            "callback_url": redact_sensitive(callback_url),
+            "callback_domain": callback_domain,
+            "protocol": protocol,
+            "outcome": "observed",
+            "auth_epoch": auth_epoch,
+        }
+        if label:
+            payload["label"] = label
+        if purpose:
+            payload["purpose"] = purpose
+        if client_mode:
+            payload["mode"] = client_mode
+        if session_mode:
+            payload["session_mode"] = session_mode
+        safe_payload = _redact_oast_payload(payload, authentication)
+        _record_tool_payload(
+            safe_payload,
+            kind="tool_oast_callback",
+            workspace=workspace,
+            audit=audit,
+            engagement_id=engagement_id,
+        )
+        observation_json = json.dumps(safe_payload, sort_keys=True)
+        transcript_text = _durable_result_text(observation_json, max_chars=max_transcript_chars)
+        state.last_observation = _observation_digest_with_source(
+            transcript_text,
+            observation_id=observation_id,
+            source_kind="tool_oast_callback",
+            recognized_proofs=[],
+        )
+        workspace.record_transcript(role="tool", content=transcript_text)
+        return _action_result_from_observation(
+            ok=True,
+            repeat_count=repeat_count,
+            text=_clip_probe_text(observation_json, max_chars=max_observation_chars),
+            max_observation_chars=max_observation_chars,
+            outcome="observed",
+            stop=False,
+            flag="",
+            evidence_source_kind="tool_oast_callback",
+            evidence_observation=observation_json,
+            session_mode=session_mode,
+        )
+
+    all_tokens = action.get("all_tokens") is True
+    requested_token = "" if all_tokens else str(action.get("token") or "").strip()
+    if not all_tokens and not requested_token:
+        return _oast_callback_blocked(
+            operation="poll",
+            error="oast_poll_missing_token",
+            workspace=workspace,
+            audit=audit,
+            engagement_id=engagement_id,
+            action_id=action_id,
+            auth_epoch=auth_epoch,
+            authentication=authentication,
+            session_mode=session_mode,
+        )
+    timeout_seconds = _oast_poll_timeout(action.get("timeout_seconds"))
+    try:
+        raw_hits = _oast_poll(
+            oast_client,
+            token=None if all_tokens else requested_token,
+            timeout_seconds=timeout_seconds,
+        )
+    except (RuntimeError, TypeError, ValueError, OSError) as exc:
+        safe_error = redact_sensitive(str(exc))
+        if authentication is not None:
+            safe_error = authentication.redact_text(safe_error)
+        return _oast_callback_blocked(
+            operation="poll",
+            error=safe_error or "oast_poll_failed",
+            workspace=workspace,
+            audit=audit,
+            engagement_id=engagement_id,
+            action_id=action_id,
+            auth_epoch=auth_epoch,
+            authentication=authentication,
+            session_mode=session_mode,
+        )
+
+    bounded_hits = list(raw_hits)[:_MAX_OAST_HITS_PER_ACTION]
+    normalized_hits: list[dict[str, object]] = []
+    for raw_hit in bounded_hits:
+        hit_event = _normalize_oast_hit(
+            raw_hit,
+            action_id=action_id,
+            observation_id=observation_id,
+            auth_epoch=auth_epoch,
+            session_mode=session_mode,
+        )
+        safe_hit_event = _redact_oast_payload(hit_event, authentication)
+        _record_tool_payload(
+            safe_hit_event,
+            kind="oast_callback_observed",
+            workspace=workspace,
+            audit=audit,
+            engagement_id=engagement_id,
+        )
+        normalized_hits.append(safe_hit_event)
+
+    outcome = "confirmed_signal" if normalized_hits else "observed"
+    poll_outer: dict[str, object] = {
+        "ok": True,
+        "action_id": action_id,
+        "observation_id": observation_id,
+        "operation": "poll",
+        "token": requested_token,
+        "all_tokens": all_tokens,
+        "timeout_seconds": timeout_seconds,
+        "hit_count": len(normalized_hits),
+        "total_hit_count": len(raw_hits),
+        "hits_truncated": len(raw_hits) > len(normalized_hits),
+        "outcome": outcome,
+        "auth_epoch": auth_epoch,
+    }
+    if client_mode:
+        poll_outer["mode"] = client_mode
+    if session_mode:
+        poll_outer["session_mode"] = session_mode
+    safe_poll_payload = _redact_oast_payload(poll_outer, authentication)
+    safe_poll_payload["hits"] = normalized_hits
+    _record_tool_payload(
+        safe_poll_payload,
+        kind="tool_oast_callback",
+        workspace=workspace,
+        audit=audit,
+        engagement_id=engagement_id,
+    )
+    observation_json = json.dumps(safe_poll_payload, sort_keys=True)
+    transcript_text = _durable_result_text(observation_json, max_chars=max_transcript_chars)
+    state.last_observation = _observation_digest_with_source(
+        transcript_text,
+        observation_id=observation_id,
+        source_kind="tool_oast_callback",
+        recognized_proofs=[],
+    )
+    workspace.record_transcript(role="tool", content=transcript_text)
+    return _action_result_from_observation(
+        ok=True,
+        repeat_count=repeat_count,
+        text=_clip_probe_text(observation_json, max_chars=max_observation_chars),
+        max_observation_chars=max_observation_chars,
+        outcome=outcome,
+        stop=False,
+        flag="",
+        evidence_source_kind="tool_oast_callback",
+        evidence_observation=observation_json,
+        session_mode=session_mode,
+    )
+
+
+def _oast_callback_blocked(  # noqa: PLR0913
+    *,
+    operation: str,
+    error: str,
+    workspace: AgentWorkspace,
+    audit: AuditStore,
+    engagement_id: UUID,
+    action_id: str,
+    auth_epoch: int,
+    authentication: ManagedAttackAuthentication | None = None,
+    session_mode: str = "",
+) -> ActionResult:
+    observation_id = str(uuid.uuid4())
+    payload: dict[str, object] = {
+        "ok": False,
+        "action_id": action_id,
+        "observation_id": observation_id,
+        "operation": operation,
+        "error": error,
+        "outcome": "blocked",
+        "auth_epoch": auth_epoch,
+    }
+    if session_mode:
+        payload["session_mode"] = session_mode
+    safe_payload = _redact_oast_payload(payload, authentication)
+    _record_tool_payload(
+        safe_payload,
+        kind="tool_oast_callback",
+        workspace=workspace,
+        audit=audit,
+        engagement_id=engagement_id,
+    )
+    observation_text = json.dumps(safe_payload, sort_keys=True)
+    return ActionResult(
+        ok=False,
+        observation=observation_text,
+        outcome="blocked",
+        session_mode=session_mode,
+        evidence_source_kind="tool_oast_callback",
+        evidence_observation=observation_text,
+    )
+
+
+def _redact_oast_payload(
+    payload: Mapping[str, object],
+    authentication: ManagedAttackAuthentication | None,
+) -> dict[str, object]:
+    if authentication is None:
+        return dict(payload)
+    # Preserve non-secret OAST correlation tokens while redacting all auth
+    # secrets; AuthArtifactRedactor masks generic "token" keys unconditionally.
+    has_token = "token" in payload
+    token_value = payload.get("token")
+    without_token = {str(key): value for key, value in payload.items() if str(key) != "token"}
+    redacted = _authenticated_mapping(authentication.redact(without_token))
+    if has_token:
+        if isinstance(token_value, str) and token_value:
+            redact_text_fn = getattr(authentication, "redact_text", None)
+            redacted["token"] = (
+                str(redact_text_fn(token_value))
+                if callable(redact_text_fn)
+                else str(authentication.redact(token_value))
+            )
+        else:
+            redacted["token"] = token_value
+    return redacted
+
+
+def _oast_allocate(
+    oast_client: Any,
+    *,
+    label: str,
+    protocol: str,
+    purpose: str,
+) -> tuple[str, str, str]:
+    new_callback = getattr(oast_client, "new_callback", None)
+    if callable(new_callback):
+        token, callback_url = new_callback(label=label)
+        token_str = str(token or "").strip()
+        url_str = str(callback_url or "").strip()
+        if not token_str or not url_str:
+            raise RuntimeError("oast_client.new_callback returned an empty token or callback_url")
+        return token_str, url_str, _oast_callback_domain(url_str, token=token_str, protocol=protocol)
+
+    allocate_fn = getattr(oast_client, "allocate", None)
+    if callable(allocate_fn):
+        allocated = allocate_fn(label=label, protocol=protocol, purpose=purpose)
+        if isinstance(allocated, Mapping):
+            token_str = str(allocated.get("token") or "").strip()
+            url_str = str(allocated.get("callback_url") or "").strip()
+            domain_str = str(allocated.get("callback_domain") or "").strip()
+            if not token_str or not (url_str or domain_str):
+                raise RuntimeError("oast_client.allocate returned incomplete callback metadata")
+            return (
+                token_str,
+                url_str,
+                domain_str or _oast_callback_domain(url_str, token=token_str, protocol=protocol),
+            )
+        if isinstance(allocated, tuple) and len(allocated) >= 2:
+            token_str = str(allocated[0] or "").strip()
+            url_str = str(allocated[1] or "").strip()
+            domain_str = str(allocated[2] or "").strip() if len(allocated) >= 3 else ""
+            if not token_str or not url_str:
+                raise RuntimeError("oast_client.allocate returned an empty token or callback_url")
+            return (
+                token_str,
+                url_str,
+                domain_str or _oast_callback_domain(url_str, token=token_str, protocol=protocol),
+            )
+        raise TypeError("oast_client.allocate must return a mapping or (token, callback_url) tuple")
+
+    generate_token = getattr(oast_client, "generate_token", None)
+    build_callback_url = getattr(oast_client, "build_callback_url", None)
+    if callable(generate_token) and callable(build_callback_url):
+        token_str = str(generate_token(label=label) or "").strip()
+        url_str = str(build_callback_url(token_str, label=label) or "").strip()
+        if not token_str or not url_str:
+            raise RuntimeError("oast_client returned an empty token or callback_url")
+        return token_str, url_str, _oast_callback_domain(url_str, token=token_str, protocol=protocol)
+
+    raise TypeError("oast_client does not implement new_callback, allocate, or generate_token")
+
+
+def _oast_callback_domain(callback_url: str, *, token: str, protocol: str) -> str:
+    try:
+        hostname = (urlsplit(callback_url).hostname or "").strip()
+    except ValueError:
+        return ""
+    if not hostname:
+        return ""
+    if (
+        protocol == "dns"
+        and token
+        and ":" not in hostname
+        and hostname.lower() != "localhost"
+        and not _OAST_IPV4_RE.fullmatch(hostname)
+    ):
+        lower_host = hostname.lower()
+        lower_token = token.lower()
+        dns_label = _oast._dns_label_for_token(token)  # noqa: SLF001
+        if not lower_host.startswith((f"{lower_token}.", f"{dns_label}.")):
+            return f"{dns_label}.{hostname}"
+    return hostname
+
+
+def _oast_poll_timeout(value: object) -> float:
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        return 0.0
+    return round(min(numeric, MAX_OAST_POLL_TIMEOUT_SECONDS), 3)
+
+
+def _call_oast_list_hits(oast_client: Any, token: str | None, *, poll: bool) -> list[object]:
+    list_hits = getattr(oast_client, "list_hits", None)
+    if not callable(list_hits):
+        raise TypeError("oast_client does not implement list_hits")
+    try:
+        result = list_hits(token, poll=poll)
+    except TypeError:
+        result = list_hits(token)
+    return list(result) if result is not None else []
+
+
+def _oast_poll(
+    oast_client: Any,
+    *,
+    token: str | None,
+    timeout_seconds: float,
+) -> list[object]:
+    list_hits = getattr(oast_client, "list_hits", None)
+    wait_for_hit = getattr(oast_client, "wait_for_hit", None)
+    poll_fn = getattr(oast_client, "poll", None)
+
+    if token is not None:
+        if timeout_seconds > 0.0 and callable(wait_for_hit):
+            hit = wait_for_hit(token, timeout=timeout_seconds)
+            if callable(list_hits):
+                return _call_oast_list_hits(oast_client, token, poll=False)
+            return [hit] if hit is not None else []
+        if callable(list_hits):
+            return _call_oast_list_hits(oast_client, token, poll=True)
+        if callable(poll_fn):
+            result = poll_fn(token=token, timeout_seconds=timeout_seconds)
+            return list(result) if result is not None else []
+        raise TypeError("oast_client does not implement list_hits, wait_for_hit, or poll")
+
+    if callable(list_hits):
+        hits = _call_oast_list_hits(oast_client, None, poll=True)
+        if hits or timeout_seconds <= 0.0:
+            return hits
+        poll_interval = 0.25 if str(getattr(oast_client, "mode", "") or "") == "external" else 0.05
+        deadline = time.monotonic() + timeout_seconds
+        while not hits:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            time.sleep(min(poll_interval, remaining))
+            hits = _call_oast_list_hits(oast_client, None, poll=True)
+        return hits
+
+    if callable(poll_fn):
+        result = poll_fn(token=None, timeout_seconds=timeout_seconds)
+        return list(result) if result is not None else []
+
+    raise TypeError("oast_client does not implement list_hits or poll")
+
+
+def _normalize_oast_hit(
+    hit: object,
+    *,
+    action_id: str,
+    observation_id: str,
+    auth_epoch: int,
+    session_mode: str,
+) -> dict[str, object]:
+    if isinstance(hit, Mapping):
+        raw: Mapping[str, object] = hit
+    elif callable(getattr(hit, "to_json", None)):
+        converted = hit.to_json()  # type: ignore[union-attr]
+        raw = converted if isinstance(converted, Mapping) else {}
+    else:
+        raw = {
+            "token": getattr(hit, "token", ""),
+            "label": getattr(hit, "label", ""),
+            "protocol": getattr(hit, "protocol", "http"),
+            "method": getattr(hit, "method", "GET"),
+            "path": getattr(hit, "path", "/"),
+            "query": getattr(hit, "query", ""),
+            "remote_address": getattr(hit, "remote_address", "") or getattr(hit, "remote_addr", ""),
+            "headers": getattr(hit, "headers", {}),
+            "body_snippet": getattr(hit, "body_snippet", ""),
+            "body_truncated": getattr(hit, "body_truncated", False),
+            "received_at": getattr(hit, "received_at", ""),
+            "source": getattr(hit, "source", ""),
+            "hit_id": getattr(hit, "hit_id", ""),
+        }
+
+    raw_headers = raw.get("headers")
+    headers_dict = dict(raw_headers) if isinstance(raw_headers, Mapping) else {}
+    raw_body = str(raw.get("body_snippet") or "")
+    body_truncated = bool(raw.get("body_truncated", False)) or len(raw_body) > _MAX_OAST_HIT_BODY_CHARS
+    safe_body = redact_sensitive(raw_body[:_MAX_OAST_HIT_BODY_CHARS])
+    safe_query = redact_sensitive(str(raw.get("query") or "")[:1_024])
+    remote_address = str(raw.get("remote_address") or raw.get("remote_addr") or "").strip()[:128]
+    event: dict[str, object] = {
+        "action_id": action_id,
+        "observation_id": observation_id,
+        "token": str(raw.get("token") or "").strip(),
+        "label": redact_sensitive(str(raw.get("label") or "").strip()[:64]),
+        "protocol": str(raw.get("protocol") or "http").strip().lower() or "http",
+        "method": str(raw.get("method") or "GET").strip().upper() or "GET",
+        "path": redact_sensitive(str(raw.get("path") or "/")[:1_024]),
+        "query": safe_query,
+        "remote_address": remote_address,
+        "received_at": str(raw.get("received_at") or "").strip(),
+        "source": str(raw.get("source") or "").strip(),
+        "hit_id": str(raw.get("hit_id") or "").strip()[:128],
+        "headers": mask_headers(headers_dict),
+        "body_snippet": safe_body,
+        "body_truncated": body_truncated,
+        "auth_epoch": auth_epoch,
+    }
+    if session_mode:
+        event["session_mode"] = session_mode
+    return event
 
 
 def _block_authenticated_external_action(

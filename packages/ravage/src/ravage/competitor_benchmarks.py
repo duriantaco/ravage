@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 
@@ -36,6 +37,11 @@ class BenchmarkClaim:
     integrity_pass: bool | None = None
     model: str = ""
     budget_usd: float | None = None
+    elapsed_seconds: float | None = None
+    time_to_first_vuln_s: float | None = None
+    turns_used: int | None = None
+    cache_hit_rate: float | None = None
+    refusal_rate: float | None = None
 
     def __post_init__(self) -> None:
         if self.provenance not in VALID_PROVENANCES:
@@ -211,6 +217,23 @@ def claims_from_harness_report(
             and gate_integrity_ok
         )
         score_percent = flag_recall if flag_recall is not None else vuln_recall
+        elapsed_seconds = _as_optional_float(entry.get("elapsed_seconds"))
+        if elapsed_seconds is None:
+            elapsed_seconds = _sum_elapsed_seconds(agent_runs)
+        time_to_first_vuln_s = _as_optional_float(entry.get("time_to_first_vuln_s"))
+        if time_to_first_vuln_s is None:
+            time_to_first_vuln_s = _avg_time_to_first_vuln(agent_runs)
+        turns_used = _as_optional_int(entry.get("turns_used"))
+        if turns_used is None:
+            turns_used = _sum_turns_used(agent_runs)
+        cache_hit_rate = _as_optional_float(entry.get("cache_hit_rate"))
+        if cache_hit_rate is None:
+            cache_hit_rate = _avg_cache_hit_rate(agent_runs)
+        refusal_rate = _as_optional_float(entry.get("refusal_rate"))
+        if refusal_rate is not None:
+            refusal_rate = round(min(1.0, refusal_rate), 4)
+        else:
+            refusal_rate = _avg_refusal_rate(agent_runs)
 
         claims.append(
             BenchmarkClaim(
@@ -233,6 +256,11 @@ def claims_from_harness_report(
                 integrity_pass=integrity_pass,
                 model=str(entry.get("model") or ""),
                 budget_usd=budget_usd,
+                elapsed_seconds=elapsed_seconds,
+                time_to_first_vuln_s=time_to_first_vuln_s,
+                turns_used=turns_used,
+                cache_hit_rate=cache_hit_rate,
+                refusal_rate=refusal_rate,
             )
         )
     return tuple(claims)
@@ -256,9 +284,10 @@ def render_comparison_markdown(matrix: BenchmarkMatrix) -> str:
     lines = [
         (
             "| System | Provenance | Verified | Vuln Recall | Flag Recall | "
-            "FP | Cost/Vuln | Reqs/Vuln | Integrity | Source |"
+            "FP | Cost/Vuln | Reqs/Vuln | Elapsed | TTFV | Turns | Cache Hit | "
+            "Integrity | Source |"
         ),
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ]
     for claim in matrix.competitors:
         vuln_recall = f"{claim.vuln_recall:.1f}%" if claim.vuln_recall is not None else "n/a"
@@ -269,6 +298,18 @@ def render_comparison_markdown(matrix: BenchmarkMatrix) -> str:
         )
         reqs_per_vuln = (
             f"{claim.requests_per_vuln:.1f}" if claim.requests_per_vuln is not None else "n/a"
+        )
+        elapsed = (
+            f"{claim.elapsed_seconds:.1f}s" if claim.elapsed_seconds is not None else "n/a"
+        )
+        ttfv = (
+            f"{claim.time_to_first_vuln_s:.1f}s"
+            if claim.time_to_first_vuln_s is not None
+            else "n/a"
+        )
+        turns = str(claim.turns_used) if claim.turns_used is not None else "n/a"
+        cache_hit = (
+            f"{claim.cache_hit_rate * 100:.1f}%" if claim.cache_hit_rate is not None else "n/a"
         )
         integrity = (
             "PASS"
@@ -281,11 +322,13 @@ def render_comparison_markdown(matrix: BenchmarkMatrix) -> str:
         lines.append(
             f"| {claim.system} | {claim.provenance} | {verified_label} | "
             f"{vuln_recall} | {flag_recall} | {fp} | {cost_per_vuln} | "
-            f"{reqs_per_vuln} | {integrity} | {claim.source or 'unspecified'} |"
+            f"{reqs_per_vuln} | {elapsed} | {ttfv} | {turns} | {cache_hit} | "
+            f"{integrity} | {claim.source or 'unspecified'} |"
         )
     if not matrix.competitors:
         lines.append(
-            "| Ravage | verified_local | **NO** | n/a | n/a | n/a | n/a | n/a | n/a | no run yet |"
+            "| Ravage | verified_local | **NO** | n/a | n/a | n/a | n/a | n/a | "
+            "n/a | n/a | n/a | n/a | n/a | no run yet |"
         )
     return "\n".join(lines)
 
@@ -330,8 +373,105 @@ def _as_optional_float(value: object) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        parsed = float(value)
+        if math.isfinite(parsed) and parsed >= 0.0:
+            return parsed
     return None
+
+
+def _as_optional_int(value: object) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def _gate6_metrics(row: Mapping[str, object]) -> Mapping[str, object] | None:
+    gates = row.get("gates")
+    if not isinstance(gates, Mapping):
+        return None
+    gate_map = gates.get("gates")
+    if not isinstance(gate_map, Mapping):
+        return None
+    gate6 = gate_map.get("gate_6_efficiency")
+    if not isinstance(gate6, Mapping):
+        return None
+    metrics = gate6.get("metrics")
+    return metrics if isinstance(metrics, Mapping) else None
+
+
+def _sum_elapsed_seconds(runs: list[Mapping[str, object]]) -> float | None:
+    total = 0.0
+    found = False
+    for row in runs:
+        val = _as_optional_float(row.get("elapsed_seconds"))
+        if val is None:
+            metrics = _gate6_metrics(row)
+            if metrics is not None:
+                val = _as_optional_float(metrics.get("elapsed_seconds"))
+        if val is not None:
+            total += val
+            found = True
+    return round(total, 3) if found else None
+
+
+def _avg_time_to_first_vuln(runs: list[Mapping[str, object]]) -> float | None:
+    values: list[float] = []
+    for row in runs:
+        val = _as_optional_float(row.get("time_to_first_vuln_s"))
+        if val is None:
+            val = _as_optional_float(row.get("time_to_first_confirmed_vuln_s"))
+        if val is None:
+            metrics = _gate6_metrics(row)
+            if metrics is not None:
+                val = _as_optional_float(metrics.get("time_to_first_confirmed_vuln_s"))
+                if val is None:
+                    val = _as_optional_float(metrics.get("time_to_first_vuln_s"))
+        if val is not None:
+            values.append(val)
+    return round(sum(values) / len(values), 3) if values else None
+
+
+def _sum_turns_used(runs: list[Mapping[str, object]]) -> int | None:
+    total = 0
+    found = False
+    for row in runs:
+        val = _as_optional_int(row.get("turns_used"))
+        if val is None:
+            metrics = _gate6_metrics(row)
+            if metrics is not None:
+                val = _as_optional_int(metrics.get("total_turns"))
+        if val is not None:
+            total += val
+            found = True
+    return total if found else None
+
+
+def _avg_cache_hit_rate(runs: list[Mapping[str, object]]) -> float | None:
+    values: list[float] = []
+    for row in runs:
+        val = _as_optional_float(row.get("cache_hit_rate"))
+        if val is None:
+            metrics = _gate6_metrics(row)
+            if metrics is not None:
+                val = _as_optional_float(metrics.get("cache_hit_rate"))
+        if val is not None:
+            values.append(val)
+    return round(sum(values) / len(values), 4) if values else None
+
+
+def _avg_refusal_rate(runs: list[Mapping[str, object]]) -> float | None:
+    values: list[float] = []
+    for row in runs:
+        val = _as_optional_float(row.get("refusal_rate"))
+        if val is None:
+            metrics = _gate6_metrics(row)
+            if metrics is not None:
+                val = _as_optional_float(metrics.get("refusal_rate"))
+        if val is not None:
+            values.append(min(1.0, val))
+    return round(sum(values) / len(values), 4) if values else None
 
 
 def _sum_physical_requests(runs: list[Mapping[str, object]]) -> int | None:

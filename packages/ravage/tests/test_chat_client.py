@@ -255,7 +255,7 @@ def test_native_anthropic_client_rejects_unexpected_model_for_pricing() -> None:
     assert reply.cost_usd == 0.0
 
 
-def test_native_anthropic_client_rejects_unpriced_cache_creation() -> None:
+def test_native_anthropic_client_accounts_for_ephemeral_cache_creation() -> None:
     route = replace(
         _route(
             input_cost_per_1m_tokens=1.0,
@@ -271,6 +271,29 @@ def test_native_anthropic_client_rejects_unpriced_cache_creation() -> None:
 
     reply = client.chat([{"role": "user", "content": "return json"}])
 
+    assert reply.cache_creation_input_tokens == 10
+    assert reply.cost_known is True
+    assert reply.cost_usd == pytest.approx(0.0007025)
+
+
+def test_native_anthropic_client_rejects_unpriced_cache_creation() -> None:
+    route = replace(
+        _route(
+            input_cost_per_1m_tokens=1.0,
+            cached_input_cost_per_1m_tokens=0.1,
+            output_cost_per_1m_tokens=5.0,
+        ),
+        provider="anthropic",
+        model="claude-custom-unlisted",
+        base_url="https://api.anthropic.com",
+    )
+    client = _CapturingAnthropicChatClient(route)
+    client.response_model = "claude-custom-unlisted"
+    client.cache_creation_input_tokens = 10
+
+    reply = client.chat([{"role": "user", "content": "return json"}])
+
+    assert reply.cache_creation_input_tokens == 10
     assert reply.cost_known is False
     assert reply.cost_usd == 0.0
 

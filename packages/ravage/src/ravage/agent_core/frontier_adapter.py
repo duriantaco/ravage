@@ -259,6 +259,9 @@ def run_frontier_route(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 "response_id": reply.response_id,
                 "system_fingerprint": reply.system_fingerprint,
                 "service_tier": reply.service_tier,
+                "refused": bool(getattr(reply, "refused", False)),
+                "refusal_reason": getattr(reply, "refusal_reason", None),
+                "route_failovers": int(getattr(reply, "route_failovers", 0) or 0),
             }
             if session_mode:
                 reply_payload["session_mode"] = session_mode
