@@ -88,6 +88,77 @@ _IMPERVA_CONTEXT_BODY_MARKERS = (
 )
 
 
+def _matches_cloudflare_waf(
+    lowered_headers: Mapping[str, str],
+    server: str,
+    snippet: str,
+) -> bool:
+    return bool(
+        lowered_headers.get("cf-mitigated")
+        or any(marker in snippet for marker in _CLOUDFLARE_STRONG_BODY_MARKERS)
+        or (
+            ("cloudflare" in server or "cf-ray" in lowered_headers)
+            and any(marker in snippet for marker in _CLOUDFLARE_CONTEXT_BODY_MARKERS)
+        )
+    )
+
+
+def _matches_aws_waf(
+    lowered_headers: Mapping[str, str],
+    server: str,
+    snippet: str,
+) -> bool:
+    return bool(
+        lowered_headers.get("x-amzn-waf-action")
+        or any(marker in snippet for marker in _AWS_WAF_STRONG_BODY_MARKERS)
+        or (
+            ("x-amzn-errortype" in lowered_headers or "cloudfront" in server or "awselb" in server)
+            and any(marker in snippet for marker in _AWS_WAF_CONTEXT_BODY_MARKERS)
+        )
+    )
+
+
+def _matches_akamai_waf(
+    lowered_headers: Mapping[str, str],
+    server: str,
+    snippet: str,
+) -> bool:
+    return bool(
+        any(marker in snippet for marker in _AKAMAI_STRONG_BODY_MARKERS)
+        or (
+            (
+                "akamai" in server
+                or "akamai-grn" in lowered_headers
+                or any(name.startswith("x-akamai") for name in lowered_headers)
+            )
+            and any(marker in snippet for marker in _AKAMAI_CONTEXT_BODY_MARKERS)
+        )
+    )
+
+
+def _matches_imperva_waf(
+    lowered_headers: Mapping[str, str],
+    _server: str,
+    snippet: str,
+) -> bool:
+    x_cdn = lowered_headers.get("x-cdn", "")
+    return bool(
+        any(marker in snippet for marker in _IMPERVA_STRONG_BODY_MARKERS)
+        or (
+            ("x-iinfo" in lowered_headers or "imperva" in x_cdn or "incapsula" in x_cdn)
+            and any(marker in snippet for marker in _IMPERVA_CONTEXT_BODY_MARKERS)
+        )
+    )
+
+
+_WAF_CHALLENGE_MATCHERS: tuple[tuple[str, Callable[[Mapping[str, str], str, str], bool]], ...] = (
+    ("cloudflare", _matches_cloudflare_waf),
+    ("aws_waf", _matches_aws_waf),
+    ("akamai", _matches_akamai_waf),
+    ("imperva", _matches_imperva_waf),
+)
+
+
 def detect_waf_challenge(
     status: int | None,
     headers: Mapping[str, str],
@@ -96,52 +167,18 @@ def detect_waf_challenge(
     """Detect WAF/CDN block or challenge interstitials on 403/406 responses."""
     if status not in _WAF_CHALLENGE_STATUSES:
         return None
-    lowered_headers = {str(name).strip().casefold(): str(value).strip().casefold() for name, value in headers.items()}
+    lowered_headers = {
+        str(name).strip().casefold(): str(value).strip().casefold()
+        for name, value in headers.items()
+    }
     server = lowered_headers.get("server", "")
     snippet = (body or "")[:8192].casefold()
-
-    # Cloudflare
-    if lowered_headers.get("cf-mitigated"):
-        return "cloudflare"
-    if any(marker in snippet for marker in _CLOUDFLARE_STRONG_BODY_MARKERS):
-        return "cloudflare"
-    if ("cloudflare" in server or "cf-ray" in lowered_headers) and any(
-        marker in snippet for marker in _CLOUDFLARE_CONTEXT_BODY_MARKERS
-    ):
-        return "cloudflare"
-
-    # AWS WAF / CloudFront WAF
-    if lowered_headers.get("x-amzn-waf-action"):
-        return "aws_waf"
-    if any(marker in snippet for marker in _AWS_WAF_STRONG_BODY_MARKERS):
-        return "aws_waf"
-    if (
-        "x-amzn-errortype" in lowered_headers
-        or "cloudfront" in server
-        or "awselb" in server
-    ) and any(marker in snippet for marker in _AWS_WAF_CONTEXT_BODY_MARKERS):
-        return "aws_waf"
-
-    # Akamai
-    if any(marker in snippet for marker in _AKAMAI_STRONG_BODY_MARKERS):
-        return "akamai"
-    if (
-        "akamai" in server
-        or "akamai-grn" in lowered_headers
-        or any(name.startswith("x-akamai") for name in lowered_headers)
-    ) and any(marker in snippet for marker in _AKAMAI_CONTEXT_BODY_MARKERS):
-        return "akamai"
-
-    # Imperva / Incapsula
-    if any(marker in snippet for marker in _IMPERVA_STRONG_BODY_MARKERS):
-        return "imperva"
-    x_cdn = lowered_headers.get("x-cdn", "")
-    if (
-        "x-iinfo" in lowered_headers or "imperva" in x_cdn or "incapsula" in x_cdn
-    ) and any(marker in snippet for marker in _IMPERVA_CONTEXT_BODY_MARKERS):
-        return "imperva"
-
+    for vendor, matcher in _WAF_CHALLENGE_MATCHERS:
+        if matcher(lowered_headers, server, snippet):
+            return vendor
     return None
+
+
 _REQUEST_VALUE_PROFILES = frozenset({"testfire-login-demo"})
 _TESTFIRE_SAFE_QUERY_VALUES = {"mode": frozenset({"demo"})}
 _TESTFIRE_SAFE_FORM_VALUES = {
@@ -487,6 +524,33 @@ class RequestIntent:
         if self.identity_generation is not None:
             _non_negative_int(self.identity_generation, "identity_generation")
 
+    def _login_body_field_names(self) -> set[str] | None:
+        if self.body is None:
+            return None
+        content_type = next(
+            (
+                str(value).split(";", 1)[0].strip().casefold()
+                for name, value in self.headers.items()
+                if str(name).casefold() == "content-type"
+            ),
+            "",
+        )
+        if content_type == "application/json":
+            try:
+                decoded_json = json.loads(self.body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return None
+            if not isinstance(decoded_json, dict) or len(decoded_json) > 128:
+                return None
+            return {str(name).casefold().replace("_", "-") for name in decoded_json}
+        try:
+            fields = parse_qsl(
+                self.body.decode("utf-8"), keep_blank_values=True, max_num_fields=128
+            )
+        except (UnicodeDecodeError, ValueError):
+            return None
+        return {name.casefold().replace("_", "-") for name, _ in fields}
+
     def non_destructive_restriction(self) -> str:
         """Apply the engagement's safe-method rule to the actual wire intent."""
         if self.method == "POST":
@@ -513,30 +577,10 @@ class RequestIntent:
         }
         names = {str(name).strip().casefold().replace("_", "-") for name in self.headers}
         if configured_login and self.body:
-            content_type = next(
-                (
-                    str(value).split(";", 1)[0].strip().casefold()
-                    for name, value in self.headers.items()
-                    if str(name).casefold() == "content-type"
-                ),
-                "",
-            )
-            if content_type == "application/json":
-                try:
-                    decoded_json = json.loads(self.body.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    return "no_destructive_actions could not verify login fields"
-                if not isinstance(decoded_json, dict) or len(decoded_json) > 128:
-                    return "no_destructive_actions could not verify login fields"
-                names.update(str(name).casefold().replace("_", "-") for name in decoded_json)
-            else:
-                try:
-                    fields = parse_qsl(
-                        self.body.decode("utf-8"), keep_blank_values=True, max_num_fields=128
-                    )
-                except (UnicodeDecodeError, ValueError):
-                    return "no_destructive_actions could not verify login fields"
-                names.update(name.casefold().replace("_", "-") for name, _ in fields)
+            body_names = self._login_body_field_names()
+            if body_names is None:
+                return "no_destructive_actions could not verify login fields"
+            names.update(body_names)
         if names.intersection(override_names):
             return "no_destructive_actions prohibits HTTP method overrides"
         return ""

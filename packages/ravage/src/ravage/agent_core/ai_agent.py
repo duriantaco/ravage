@@ -28,7 +28,6 @@ from ravage.agent_core.action_parser import (
     VALID_ACTIONS,
     parse_action,
     parse_action_replies,
-    parse_action_reply,
 )
 from ravage.agent_core.action_planner import planner_directives, ranked_strategy_cards, select_phase
 from ravage.agent_core.agent_methodology import methodology_context
@@ -122,20 +121,20 @@ from ravage.agent_knowledge.selector import (
 )
 from ravage.dry_run import RouteParam, RouteProbe
 from ravage.model_core.client import (
-    MODEL_TIMEOUT_PADDING_SECONDS,
+    MODEL_TIMEOUT_PADDING_SECONDS as MODEL_TIMEOUT_PADDING_SECONDS,
     ChatClient,
     ChatMessage,
     ModelClient,
     ModelRefusalError,
     ModelReply,
-    ModelResponse,
+    ModelResponse as ModelResponse,
     ModelRouter,
-    ProviderChatClient,
+    ProviderChatClient as ProviderChatClient,
     RouteFailoverRecord,
-    ToolCall,
+    ToolCall as ToolCall,
     callable_accepts_kwarg,
     client_supports_native_tools,
-    route_has_paid_transport_risk,
+    route_has_paid_transport_risk as route_has_paid_transport_risk,
     strip_think_blocks,
 )
 from ravage.model_core.providers import (

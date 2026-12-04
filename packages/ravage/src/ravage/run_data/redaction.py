@@ -80,6 +80,9 @@ def _mask_cookie(match: re.Match[str]) -> str:
 
 def _mask_credential(match: re.Match[str]) -> str:
     label = match["assignment"] or match["authorization"]
+    raw_value = match.group(0)[len(label) :].strip("\"'")
+    if raw_value and set(raw_value) == {"•"}:
+        return match.group(0)
     return f"{label}{match['quote'] or ''}<SECRET_REDACTED>{match['end'] or ''}"
 
 

@@ -898,12 +898,12 @@ def test_memory_add_item_redacts_all_persisted_fields_and_htb_ctf_flags(tmp_path
                     "route_names": ["/admin"],
                     "note": f"HTB{{fp_secret}} {jwt_token}",
                 },
-                preconditions=[f"Observed Authorization: Bearer abcdefghijklmnop1234 and HTB{{pre_secret}}"],
+                preconditions=["Observed Authorization: Bearer abcdefghijklmnop1234 and HTB{pre_secret}"],
                 recommended_actions=["Replay safely"],
                 negative_actions=["Never leak CTF{neg_secret}"],
-                evidence_requirements=[f"session=abcdef1234567890 flag{{ev_secret}}"],
+                evidence_requirements=["session=abcdef1234567890 flag{ev_secret}"],
                 retrieval_text="HTB{ret_secret} CTF{ret_secret_2}",
-                replay_command=f"curl -H 'Authorization: Bearer supersecretvalue12345' http://127.0.0.1/?f=CTF{{cmd_secret}}",
+                replay_command="curl -H 'Authorization: Bearer supersecretvalue12345' http://127.0.0.1/?f=CTF{cmd_secret}",
                 confidence=0.8,
             )
         )

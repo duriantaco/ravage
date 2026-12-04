@@ -20,7 +20,6 @@ from ravage.hosting_layer import HOSTING_LAYER_EVENT_KIND, run_configured_hostin
 from ravage.outcome_evidence import load_run_outcome, load_validated_captured_flags
 from ravage.report_io import atomic_write_private_report
 from ravage.report_sarif import (
-    VULNERABILITY_METADATA,
     VulnerabilityMetadata,
     build_source_location_index,
     calculate_cvss_v3_base_score,
@@ -93,6 +92,8 @@ FAIL_ON_SEVERITY_ALIASES = {
     "informational": "Informational",
 }
 _SOURCE_CANDIDATE_ID_RE = re.compile(r"^src-[0-9a-f]{24}$")
+_MIN_TIMESTAMPS_FOR_ELAPSED = 2
+_MAX_CVSS_SCORE = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,10 +108,10 @@ class FailOnGateResult:
 
 
 def normalize_fail_on_severity(value: str) -> str:
-    """Normalize a --fail-on severity token or raise ValueError."""
+    """Normalize a --fail-on severity token or raise ValueError/TypeError."""
     if not isinstance(value, str):
         msg = f"unsupported --fail-on severity: {value!r}"
-        raise ValueError(msg)
+        raise TypeError(msg)
     cleaned = value.strip().casefold()
     canonical = FAIL_ON_SEVERITY_ALIASES.get(cleaned)
     if canonical is None:
@@ -551,6 +552,67 @@ def _load_pro_report_module() -> object | None:
         raise
 
 
+def _attach_finding_source_locations(
+    findings: list[dict[str, Any]],
+    *,
+    source_root: Path | None,
+    workspace_dir: Path,
+) -> None:
+    source_map_artifact = workspace_dir / "artifacts" / "source-map.json"
+    if not findings or (source_root is None and not source_map_artifact.is_file()):
+        return
+    location_index = build_source_location_index(
+        source_root=source_root,
+        workspace_dir=workspace_dir,
+    )
+    for finding in findings:
+        if source_root is None and not (
+            finding.get("source_candidate_ids") or finding.get("source_location")
+        ):
+            continue
+        resolved_loc = location_index.resolve(finding)
+        if resolved_loc is not None:
+            finding["source_location"] = resolved_loc.to_json()
+        elif source_root is not None:
+            finding.pop("source_location", None)
+
+
+def _apply_untracked_hosting_checks(
+    traffic_accounting: dict[str, Any],
+    scan_coverage: dict[str, Any],
+    events: list[dict[str, Any]],
+) -> None:
+    if traffic_accounting.get("status") == "exact":
+        # Older runs collected hosting checks after the final ledger snapshot.
+        # Events may be mirrored in multiple evidence streams.
+        known_hosting_checks = max(
+            (
+                len(_list(_dict(event.get("payload")).get("checks")))
+                for event in events
+                if event.get("kind") == HOSTING_LAYER_EVENT_KIND
+            ),
+            default=0,
+        )
+        if known_hosting_checks:
+            traffic_accounting.update(
+                status="lower_bound",
+                unmetered_action_count=known_hosting_checks,
+                untracked_hosting_checks=True,
+            )
+    if traffic_accounting.get("untracked_hosting_checks") and scan_coverage["status"] in {
+        "complete",
+        "partial",
+    }:
+        scan_coverage["status"] = "partial"
+        scan_coverage["limitations"] = _dedupe_strings(
+            [*scan_coverage["limitations"], "untracked_hosting_checks"]
+        )
+        scan_traffic = scan_coverage.setdefault("traffic", {})
+        if scan_traffic.get("accounting_status") != "unavailable":
+            scan_traffic["accounting_status"] = "lower_bound"
+        scan_traffic["unmetered_action_count"] = traffic_accounting["unmetered_action_count"]
+
+
 def build_pentest_report(  # noqa: PLR0913
     *,
     brief_path: Path,
@@ -599,22 +661,11 @@ def build_pentest_report(  # noqa: PLR0913
         item for item in event_findings if item["finding_id"] not in audit_source.finding_ids
     )
     findings = _dedupe_findings(findings)
-    source_map_artifact = workspace_dir / "artifacts" / "source-map.json"
-    if findings and (source_root is not None or source_map_artifact.is_file()):
-        location_index = build_source_location_index(
-            source_root=source_root,
-            workspace_dir=workspace_dir,
-        )
-        for finding in findings:
-            if source_root is None and not (
-                finding.get("source_candidate_ids") or finding.get("source_location")
-            ):
-                continue
-            resolved_loc = location_index.resolve(finding)
-            if resolved_loc is not None:
-                finding["source_location"] = resolved_loc.to_json()
-            elif source_root is not None:
-                finding.pop("source_location", None)
+    _attach_finding_source_locations(
+        findings,
+        source_root=source_root,
+        workspace_dir=workspace_dir,
+    )
     outcome = load_run_outcome(
         db_path=audit_db_path,
         workspace_path=workspace_dir,
@@ -657,39 +708,11 @@ def build_pentest_report(  # noqa: PLR0913
         target_url=target,
         scope=brief.scope,
     )
-    if traffic_accounting.get("status") == "exact":
-        # Older runs collected hosting checks after the final ledger snapshot.
-        # Events may be mirrored in multiple evidence streams.
-        known_hosting_checks = max(
-            (
-                len(_list(_dict(event.get("payload")).get("checks")))
-                for event in events
-                if event.get("kind") == HOSTING_LAYER_EVENT_KIND
-            ),
-            default=0,
-        )
-        if known_hosting_checks:
-            traffic_accounting.update(
-                status="lower_bound",
-                unmetered_action_count=known_hosting_checks,
-                untracked_hosting_checks=True,
-            )
     scan_events = _latest_lifecycle_events(
         lifecycle_streams, {"scan_completed", "scan_started", "scan_failed", "scan_cancelled"}
     )
     scan_coverage = _scan_coverage_summary(workspace_dir, scan_events=scan_events)
-    if traffic_accounting.get("untracked_hosting_checks") and scan_coverage["status"] in {
-        "complete",
-        "partial",
-    }:
-        scan_coverage["status"] = "partial"
-        scan_coverage["limitations"] = _dedupe_strings(
-            [*scan_coverage["limitations"], "untracked_hosting_checks"]
-        )
-        scan_traffic = scan_coverage.setdefault("traffic", {})
-        if scan_traffic.get("accounting_status") != "unavailable":
-            scan_traffic["accounting_status"] = "lower_bound"
-        scan_traffic["unmetered_action_count"] = traffic_accounting["unmetered_action_count"]
+    _apply_untracked_hosting_checks(traffic_accounting, scan_coverage, events)
     coverage_limited = scan_coverage["status"] in {"partial", "unavailable"}
     overall_risk = _overall_risk(
         findings=findings,
@@ -960,138 +983,185 @@ def _non_negative_int(value: object) -> int | None:
     return None
 
 
+_ROUTE_FINISHED_KINDS = frozenset(
+    {
+        "frontier_route_finished",
+        "autonomous_graph_finished",
+        "remote_autonomous_graph_finished",
+    }
+)
+
+
+@dataclass(slots=True)
+class _TelemetryAccumulator:
+    seen_reply_keys: set[str] = field(default_factory=set)
+    reply_cost_sum: float = 0.0
+    replies_count: int = 0
+    replies_with_cost: int = 0
+    replies_missing_or_unknown: int = 0
+    seen_request_keys: set[str] = field(default_factory=set)
+    request_started_count: int = 0
+    latest_agent_finished: dict[str, Any] | None = None
+    latest_route_costs: dict[str, float] = field(default_factory=dict)
+    explicit_elapsed: float | None = None
+    max_observed_turn: int = 0
+
+
+def _telemetry_dedupe_key(event: dict[str, Any], payload: dict[str, Any]) -> str:
+    return str(payload.get("model_request_id") or event.get("event_id") or "").strip()
+
+
+def _record_model_reply_telemetry(
+    acc: _TelemetryAccumulator,
+    event: dict[str, Any],
+    payload: dict[str, Any],
+) -> bool:
+    dedupe_key = _telemetry_dedupe_key(event, payload)
+    if dedupe_key:
+        if dedupe_key in acc.seen_reply_keys:
+            return False
+        acc.seen_reply_keys.add(dedupe_key)
+    acc.replies_count += 1
+    cost_val = _non_negative_float(payload.get("cost_usd"))
+    cost_known = payload.get("cost_known")
+    if cost_val is not None:
+        acc.reply_cost_sum += cost_val
+        acc.replies_with_cost += 1
+    if cost_val is None or cost_known is False:
+        acc.replies_missing_or_unknown += 1
+    return True
+
+
+def _record_model_request_telemetry(
+    acc: _TelemetryAccumulator,
+    event: dict[str, Any],
+    payload: dict[str, Any],
+) -> bool:
+    dedupe_key = _telemetry_dedupe_key(event, payload)
+    if dedupe_key:
+        if dedupe_key in acc.seen_request_keys:
+            return False
+        acc.seen_request_keys.add(dedupe_key)
+    acc.request_started_count += 1
+    return True
+
+
+def _record_route_cost_telemetry(
+    acc: _TelemetryAccumulator,
+    kind: str,
+    payload: dict[str, Any],
+) -> None:
+    raw_cost = (
+        payload.get("route_cost_usd")
+        if payload.get("route_cost_usd") is not None
+        else payload.get("cost_usd")
+    )
+    route_cost = _non_negative_float(raw_cost)
+    if route_cost is not None:
+        acc.latest_route_costs[kind] = route_cost
+
+
+def _update_telemetry_progress(
+    acc: _TelemetryAccumulator,
+    kind: str,
+    payload: dict[str, Any],
+) -> None:
+    if kind in _RUN_TERMINAL_KINDS:
+        elapsed_val = _non_negative_float(payload.get("elapsed_seconds"))
+        if elapsed_val is not None:
+            acc.explicit_elapsed = round(elapsed_val, 3)
+    if kind in _TURN_EVENT_KINDS:
+        turn_val = _non_negative_int(payload.get("turn"))
+        if turn_val is not None and turn_val > acc.max_observed_turn:
+            acc.max_observed_turn = turn_val
+
+
+def _record_run_telemetry_event(
+    acc: _TelemetryAccumulator,
+    event: dict[str, Any],
+) -> None:
+    kind = str(event.get("kind") or "")
+    payload = _dict(event.get("payload"))
+    if kind in _MODEL_REPLY_KINDS:
+        if not _record_model_reply_telemetry(acc, event, payload):
+            return
+    elif kind == "model_request_started":
+        if not _record_model_request_telemetry(acc, event, payload):
+            return
+    elif kind == "agent_finished":
+        acc.latest_agent_finished = payload
+    elif kind in _ROUTE_FINISHED_KINDS:
+        _record_route_cost_telemetry(acc, kind, payload)
+    _update_telemetry_progress(acc, kind, payload)
+
+
+def _resolve_telemetry_cost(acc: _TelemetryAccumulator) -> float | None:
+    finished_cost = (
+        _non_negative_float(acc.latest_agent_finished.get("cost_usd"))
+        if acc.latest_agent_finished is not None
+        else None
+    )
+    route_has_cost = bool(acc.latest_route_costs)
+    route_cost_total = sum(acc.latest_route_costs.values())
+    if finished_cost is not None:
+        combined_finished = finished_cost + (route_cost_total if route_has_cost else 0.0)
+        if acc.replies_with_cost > 0 and (
+            (combined_finished == 0.0 and acc.reply_cost_sum > 0.0)
+            or acc.reply_cost_sum > combined_finished + 1e-5
+        ):
+            return round(acc.reply_cost_sum, 6)
+        return round(combined_finished, 6)
+    if acc.replies_with_cost > 0:
+        return round(acc.reply_cost_sum, 6)
+    if route_has_cost:
+        return round(route_cost_total, 6)
+    return None
+
+
+def _resolve_telemetry_cost_complete(acc: _TelemetryAccumulator) -> bool:
+    finished_complete = (
+        acc.latest_agent_finished.get("cost_accounting_complete")
+        if acc.latest_agent_finished is not None
+        else None
+    )
+    if isinstance(finished_complete, bool):
+        return finished_complete and acc.replies_missing_or_unknown == 0
+    if acc.replies_count > 0:
+        return acc.replies_missing_or_unknown == 0 and (
+            acc.request_started_count == 0 or acc.replies_count >= acc.request_started_count
+        )
+    return False
+
+
+def _resolve_telemetry_turns(acc: _TelemetryAccumulator) -> int:
+    finished_turns = (
+        _non_negative_int(acc.latest_agent_finished.get("turns"))
+        if acc.latest_agent_finished is not None
+        else None
+    )
+    if finished_turns is not None:
+        return finished_turns
+    if acc.max_observed_turn > 0:
+        return acc.max_observed_turn
+    return acc.replies_count
+
+
 def _run_telemetry_summary(
     events: list[dict[str, Any]],
     *,
     lifecycle_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     all_events = [*events, *(lifecycle_events or [])]
-    seen_reply_keys: set[str] = set()
-    reply_cost_sum = 0.0
-    replies_count = 0
-    replies_with_cost = 0
-    replies_missing_or_unknown = 0
-    seen_request_keys: set[str] = set()
-    request_started_count = 0
-
-    latest_agent_finished: dict[str, Any] | None = None
-    latest_route_costs: dict[str, float] = {}
-    explicit_elapsed: float | None = None
-    max_observed_turn = 0
-
+    acc = _TelemetryAccumulator()
     for event in all_events:
-        kind = str(event.get("kind") or "")
-        payload = _dict(event.get("payload"))
-
-        if kind in _MODEL_REPLY_KINDS:
-            dedupe_key = str(
-                payload.get("model_request_id") or event.get("event_id") or ""
-            ).strip()
-            if dedupe_key:
-                if dedupe_key in seen_reply_keys:
-                    continue
-                seen_reply_keys.add(dedupe_key)
-            replies_count += 1
-            cost_val = _non_negative_float(payload.get("cost_usd"))
-            cost_known = payload.get("cost_known")
-            if cost_val is not None:
-                reply_cost_sum += cost_val
-                replies_with_cost += 1
-            if cost_val is None or cost_known is False:
-                replies_missing_or_unknown += 1
-        elif kind == "model_request_started":
-            dedupe_key = str(
-                payload.get("model_request_id") or event.get("event_id") or ""
-            ).strip()
-            if dedupe_key:
-                if dedupe_key in seen_request_keys:
-                    continue
-                seen_request_keys.add(dedupe_key)
-            request_started_count += 1
-        elif kind == "agent_finished":
-            latest_agent_finished = payload
-        elif kind in {
-            "frontier_route_finished",
-            "autonomous_graph_finished",
-            "remote_autonomous_graph_finished",
-        }:
-            route_cost = _non_negative_float(
-                payload.get("route_cost_usd")
-                if payload.get("route_cost_usd") is not None
-                else payload.get("cost_usd")
-            )
-            if route_cost is not None:
-                latest_route_costs[kind] = route_cost
-
-        if kind in _RUN_TERMINAL_KINDS:
-            elapsed_val = _non_negative_float(payload.get("elapsed_seconds"))
-            if elapsed_val is not None:
-                explicit_elapsed = round(elapsed_val, 3)
-
-        if kind in _TURN_EVENT_KINDS:
-            turn_val = _non_negative_int(payload.get("turn"))
-            if turn_val is not None and turn_val > max_observed_turn:
-                max_observed_turn = turn_val
-
-    finished_cost = (
-        _non_negative_float(latest_agent_finished.get("cost_usd"))
-        if latest_agent_finished is not None
-        else None
-    )
-    route_has_cost = bool(latest_route_costs)
-    route_cost_total = sum(latest_route_costs.values())
-
-    cost_usd: float | None
-    if finished_cost is not None:
-        combined_finished = finished_cost + (route_cost_total if route_has_cost else 0.0)
-        if replies_with_cost > 0 and (
-            (combined_finished == 0.0 and reply_cost_sum > 0.0)
-            or reply_cost_sum > combined_finished + 1e-5
-        ):
-            cost_usd = round(reply_cost_sum, 6)
-        else:
-            cost_usd = round(combined_finished, 6)
-    elif replies_with_cost > 0:
-        cost_usd = round(reply_cost_sum, 6)
-    elif route_has_cost:
-        cost_usd = round(route_cost_total, 6)
-    else:
-        cost_usd = None
-
-    finished_complete = (
-        latest_agent_finished.get("cost_accounting_complete")
-        if latest_agent_finished is not None
-        else None
-    )
-    if isinstance(finished_complete, bool):
-        cost_accounting_complete = finished_complete and replies_missing_or_unknown == 0
-    elif replies_count > 0:
-        cost_accounting_complete = replies_missing_or_unknown == 0 and (
-            request_started_count == 0 or replies_count >= request_started_count
-        )
-    else:
-        cost_accounting_complete = False
-
-    finished_turns = (
-        _non_negative_int(latest_agent_finished.get("turns"))
-        if latest_agent_finished is not None
-        else None
-    )
-    if finished_turns is not None:
-        turns = finished_turns
-    elif max_observed_turn > 0:
-        turns = max_observed_turn
-    else:
-        turns = replies_count
-
-    elapsed_seconds = explicit_elapsed
+        _record_run_telemetry_event(acc, event)
+    elapsed_seconds = acc.explicit_elapsed
     if elapsed_seconds is None:
         elapsed_seconds = _elapsed_seconds_from_events(all_events)
-
     return {
-        "cost_usd": cost_usd,
-        "cost_accounting_complete": cost_accounting_complete,
-        "turns": turns,
+        "cost_usd": _resolve_telemetry_cost(acc),
+        "cost_accounting_complete": _resolve_telemetry_cost_complete(acc),
+        "turns": _resolve_telemetry_turns(acc),
         "elapsed_seconds": elapsed_seconds,
     }
 
@@ -1114,7 +1184,7 @@ def _elapsed_seconds_from_events(events: list[dict[str, Any]]) -> float | None:
         delta = (max(terminal_times) - min(started_times)).total_seconds()
         if delta >= 0.0:
             return round(delta, 3)
-    if len(all_times) >= 2:
+    if len(all_times) >= _MIN_TIMESTAMPS_FOR_ELAPSED:
         delta = (max(all_times) - min(all_times)).total_seconds()
         if delta >= 0.0:
             return round(delta, 3)
@@ -2601,14 +2671,16 @@ def _finding_cvss(
     metadata: VulnerabilityMetadata | None,
 ) -> tuple[float | None, str]:
     raw_vector = raw.get("cvss_v3_vector")
-    supplied_vector = raw_vector.strip() if isinstance(raw_vector, str) and raw_vector.strip() else ""
+    supplied_vector = (
+        raw_vector.strip() if isinstance(raw_vector, str) and raw_vector.strip() else ""
+    )
     raw_score = raw.get("cvss_v3_score")
     supplied_score: float | None = None
     if (
         isinstance(raw_score, (int, float))
         and not isinstance(raw_score, bool)
         and math.isfinite(raw_score)
-        and 0.0 <= float(raw_score) <= 10.0
+        and 0.0 <= float(raw_score) <= _MAX_CVSS_SCORE
     ):
         supplied_score = round(float(raw_score), 1)
     if supplied_vector:
@@ -2849,20 +2921,32 @@ def _outcomes_by_action_id(events: list[dict[str, Any]]) -> dict[str, str]:
     return outcomes
 
 
-def _recon_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
-    payload: dict[str, Any] = {}
+def _deduped_recon_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     recon_events: list[dict[str, Any]] = []
     seen_recon_ids: set[str] = set()
     for event in events:
-        if event.get("kind") == "recon_completed":
-            event_id = str(event.get("event_id") or "").strip()
-            if event_id:
-                if event_id in seen_recon_ids:
-                    continue
-                seen_recon_ids.add(event_id)
-            event_payload = _dict(event.get("payload"))
-            payload = event_payload
-            recon_events.append(event_payload)
+        if event.get("kind") != "recon_completed":
+            continue
+        event_id = str(event.get("event_id") or "").strip()
+        if event_id:
+            if event_id in seen_recon_ids:
+                continue
+            seen_recon_ids.add(event_id)
+        recon_events.append(_dict(event.get("payload")))
+    return recon_events
+
+
+def _record_surface_status(status: object, status_counts: dict[str, int]) -> bool:
+    if not isinstance(status, int) or isinstance(status, bool):
+        return False
+    status_label = str(status)
+    status_counts[status_label] = status_counts.get(status_label, 0) + 1
+    return True
+
+
+def _recon_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
+    recon_events = _deduped_recon_events(events)
+    payload: dict[str, Any] = recon_events[-1] if recon_events else {}
     pages = [_dict(item) for item in _list(payload.get("pages")) if isinstance(item, dict)]
     forms = sum(len(_list(page.get("forms"))) for page in pages)
     recon_page_urls = {str(page.get("url") or "") for page in pages if str(page.get("url") or "")}
@@ -2894,19 +2978,12 @@ def _recon_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
             else len(recon_pages)
         )
         for page in recon_pages:
-            status = page.get("status")
-            if not isinstance(status, int) or isinstance(status, bool):
-                continue
-            surface_response_count += 1
-            status_label = str(status)
-            surface_status_counts[status_label] = surface_status_counts.get(status_label, 0) + 1
+            if _record_surface_status(page.get("status"), surface_status_counts):
+                surface_response_count += 1
     for request in surface_requests:
-        status = request.get("status")
-        if not isinstance(status, int) or isinstance(status, bool):
+        if not _record_surface_status(request.get("status"), surface_status_counts):
             continue
         surface_response_count += 1
-        status_label = str(status)
-        surface_status_counts[status_label] = surface_status_counts.get(status_label, 0) + 1
         url = str(request.get("final_url") or request.get("url") or "")
         if url and url not in recon_page_urls:
             additional_surface_urls.add(url)

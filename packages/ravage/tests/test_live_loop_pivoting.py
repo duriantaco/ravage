@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 import ravage.agent_core.ai_agent as ai_agent_module
 from ravage.agent_core.action_executor import ActionResult
 from ravage.agent_core.agent_state import AgentState

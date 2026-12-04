@@ -73,9 +73,20 @@ def _validated_health_ttl(value: object) -> float:
     return ttl
 
 
-def _location_signals_login_redirect(headers: Mapping[object, object]) -> bool:
+def _iter_header_items(headers: object) -> Iterable[tuple[str, str]]:
+    if isinstance(headers, Mapping):
+        for key, value in headers.items():
+            yield str(key), str(value)
+        return
+    if isinstance(headers, Iterable) and not isinstance(headers, (str, bytes)):
+        for item in headers:
+            if isinstance(item, tuple) and len(item) == 2:
+                yield str(item[0]), str(item[1])
+
+
+def _location_signals_login_redirect(headers: object) -> bool:
     location = next(
-        (str(v) for k, v in headers.items() if str(k).casefold() == "location"),
+        (value for key, value in _iter_header_items(headers) if key.casefold() == "location"),
         "",
     )
     if not location:
@@ -89,11 +100,11 @@ def response_signals_session_expiry(response: ProbeResponse) -> bool:
     status = getattr(response, "status", None)
     if status == _UNAUTHORIZED_STATUS:
         return True
-    headers = getattr(response, "headers", None) or {}
+    headers = getattr(response, "headers", None) or ()
     if status == _FORBIDDEN_STATUS:
         if any(
-            str(k).casefold() == "www-authenticate" and str(v).strip()
-            for k, v in headers.items()
+            key.casefold() == "www-authenticate" and value.strip()
+            for key, value in _iter_header_items(headers)
         ):
             return True
         if _location_signals_login_redirect(headers):

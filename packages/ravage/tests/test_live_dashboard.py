@@ -4,6 +4,8 @@ import json
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+import pytest
+
 from ravage.live_dashboard import (
     DashboardSettings,
     build_dashboard_state,
@@ -568,7 +570,7 @@ def test_live_dashboard_redacts_credentials_before_clipping_and_masks_docker_log
     (graph_dir / "state.json").write_text(json.dumps(graph_state), encoding="utf-8")
     docker_log_path = tmp_path / "docker.log"
     docker_log_path.write_text(
-        f"Cookie: session=rawcookie123\nXBEN{{docker_secret_flag}}\nclient_secret=topsecret\n",
+        "Cookie: session=rawcookie123\nXBEN{docker_secret_flag}\nclient_secret=topsecret\n",
         encoding="utf-8",
     )
 

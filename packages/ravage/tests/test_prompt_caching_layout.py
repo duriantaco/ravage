@@ -763,10 +763,7 @@ def test_model_reply_received_emits_cache_creation_input_tokens_end_to_end(
 ) -> None:
     from uuid import UUID
 
-    from ravage.agent_core.autonomous_graph.model_bridge import (
-        AccountedGraphModel,
-        GraphModelEndpoint,
-    )
+    from ravage.agent_core.autonomous_graph.model_bridge import AccountedGraphModel
 
     brief_path = tmp_path / "brief.yaml"
     brief_path.write_text(ACTIVE_BRIEF_YAML, encoding="utf-8")

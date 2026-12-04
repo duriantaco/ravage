@@ -428,6 +428,8 @@ def test_authenticated_frontier_prompt_exposes_only_managed_http_actions(
         "captcha_form_state",
         "cms_exposure",
         "dom_execution",
+        "http2_framing",
+        "websocket_frames",
     }
 
 

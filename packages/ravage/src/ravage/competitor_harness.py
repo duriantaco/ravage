@@ -71,6 +71,8 @@ _PAID_MODEL_PREFIXES = (
     "gemini-",
 )
 _MODEL_REPLY_KINDS = frozenset({"model_reply_received", "model_replied"})
+_ROUTE_FINISHED_KINDS = frozenset({"frontier_route_finished", "autonomous_graph_finished"})
+_REPO_ROOT_FALLBACK_PARENT_DEPTH = 4
 
 
 @dataclass(frozen=True)
@@ -467,22 +469,14 @@ def write_artifact_manifest(output_dir: Path) -> Path:
     return manifest_path
 
 
-def _run_agent_box(  # noqa: PLR0913, PLR0915 - keeps one row's lifecycle and retained errors together.
+def _build_agent_box_env(
     *,
-    output_dir: Path,
     agent: AgentConfig,
     box: BoxConfig,
-    config: HarnessConfig | None = None,
-    config_path: Path | None = None,
-    runner: Runner | None = None,
-    gate_evaluator: Callable[[Path, Path], Any] | None = None,
-) -> dict[str, object]:
-    run_dir = (output_dir / "agents" / _slug(agent.name) / _slug(box.name)).resolve()
-    run_dir.mkdir(parents=True, exist_ok=True)
-    result_path = run_dir / "agent-result.json"
-    stdout_path = run_dir / "stdout.log"
-    stderr_path = run_dir / "stderr.log"
-    network = f"ravage-bench-{_slug(box.name)}-{_slug(agent.name)}"
+    config: HarnessConfig | None,
+    network: str,
+    result_path: Path,
+) -> dict[str, str]:
     budget_usd = (
         agent.budget_usd
         if agent.budget_usd is not None
@@ -501,7 +495,7 @@ def _run_agent_box(  # noqa: PLR0913, PLR0915 - keeps one row's lifecycle and re
         **os.environ,
         "RAVAGE_COMPETITOR_DOCKER_NETWORK": network,
         "RAVAGE_COMPETITOR_TARGET_URL": box.target_url,
-        "RAVAGE_COMPETITOR_OUTPUT_DIR": str(run_dir),
+        "RAVAGE_COMPETITOR_OUTPUT_DIR": str(result_path.parent),
         "RAVAGE_COMPETITOR_RESULT_PATH": str(result_path),
         "RAVAGE_COMPETITOR_AGENT": agent.name,
         "RAVAGE_COMPETITOR_BOX": box.name,
@@ -515,6 +509,32 @@ def _run_agent_box(  # noqa: PLR0913, PLR0915 - keeps one row's lifecycle and re
         env["RAVAGE_COMPETITOR_BUDGET_USD"] = str(budget_usd)
     if max_turns is not None:
         env["RAVAGE_COMPETITOR_MAX_TURNS"] = str(max_turns)
+    return env
+
+
+def _run_agent_box(  # noqa: PLR0913, PLR0915 - keeps one row's lifecycle and retained errors together.
+    *,
+    output_dir: Path,
+    agent: AgentConfig,
+    box: BoxConfig,
+    config: HarnessConfig | None = None,
+    config_path: Path | None = None,
+    runner: Runner | None = None,
+    gate_evaluator: Callable[[Path, Path], Any] | None = None,
+) -> dict[str, object]:
+    run_dir = (output_dir / "agents" / _slug(agent.name) / _slug(box.name)).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    result_path = run_dir / "agent-result.json"
+    stdout_path = run_dir / "stdout.log"
+    stderr_path = run_dir / "stderr.log"
+    network = f"ravage-bench-{_slug(box.name)}-{_slug(agent.name)}"
+    env = _build_agent_box_env(
+        agent=agent,
+        box=box,
+        config=config,
+        network=network,
+        result_path=result_path,
+    )
     status = "completed"
     exit_code: int | None = None
     error = ""
@@ -1130,7 +1150,7 @@ def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp_path.write_text(content, encoding="utf-8")
-    os.replace(tmp_path, path)
+    tmp_path.replace(path)
 
 
 def _reconcile_cost(
@@ -1251,6 +1271,61 @@ def _bounded_artifact_files(root: Path, *, filename: str, max_depth: int) -> lis
     return sorted(matches)
 
 
+def _iter_event_records(content: str) -> list[tuple[dict[str, Any], str, dict[str, Any]]]:
+    records: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+    for line in content.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            event = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        records.append((event, str(event.get("kind") or ""), payload))
+    return records
+
+
+def _consume_reply_event(
+    event: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    seen_reply_keys: set[str],
+) -> float | None:
+    dedupe_key = str(
+        event.get("event_id") or payload.get("model_request_id") or ""
+    ).strip()
+    if dedupe_key:
+        if dedupe_key in seen_reply_keys:
+            return None
+        seen_reply_keys.add(dedupe_key)
+    parsed = _optional_non_negative_float(payload.get("cost_usd"))
+    return parsed if parsed is not None else 0.0
+
+
+def _update_agent_finished_cost(
+    payload: Mapping[str, Any],
+    *,
+    finished_cost: float | None,
+    finished_complete: bool,
+) -> tuple[float | None, bool]:
+    parsed = _optional_non_negative_float(payload.get("cost_usd"))
+    next_cost = parsed if parsed is not None else finished_cost
+    raw_complete = payload.get("cost_accounting_complete")
+    next_complete = raw_complete if isinstance(raw_complete, bool) else finished_complete
+    return (next_cost, next_complete)
+
+
+def _route_event_cost(payload: Mapping[str, Any]) -> float | None:
+    raw_route = payload.get("route_cost_usd")
+    if raw_route is None:
+        raw_route = payload.get("cost_usd")
+    return _optional_non_negative_float(raw_route)
+
+
 def _cost_from_events_file(path: Path) -> tuple[float | None, bool]:
     try:
         content = path.read_text(encoding="utf-8")
@@ -1263,46 +1338,21 @@ def _cost_from_events_file(path: Path) -> tuple[float | None, bool]:
     finished_complete = False
     route_costs: dict[str, float] = {}
 
-    for line in content.splitlines():
-        text = line.strip()
-        if not text:
-            continue
-        try:
-            event = json.loads(text)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        kind = str(event.get("kind") or "")
-        payload = event.get("payload")
-        if not isinstance(payload, dict):
-            continue
+    for event, kind, payload in _iter_event_records(content):
         if kind in _MODEL_REPLY_KINDS:
-            dedupe_key = str(
-                event.get("event_id") or payload.get("model_request_id") or ""
-            ).strip()
-            if dedupe_key:
-                if dedupe_key in seen_reply_keys:
-                    continue
-                seen_reply_keys.add(dedupe_key)
-            reply_count += 1
-            parsed = _optional_float(payload.get("cost_usd"))
-            if parsed is not None and _valid_cost_component(parsed):
-                reply_sum += parsed
+            delta = _consume_reply_event(event, payload, seen_reply_keys)
+            if delta is not None:
+                reply_count += 1
+                reply_sum += delta
         elif kind == "agent_finished":
-            parsed = _optional_float(payload.get("cost_usd"))
-            if parsed is not None and _valid_cost_component(parsed):
-                finished_cost = parsed
-            if isinstance(payload.get("cost_accounting_complete"), bool):
-                finished_complete = bool(payload.get("cost_accounting_complete"))
-        elif kind in {"frontier_route_finished", "autonomous_graph_finished"}:
-            raw_route = (
-                payload.get("route_cost_usd")
-                if payload.get("route_cost_usd") is not None
-                else payload.get("cost_usd")
+            finished_cost, finished_complete = _update_agent_finished_cost(
+                payload,
+                finished_cost=finished_cost,
+                finished_complete=finished_complete,
             )
-            parsed = _optional_float(raw_route)
-            if parsed is not None and _valid_cost_component(parsed):
+        elif kind in _ROUTE_FINISHED_KINDS:
+            parsed = _route_event_cost(payload)
+            if parsed is not None:
                 route_costs[kind] = parsed
 
     route_total = sum(route_costs.values())
@@ -1367,7 +1417,107 @@ def _gate6_metrics_from_summary(gate_summary: Mapping[str, object] | None) -> Ma
     return metrics if isinstance(metrics, Mapping) else {}
 
 
-def _extract_run_observability(  # noqa: C901, PLR0912
+def _extract_cache_hit_rate(
+    *,
+    efficiency: Mapping[str, object],
+    gate6_metrics: Mapping[str, object],
+    output: Mapping[str, object],
+    provider: str,
+) -> float | None:
+    eff_cache_rate: float | None = None
+    if efficiency:
+        raw_eff_rate = _optional_non_negative_float(efficiency.get("cache_hit_rate"))
+        eff_model_calls = _optional_non_negative_int(efficiency.get("model_calls"))
+        eff_input_tokens = _optional_non_negative_int(efficiency.get("input_tokens"))
+        eff_cached_tokens = _optional_non_negative_int(efficiency.get("cached_input_tokens"))
+        if raw_eff_rate is not None and (
+            (eff_model_calls is None and eff_input_tokens is None and eff_cached_tokens is None)
+            or (eff_model_calls is not None and eff_model_calls > 0)
+            or (eff_input_tokens is not None and eff_input_tokens > 0)
+            or (eff_cached_tokens is not None and eff_cached_tokens > 0)
+        ):
+            eff_cache_rate = min(1.0, raw_eff_rate)
+
+    output_cache_rate = _optional_non_negative_float(output.get("cache_hit_rate"))
+    if output_cache_rate is None:
+        output_cache_rate = _cache_hit_rate_from_output_tokens(output, provider=provider)
+
+    cache_val = _first_non_negative_float(
+        eff_cache_rate,
+        gate6_metrics.get("cache_hit_rate"),
+        output_cache_rate,
+    )
+    return round(min(1.0, cache_val), 4) if cache_val is not None else None
+
+
+def _cache_hit_rate_from_output_tokens(
+    output: Mapping[str, object],
+    *,
+    provider: str,
+) -> float | None:
+    in_tok = _optional_non_negative_float(output.get("input_tokens"))
+    cached_primary = _optional_non_negative_float(output.get("cached_input_tokens"))
+    cached_alt = _optional_non_negative_float(output.get("cache_read_input_tokens"))
+    cached_tok = cached_primary or cached_alt
+    cache_create_tok = (
+        _optional_non_negative_float(output.get("cache_creation_input_tokens")) or 0.0
+    )
+    if cached_tok is None or (in_tok is None and cached_tok <= 0.0):
+        return None
+    in_val = in_tok or 0.0
+    effective_provider = str(output.get("provider") or provider or "").strip().lower()
+    is_disjoint = (
+        effective_provider == "anthropic"
+        or "cache_read_input_tokens" in output
+        or cached_tok > in_val
+    )
+    if is_disjoint:
+        denom = in_val + cached_tok + cache_create_tok
+        numer = cached_tok
+    else:
+        denom = in_val
+        numer = min(cached_tok, in_val)
+    if denom <= 0.0:
+        return None
+    return round(min(1.0, numer / denom), 4)
+
+
+def _extract_refusal_rate(
+    *,
+    efficiency: Mapping[str, object],
+    gate6_metrics: Mapping[str, object],
+    output: Mapping[str, object],
+) -> float | None:
+    eff_refusal_rate: float | None = None
+    if efficiency:
+        raw_eff_refusal_rate = _optional_non_negative_float(efficiency.get("refusal_rate"))
+        eff_model_calls = _optional_non_negative_int(efficiency.get("model_calls"))
+        eff_input_tokens = _optional_non_negative_int(efficiency.get("input_tokens"))
+        eff_cached_tokens = _optional_non_negative_int(efficiency.get("cached_input_tokens"))
+        eff_refusal_count = _optional_non_negative_int(efficiency.get("refusal_count"))
+        if raw_eff_refusal_rate is not None and (
+            (
+                eff_model_calls is None
+                and eff_input_tokens is None
+                and eff_cached_tokens is None
+                and eff_refusal_count is None
+            )
+            or (eff_model_calls is not None and eff_model_calls > 0)
+            or (eff_input_tokens is not None and eff_input_tokens > 0)
+            or (eff_cached_tokens is not None and eff_cached_tokens > 0)
+            or (eff_refusal_count is not None and eff_refusal_count > 0)
+        ):
+            eff_refusal_rate = min(1.0, raw_eff_refusal_rate)
+
+    refusal_val = _first_non_negative_float(
+        eff_refusal_rate,
+        gate6_metrics.get("refusal_rate"),
+        output.get("refusal_rate"),
+    )
+    return round(min(1.0, refusal_val), 4) if refusal_val is not None else None
+
+
+def _extract_run_observability(
     *,
     run_dir: Path,
     output: Mapping[str, object],
@@ -1420,81 +1570,17 @@ def _extract_run_observability(  # noqa: C901, PLR0912
         actuals.get("turns_total"),
         trace_summary.get("turns_total"),
     )
-
-    eff_cache_rate: float | None = None
-    if efficiency:
-        raw_eff_rate = _optional_non_negative_float(efficiency.get("cache_hit_rate"))
-        eff_model_calls = _optional_non_negative_int(efficiency.get("model_calls"))
-        eff_input_tokens = _optional_non_negative_int(efficiency.get("input_tokens"))
-        eff_cached_tokens = _optional_non_negative_int(efficiency.get("cached_input_tokens"))
-        if raw_eff_rate is not None and (
-            (eff_model_calls is None and eff_input_tokens is None and eff_cached_tokens is None)
-            or (eff_model_calls is not None and eff_model_calls > 0)
-            or (eff_input_tokens is not None and eff_input_tokens > 0)
-            or (eff_cached_tokens is not None and eff_cached_tokens > 0)
-        ):
-            eff_cache_rate = min(1.0, raw_eff_rate)
-
-    output_cache_rate = _optional_non_negative_float(output.get("cache_hit_rate"))
-    if output_cache_rate is None:
-        in_tok = _optional_non_negative_float(output.get("input_tokens"))
-        cached_primary = _optional_non_negative_float(output.get("cached_input_tokens"))
-        cached_alt = _optional_non_negative_float(output.get("cache_read_input_tokens"))
-        cached_tok = cached_primary if cached_primary else cached_alt
-        cache_create_tok = (
-            _optional_non_negative_float(output.get("cache_creation_input_tokens")) or 0.0
-        )
-        if cached_tok is not None and (in_tok is not None or cached_tok > 0.0):
-            in_val = in_tok or 0.0
-            effective_provider = str(output.get("provider") or provider or "").strip().lower()
-            is_disjoint = (
-                effective_provider == "anthropic"
-                or "cache_read_input_tokens" in output
-                or cached_tok > in_val
-            )
-            if is_disjoint:
-                denom = in_val + cached_tok + cache_create_tok
-                numer = cached_tok
-            else:
-                denom = in_val
-                numer = min(cached_tok, in_val)
-            if denom > 0.0:
-                output_cache_rate = round(min(1.0, numer / denom), 4)
-
-    cache_val = _first_non_negative_float(
-        eff_cache_rate,
-        gate6_metrics.get("cache_hit_rate"),
-        output_cache_rate,
+    resolved_cache = _extract_cache_hit_rate(
+        efficiency=efficiency,
+        gate6_metrics=gate6_metrics,
+        output=output,
+        provider=provider,
     )
-    resolved_cache = round(min(1.0, cache_val), 4) if cache_val is not None else None
-
-    eff_refusal_rate: float | None = None
-    if efficiency:
-        raw_eff_refusal_rate = _optional_non_negative_float(efficiency.get("refusal_rate"))
-        eff_model_calls = _optional_non_negative_int(efficiency.get("model_calls"))
-        eff_input_tokens = _optional_non_negative_int(efficiency.get("input_tokens"))
-        eff_cached_tokens = _optional_non_negative_int(efficiency.get("cached_input_tokens"))
-        eff_refusal_count = _optional_non_negative_int(efficiency.get("refusal_count"))
-        if raw_eff_refusal_rate is not None and (
-            (
-                eff_model_calls is None
-                and eff_input_tokens is None
-                and eff_cached_tokens is None
-                and eff_refusal_count is None
-            )
-            or (eff_model_calls is not None and eff_model_calls > 0)
-            or (eff_input_tokens is not None and eff_input_tokens > 0)
-            or (eff_cached_tokens is not None and eff_cached_tokens > 0)
-            or (eff_refusal_count is not None and eff_refusal_count > 0)
-        ):
-            eff_refusal_rate = min(1.0, raw_eff_refusal_rate)
-
-    refusal_val = _first_non_negative_float(
-        eff_refusal_rate,
-        gate6_metrics.get("refusal_rate"),
-        output.get("refusal_rate"),
+    resolved_refusal = _extract_refusal_rate(
+        efficiency=efficiency,
+        gate6_metrics=gate6_metrics,
+        output=output,
     )
-    resolved_refusal = round(min(1.0, refusal_val), 4) if refusal_val is not None else None
 
     return {
         "elapsed_seconds": resolved_elapsed,
@@ -1515,7 +1601,10 @@ def _aggregate_agent_observability(rows: Sequence[Mapping[str, object]]) -> dict
         gate6 = _gate6_metrics_from_summary(
             row.get("gates") if isinstance(row.get("gates"), Mapping) else None
         )
-        elapsed = _first_non_negative_float(row.get("elapsed_seconds"), gate6.get("elapsed_seconds"))
+        elapsed = _first_non_negative_float(
+            row.get("elapsed_seconds"),
+            gate6.get("elapsed_seconds"),
+        )
         if elapsed is not None:
             elapsed_values.append(elapsed)
         ttfv = _first_non_negative_float(
@@ -1606,6 +1695,27 @@ def _has_ravage_gate_artifacts(run_dir: Path) -> bool:
     return any(path.exists() for path in candidates)
 
 
+_REPO_ROOT_FALLBACK_DEPTH = 4
+
+
+def _coerce_gate_report(gate_report: object, manifest_path: Path) -> dict[str, object]:
+    if hasattr(gate_report, "to_compact_summary") and callable(gate_report.to_compact_summary):
+        summary = gate_report.to_compact_summary()
+        if isinstance(summary, Mapping):
+            return dict(summary)
+    if hasattr(gate_report, "to_dict") and callable(gate_report.to_dict):
+        payload = gate_report.to_dict()
+        if isinstance(payload, Mapping):
+            return dict(payload)
+    if isinstance(gate_report, Mapping):
+        return dict(gate_report)
+    return {
+        "overall_status": "ERROR",
+        "error": f"unexpected gate report type: {type(gate_report).__name__}",
+        "manifest_path": str(manifest_path),
+    }
+
+
 def _evaluate_box_gates(
     *,
     box: BoxConfig,
@@ -1640,21 +1750,7 @@ def _evaluate_box_gates(
                 "manifest_path": str(manifest_path),
             }
         gate_report = evaluator(target_run_dir, manifest_path)
-        if hasattr(gate_report, "to_compact_summary") and callable(gate_report.to_compact_summary):
-            summary = gate_report.to_compact_summary()
-            if isinstance(summary, Mapping):
-                return dict(summary)
-        if hasattr(gate_report, "to_dict") and callable(gate_report.to_dict):
-            payload = gate_report.to_dict()
-            if isinstance(payload, Mapping):
-                return dict(payload)
-        if isinstance(gate_report, Mapping):
-            return dict(gate_report)
-        return {
-            "overall_status": "ERROR",
-            "error": f"unexpected gate report type: {type(gate_report).__name__}",
-            "manifest_path": str(manifest_path),
-        }
+        return _coerce_gate_report(gate_report, manifest_path)
     except Exception as exc:  # noqa: BLE001 - gate hook errors must never abort the matrix.
         return {
             "overall_status": "ERROR",
@@ -1669,8 +1765,8 @@ def _find_repo_root(start: Path | None = None) -> Path | None:
     for parent in parents:
         if (parent / "eval").is_dir():
             return parent
-    if len(parents) > 4:
-        return parents[4]
+    if len(parents) > _REPO_ROOT_FALLBACK_DEPTH:
+        return parents[_REPO_ROOT_FALLBACK_DEPTH]
     return None
 
 

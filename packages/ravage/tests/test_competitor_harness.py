@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 import pytest
 from ravage import __main__ as cli
+from ravage import competitor_benchmarks as benchmarks
 from ravage import competitor_harness as harness
 
 GIB = 1024**3
@@ -18,6 +19,9 @@ AGENT_COST_USD = 0.125
 CACHE_AWARE_COST_USD = 3.1
 CLAIMED_COST_USD = 0.5
 UNCACHED_COST_USD = 4.0
+OPENAI_TURNS = 18
+FALLBACK_TURNS = 12
+LEGACY_TSV_LINES = 2
 
 
 class DiskUsage(NamedTuple):
@@ -704,11 +708,11 @@ def test_resolve_manifest_path_handles_shallow_install_without_index_error(
     manifest = tmp_path / "case.yaml"
     manifest.write_text("case_id: shallow\n", encoding="utf-8")
 
-    resolved = harness._resolve_manifest_path("case.yaml", config_path=None)
+    resolved = harness._resolve_manifest_path("case.yaml", config_path=None)  # noqa: SLF001
     assert resolved == manifest.resolve()
 
 
-def test_unverified_zero_and_invalid_cost_cannot_win_tiebreaker_and_leaderboard_matches_winner() -> None:
+def test_unverified_zero_and_invalid_cost_cannot_win_tiebreaker() -> None:
     report = {
         "agents": {
             "a-unverified-zero": {
@@ -762,7 +766,7 @@ def test_unverified_zero_and_invalid_cost_cannot_win_tiebreaker_and_leaderboard_
         }
     }
 
-    rows = harness._leaderboard_rows(report)
+    rows = harness._leaderboard_rows(report)  # noqa: SLF001
     names = [row["agent"] for row in rows]
     # d-verified-clean must beat unverified/invalid $0 agents AND beat c-more-fp (fewer FPs).
     assert names[0] == "d-verified-clean"
@@ -770,10 +774,53 @@ def test_unverified_zero_and_invalid_cost_cannot_win_tiebreaker_and_leaderboard_
     assert names.index("b-invalid-cost") < names.index("c-more-fp")
 
 
+def _assert_observability_artifacts(report: dict[str, object], output_dir: Path) -> None:
+    tsv_lines = (output_dir / "leaderboard.tsv").read_text(encoding="utf-8").splitlines()
+    tsv_header = tsv_lines[0].split("\t")
+    assert tsv_header[-4:] == [
+        "elapsed_seconds",
+        "time_to_first_vuln_s",
+        "turns_used",
+        "cache_hit_rate",
+    ]
+    tsv_rows = [dict(zip(tsv_header, line.split("\t"), strict=True)) for line in tsv_lines[1:]]
+    tsv_by_agent = {r["agent"]: r for r in tsv_rows}
+    assert tsv_by_agent["ravage-openai"]["elapsed_seconds"] == "125.4"
+    assert tsv_by_agent["ravage-openai"]["time_to_first_vuln_s"] == "42.5"
+    assert tsv_by_agent["ravage-openai"]["turns_used"] == "18"
+    assert tsv_by_agent["ravage-openai"]["cache_hit_rate"] == "0.375"
+    assert tsv_by_agent["ravage-gate-fallback"]["elapsed_seconds"] == "88.2"
+    assert tsv_by_agent["ravage-gate-fallback"]["time_to_first_vuln_s"] == "31.0"
+    assert tsv_by_agent["ravage-gate-fallback"]["turns_used"] == "12"
+    assert tsv_by_agent["ravage-gate-fallback"]["cache_hit_rate"] == "0.25"
+
+    md = (output_dir / "leaderboard.md").read_text(encoding="utf-8")
+    assert "| Elapsed | TTFV | Turns | Cache Hit |" in md
+    assert "| 125.4s | 42.5s | 18 | 37.5% |" in md
+    assert "| 88.2s | 31.0s | 12 | 25.0% |" in md
+
+    claims = benchmarks.claims_from_harness_report(report, budget_usd=2.5)
+    claims_by_sys = {claim.system: claim for claim in claims}
+    assert claims_by_sys["ravage-openai"].elapsed_seconds == pytest.approx(125.4)
+    assert claims_by_sys["ravage-openai"].time_to_first_vuln_s == pytest.approx(42.5)
+    assert claims_by_sys["ravage-openai"].turns_used == OPENAI_TURNS
+    assert claims_by_sys["ravage-openai"].cache_hit_rate == pytest.approx(0.375)
+    assert claims_by_sys["ravage-gate-fallback"].elapsed_seconds == pytest.approx(88.2)
+    assert claims_by_sys["ravage-gate-fallback"].time_to_first_vuln_s == pytest.approx(31.0)
+    assert claims_by_sys["ravage-gate-fallback"].turns_used == FALLBACK_TURNS
+    assert claims_by_sys["ravage-gate-fallback"].cache_hit_rate == pytest.approx(0.25)
+
+    comparison = benchmarks.render_comparison_markdown(
+        benchmarks.build_matrix((*claims, *benchmarks.known_2026_competitor_baselines()))
+    )
+    assert "| Elapsed | TTFV | Turns | Cache Hit |" in comparison
+    assert "| 125.4s | 42.5s | 18 | 37.5% |" in comparison
+    assert "| 88.2s | 31.0s | 12 | 25.0% |" in comparison
+
+
 def test_competitor_harness_extracts_and_renders_observability_from_report_and_gates(
     tmp_path: Path,
 ) -> None:
-    from ravage import competitor_benchmarks as benchmarks
 
     manifest = tmp_path / "box-gate.yaml"
     manifest.write_text("case_id: ravage-acme-box\n", encoding="utf-8")
@@ -897,66 +944,26 @@ agents:
     openai_row = rows_by_agent["ravage-openai"]
     assert openai_row["elapsed_seconds"] == pytest.approx(125.4)
     assert openai_row["time_to_first_vuln_s"] == pytest.approx(42.5)
-    assert openai_row["turns_used"] == 18
+    assert openai_row["turns_used"] == OPENAI_TURNS
     assert openai_row["cache_hit_rate"] == pytest.approx(0.375)
 
     fallback_row = rows_by_agent["ravage-gate-fallback"]
     assert fallback_row["elapsed_seconds"] == pytest.approx(88.2)
     assert fallback_row["time_to_first_vuln_s"] == pytest.approx(31.0)
-    assert fallback_row["turns_used"] == 12
+    assert fallback_row["turns_used"] == FALLBACK_TURNS
     assert fallback_row["cache_hit_rate"] == pytest.approx(0.25)
 
     agents = report["agents"]
     assert agents["ravage-openai"]["elapsed_seconds"] == pytest.approx(125.4)
     assert agents["ravage-openai"]["time_to_first_vuln_s"] == pytest.approx(42.5)
-    assert agents["ravage-openai"]["turns_used"] == 18
+    assert agents["ravage-openai"]["turns_used"] == OPENAI_TURNS
     assert agents["ravage-openai"]["cache_hit_rate"] == pytest.approx(0.375)
     assert agents["ravage-gate-fallback"]["elapsed_seconds"] == pytest.approx(88.2)
     assert agents["ravage-gate-fallback"]["time_to_first_vuln_s"] == pytest.approx(31.0)
-    assert agents["ravage-gate-fallback"]["turns_used"] == 12
+    assert agents["ravage-gate-fallback"]["turns_used"] == FALLBACK_TURNS
     assert agents["ravage-gate-fallback"]["cache_hit_rate"] == pytest.approx(0.25)
 
-    tsv_lines = (output_dir / "leaderboard.tsv").read_text(encoding="utf-8").splitlines()
-    tsv_header = tsv_lines[0].split("\t")
-    assert tsv_header[-4:] == [
-        "elapsed_seconds",
-        "time_to_first_vuln_s",
-        "turns_used",
-        "cache_hit_rate",
-    ]
-    tsv_rows = [dict(zip(tsv_header, line.split("\t"), strict=True)) for line in tsv_lines[1:]]
-    tsv_by_agent = {r["agent"]: r for r in tsv_rows}
-    assert tsv_by_agent["ravage-openai"]["elapsed_seconds"] == "125.4"
-    assert tsv_by_agent["ravage-openai"]["time_to_first_vuln_s"] == "42.5"
-    assert tsv_by_agent["ravage-openai"]["turns_used"] == "18"
-    assert tsv_by_agent["ravage-openai"]["cache_hit_rate"] == "0.375"
-    assert tsv_by_agent["ravage-gate-fallback"]["elapsed_seconds"] == "88.2"
-    assert tsv_by_agent["ravage-gate-fallback"]["time_to_first_vuln_s"] == "31.0"
-    assert tsv_by_agent["ravage-gate-fallback"]["turns_used"] == "12"
-    assert tsv_by_agent["ravage-gate-fallback"]["cache_hit_rate"] == "0.25"
-
-    md = (output_dir / "leaderboard.md").read_text(encoding="utf-8")
-    assert "| Elapsed | TTFV | Turns | Cache Hit |" in md
-    assert "| 125.4s | 42.5s | 18 | 37.5% |" in md
-    assert "| 88.2s | 31.0s | 12 | 25.0% |" in md
-
-    claims = benchmarks.claims_from_harness_report(report, budget_usd=2.5)
-    claims_by_sys = {claim.system: claim for claim in claims}
-    assert claims_by_sys["ravage-openai"].elapsed_seconds == pytest.approx(125.4)
-    assert claims_by_sys["ravage-openai"].time_to_first_vuln_s == pytest.approx(42.5)
-    assert claims_by_sys["ravage-openai"].turns_used == 18
-    assert claims_by_sys["ravage-openai"].cache_hit_rate == pytest.approx(0.375)
-    assert claims_by_sys["ravage-gate-fallback"].elapsed_seconds == pytest.approx(88.2)
-    assert claims_by_sys["ravage-gate-fallback"].time_to_first_vuln_s == pytest.approx(31.0)
-    assert claims_by_sys["ravage-gate-fallback"].turns_used == 12
-    assert claims_by_sys["ravage-gate-fallback"].cache_hit_rate == pytest.approx(0.25)
-
-    comparison = benchmarks.render_comparison_markdown(
-        benchmarks.build_matrix((*claims, *benchmarks.known_2026_competitor_baselines()))
-    )
-    assert "| Elapsed | TTFV | Turns | Cache Hit |" in comparison
-    assert "| 125.4s | 42.5s | 18 | 37.5% |" in comparison
-    assert "| 88.2s | 31.0s | 12 | 25.0% |" in comparison
+    _assert_observability_artifacts(report, output_dir)
 
 
 def test_competitor_harness_leaderboard_backward_compatible_with_legacy_report_json(
@@ -998,7 +1005,7 @@ def test_competitor_harness_leaderboard_backward_compatible_with_legacy_report_j
 
     harness.report_competitor_harness(run_dir)
     tsv_lines = (run_dir / "leaderboard.tsv").read_text(encoding="utf-8").splitlines()
-    assert len(tsv_lines) == 2
+    assert len(tsv_lines) == LEGACY_TSV_LINES
     assert tsv_lines[1].split("\t")[-4:] == ["", "", "", ""]
     md = (run_dir / "leaderboard.md").read_text(encoding="utf-8")
     assert "| n/a | n/a | n/a | n/a |" in md
@@ -1089,10 +1096,9 @@ agents:
     assert "100.0%" in md
 
 
-def test_competitor_harness_extracts_and_aggregates_refusal_rate_without_altering_leaderboard_columns(
+def test_competitor_harness_extracts_refusal_rate_preserving_leaderboard_columns(
     tmp_path: Path,
 ) -> None:
-    from ravage import competitor_benchmarks as benchmarks
 
     manifest = tmp_path / "box-gate.yaml"
     manifest.write_text("case_id: box-1\n", encoding="utf-8")
@@ -1163,7 +1169,8 @@ agents:
                         "findings": [],
                     }
                 else:
-                    # Guard skips empty 0-call efficiency block and falls back to output.refusal_rate (clamped <= 1.0)
+                    # Guard skips empty 0-call efficiency block and falls back to
+                    # output.refusal_rate (clamped <= 1.0).
                     (attack_dir / "report.json").write_text(
                         json.dumps(
                             {
@@ -1234,12 +1241,13 @@ agents:
     # Average over non-None runs only -> 0.15
     assert agents["ravage-gate"]["refusal_rate"] == pytest.approx(0.15)
 
-    lb_rows = {row["agent"]: row for row in harness._leaderboard_rows(report)}
+    lb_rows = {row["agent"]: row for row in harness._leaderboard_rows(report)}  # noqa: SLF001
     assert lb_rows["ravage-eff"]["refusal_rate"] == pytest.approx(0.6)
     assert lb_rows["ravage-gate"]["refusal_rate"] == pytest.approx(0.15)
 
     # Leaderboard TSV & MD column layout unchanged
-    tsv_header = (output_dir / "leaderboard.tsv").read_text(encoding="utf-8").splitlines()[0].split("\t")
+    tsv_first_line = (output_dir / "leaderboard.tsv").read_text(encoding="utf-8").splitlines()[0]
+    tsv_header = tsv_first_line.split("\t")
     assert tsv_header[-4:] == [
         "elapsed_seconds",
         "time_to_first_vuln_s",
