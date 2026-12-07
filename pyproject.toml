@@ -8,7 +8,7 @@ members = [
 
 [dependency-groups]
 dev = [
-    "cryptography>=50.0.2",
+    "cryptography>=51.0.0",
     "mypy>=2.4.1",
     "pydantic>=2.14.4",
     "pytest>=9.2.0",
